@@ -1,0 +1,132 @@
+// QCLB 加密核心（浏览器与 Node 测试共用，只依赖标准 WebCrypto）
+//
+// 协议 qclb/v1：
+//   身份密钥：ECDH P-256，私钥只在本地，用口令派生密钥（PBKDF2-SHA256）+ AES-GCM 封装后存 localStorage
+//   登录认证：auth = PBKDF2-SHA256(口令, "qclb/v1/auth|" + 用户名)，服务器只见 auth，不见口令
+//            （封装私钥用的是另一个随机盐，因此服务器即便拿到 auth 也推不出封装密钥）
+//   消息加密：shared = ECDH(我的私钥, 对方公钥)                      —— 双方算出相同的 32 字节
+//            key    = HKDF-SHA256(shared, salt=每条随机16字节, info="qclb/v1/msg|from|to")
+//            ct     = AES-256-GCM(key, iv=随机12字节, aad=info, JSON{t,ts})
+//   因为是静态-静态 ECDH，发送方也能解密自己发出的消息（用于显示历史）。
+
+const subtle = globalThis.crypto.subtle;
+const te = new TextEncoder();
+const td = new TextDecoder();
+
+export const PROTO = 'qclb/v1';
+export const PBKDF2_ITER = 310000;
+
+// ---------- 编码 ----------
+export function b64enc(buf) {
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+export function b64dec(str) {
+  const s = atob(str);
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+  return out;
+}
+export const randomBytes = (n) => globalThis.crypto.getRandomValues(new Uint8Array(n));
+
+async function pbkdf2(password, salt, iterations, usage) {
+  const base = await subtle.importKey('raw', te.encode(password), 'PBKDF2', false, ['deriveBits', 'deriveKey']);
+  const params = { name: 'PBKDF2', hash: 'SHA-256', salt, iterations };
+  if (usage === 'bits') return subtle.deriveBits(params, base, 256);
+  return subtle.deriveKey(params, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+
+// ---------- 认证 ----------
+/** 登录认证值（发给服务器），与封装私钥的密钥互相独立 */
+export async function deriveAuth(username, password) {
+  const bits = await pbkdf2(password, te.encode(`${PROTO}/auth|${username}`), PBKDF2_ITER, 'bits');
+  return b64enc(bits);
+}
+
+// ---------- 身份密钥 ----------
+export async function generateIdentity() {
+  // extractable=true 仅为了能导出 pkcs8 做口令封装；解封后重新导入为不可导出
+  const kp = await subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  const pubJwk = await exportPublicJwk(kp.publicKey);
+  return { privateKey: kp.privateKey, publicKey: kp.publicKey, pubJwk };
+}
+
+export async function exportPublicJwk(pubKey) {
+  const j = await subtle.exportKey('jwk', pubKey);
+  return { kty: 'EC', crv: 'P-256', x: j.x, y: j.y };
+}
+
+export function importPublicJwk(jwk) {
+  return subtle.importKey('jwk', { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y, ext: true },
+    { name: 'ECDH', namedCurve: 'P-256' }, true, []);
+}
+
+/** 公钥指纹：SHA-256(未压缩点 65 字节) 取前 16 字节，按 4 位分组，用于线下核对 */
+export async function fingerprint(jwk) {
+  const key = await importPublicJwk(jwk);
+  const raw = await subtle.exportKey('raw', key);
+  const h = new Uint8Array(await subtle.digest('SHA-256', raw));
+  const hex = [...h.subarray(0, 16)].map((b) => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+  return hex.match(/.{4}/g).join(' ');
+}
+
+/** 用口令封装私钥 → 可存 localStorage / 导出为备份文件 */
+export async function wrapIdentity(privateKey, pubJwk, username, password) {
+  const pkcs8 = await subtle.exportKey('pkcs8', privateKey);
+  const salt = randomBytes(16);
+  const iv = randomBytes(12);
+  const kek = await pbkdf2(password, salt, PBKDF2_ITER, 'key');
+  const ct = await subtle.encrypt({ name: 'AES-GCM', iv, additionalData: te.encode(`${PROTO}/wrap|${username}`) }, kek, pkcs8);
+  return { v: 1, proto: PROTO, username, iter: PBKDF2_ITER, salt: b64enc(salt), iv: b64enc(iv), ct: b64enc(ct), pub: pubJwk, createdAt: Date.now() };
+}
+
+/** 解封私钥；口令错误会抛异常。返回不可导出的私钥 */
+export async function unwrapIdentity(blob, username, password) {
+  if (!blob || blob.v !== 1 || blob.username !== username) throw new Error('密钥文件与用户名不匹配');
+  const kek = await pbkdf2(password, b64dec(blob.salt), blob.iter || PBKDF2_ITER, 'key');
+  let pkcs8;
+  try {
+    pkcs8 = await subtle.decrypt({ name: 'AES-GCM', iv: b64dec(blob.iv), additionalData: te.encode(`${PROTO}/wrap|${username}`) }, kek, b64dec(blob.ct));
+  } catch {
+    throw new Error('本地密钥解锁失败（口令不正确？）');
+  }
+  const privateKey = await subtle.importKey('pkcs8', pkcs8, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+  return { privateKey, pubJwk: blob.pub };
+}
+
+// ---------- 消息 ----------
+/** 与某个联系人的会话基础密钥（HKDF 输入），可缓存 */
+export async function derivePairBase(myPrivateKey, peerPubJwk) {
+  const peer = await importPublicJwk(peerPubJwk);
+  const shared = await subtle.deriveBits({ name: 'ECDH', public: peer }, myPrivateKey, 256);
+  return subtle.importKey('raw', shared, 'HKDF', false, ['deriveKey']);
+}
+
+function msgInfo(from, to) { return te.encode(`${PROTO}/msg|${from}|${to}`); }
+
+async function msgKey(base, salt, info) {
+  return subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt, info }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+
+/** 加密一条消息 → {salt, iv, ct}（全部 base64），直接 POST 给服务器 */
+export async function encryptMessage(base, from, to, text) {
+  const salt = randomBytes(16);
+  const iv = randomBytes(12);
+  const info = msgInfo(from, to);
+  const key = await msgKey(base, salt, info);
+  const pt = te.encode(JSON.stringify({ t: text, ts: Date.now() }));
+  const ct = await subtle.encrypt({ name: 'AES-GCM', iv, additionalData: info }, key, pt);
+  return { salt: b64enc(salt), iv: b64enc(iv), ct: b64enc(ct) };
+}
+
+/** 解密服务器返回的消息记录 {from,to,salt,iv,ct} → {t, ts}；被篡改/密钥不符会抛异常 */
+export async function decryptMessage(base, m) {
+  const info = msgInfo(m.from, m.to);
+  const key = await msgKey(base, b64dec(m.salt), info);
+  const pt = await subtle.decrypt({ name: 'AES-GCM', iv: b64dec(m.iv), additionalData: info }, key, b64dec(m.ct));
+  const obj = JSON.parse(td.decode(pt));
+  if (typeof obj.t !== 'string') throw new Error('消息格式错误');
+  return obj;
+}

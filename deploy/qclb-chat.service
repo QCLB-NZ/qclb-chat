@@ -1,0 +1,36 @@
+# /etc/systemd/system/qclb-chat.service
+# 部署：
+#   useradd -r -m -d /opt/qclb-chat -s /usr/sbin/nologin qclb
+#   把项目文件放到 /opt/qclb-chat，chown -R qclb:qclb /opt/qclb-chat
+#   修改下面的 QCLB_INVITE，然后：
+#   systemctl daemon-reload && systemctl enable --now qclb-chat
+
+[Unit]
+Description=QCLB end-to-end encrypted chat
+After=network.target
+
+[Service]
+Type=simple
+User=qclb
+Group=qclb
+WorkingDirectory=/opt/qclb-chat
+ExecStart=/usr/bin/node /opt/qclb-chat/server.js
+Restart=on-failure
+RestartSec=3
+
+Environment=HOST=127.0.0.1
+Environment=PORT=8787
+Environment=QCLB_TRUST_PROXY=1
+Environment=QCLB_INVITE=请改成一个长随机邀请码
+Environment=QCLB_RETENTION_DAYS=30
+Environment=QCLB_DATA_DIR=/opt/qclb-chat/data
+
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/qclb-chat/data
+
+[Install]
+WantedBy=multi-user.target

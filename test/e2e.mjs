@@ -1,0 +1,170 @@
+// 端到端测试：启动临时服务器，用与浏览器相同的 qcrypto.js 模拟 alice / bob / carol
+// 运行：npm test
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import * as Q from '../public/qcrypto.js';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qclb-test-'));
+const PORT = 18000 + Math.floor(Math.random() * 1000);
+const BASE = `http://127.0.0.1:${PORT}`;
+const INVITE = 'test-invite-123';
+
+let passed = 0, failed = 0;
+function check(name, cond) {
+  if (cond) { passed++; console.log('  ✅', name); } else { failed++; console.log('  ❌', name); }
+}
+
+async function api(method, p, body, token) {
+  const headers = {};
+  if (body) headers['Content-Type'] = 'application/json';
+  if (token) headers.Authorization = 'Bearer ' + token;
+  const res = await fetch(BASE + p, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  const text = await res.text();
+  let data; try { data = JSON.parse(text); } catch { data = text; }
+  return { status: res.status, data, headers: res.headers };
+}
+
+const server = spawn(process.execPath, ['server.js'], {
+  cwd: root,
+  env: { ...process.env, PORT: String(PORT), QCLB_DATA_DIR: dataDir, QCLB_INVITE: INVITE },
+  stdio: ['ignore', 'pipe', 'inherit'],
+});
+await new Promise((resolve, reject) => {
+  server.stdout.on('data', (d) => { if (String(d).includes('listening')) resolve(); });
+  server.on('exit', (c) => reject(new Error('server exited ' + c)));
+});
+
+// 模拟一个客户端
+async function makeClient(username, password) {
+  const id = await Q.generateIdentity();
+  const blob = await Q.wrapIdentity(id.privateKey, id.pubJwk, username, password);
+  const auth = await Q.deriveAuth(username, password);
+  return { username, password, blob, auth, pubJwk: id.pubJwk, priv: null, token: null };
+}
+
+const SECRET_1 = 'Hello Bob，这是一条机密消息 #A1B2';
+const SECRET_2 = '收到，绝密回复 ZZ-9 🔐';
+const PASSWORDS = ['alice-pass-very-secret', 'bob-pass-very-secret', 'carol-pass-very-secret'];
+
+try {
+  console.log('\n[1] 注册');
+  const alice = await makeClient('alice', PASSWORDS[0]);
+  const bob = await makeClient('bob', PASSWORDS[1]);
+  const carol = await makeClient('carol', PASSWORDS[2]);
+
+  let r = await api('POST', '/api/register', { username: 'alice', auth: alice.auth, pubKey: alice.pubJwk, invite: 'wrong' });
+  check('邀请码错误被拒 (403)', r.status === 403);
+  for (const c of [alice, bob, carol]) {
+    r = await api('POST', '/api/register', { username: c.username, auth: c.auth, pubKey: c.pubJwk, invite: INVITE });
+    check(`注册 ${c.username}`, r.status === 200);
+  }
+  r = await api('POST', '/api/register', { username: 'alice', auth: alice.auth, pubKey: alice.pubJwk, invite: INVITE });
+  check('重复用户名被拒 (409)', r.status === 409);
+  r = await api('POST', '/api/register', { username: 'dave', auth: alice.auth, pubKey: { ...alice.pubJwk, d: alice.pubJwk.x }, invite: INVITE });
+  check('携带私钥字段 d 的 JWK 被拒', r.status === 400);
+  r = await api('POST', '/api/register', { username: 'eve', auth: alice.auth, pubKey: { ...alice.pubJwk, y: alice.pubJwk.x }, invite: INVITE });
+  check('不在曲线上的公钥被拒', r.status === 400);
+
+  console.log('\n[2] 登录');
+  r = await api('POST', '/api/login', { username: 'alice', auth: await Q.deriveAuth('alice', 'wrong-password') });
+  check('错误口令登录失败 (401)', r.status === 401);
+  r = await api('GET', '/api/users');
+  check('未登录访问公钥目录 401', r.status === 401);
+  for (const c of [alice, bob, carol]) {
+    r = await api('POST', '/api/login', { username: c.username, auth: c.auth });
+    c.token = r.data.token;
+    check(`登录 ${c.username}`, r.status === 200 && typeof c.token === 'string');
+    c.priv = (await Q.unwrapIdentity(c.blob, c.username, c.password)).privateKey;
+  }
+  let unwrapFailed = false;
+  try { await Q.unwrapIdentity(alice.blob, 'alice', 'bad-password'); } catch { unwrapFailed = true; }
+  check('错误口令无法解封本地私钥', unwrapFailed);
+
+  console.log('\n[3] 公钥目录');
+  r = await api('GET', '/api/users', null, alice.token);
+  const dir = Object.fromEntries(r.data.users.map((u) => [u.username, u.pubKey]));
+  check('目录包含 3 个用户', Object.keys(dir).length === 3);
+  check('目录中 bob 公钥指纹与 bob 本地一致',
+    (await Q.fingerprint(dir.bob)) === (await Q.fingerprint(bob.pubJwk)));
+  check('目录不泄露口令哈希/盐', !JSON.stringify(r.data).includes('hash') && !JSON.stringify(r.data).includes('salt'));
+
+  console.log('\n[4] 1:1 密文收发 + 长轮询');
+  // bob 先挂起长轮询
+  const bobPoll = api('GET', '/api/messages?since=0&wait=10', null, bob.token);
+  await new Promise((res) => setTimeout(res, 300));
+  const aBase = await Q.derivePairBase(alice.priv, dir.bob);
+  const enc1 = await Q.encryptMessage(aBase, 'alice', 'bob', SECRET_1);
+  const t0 = Date.now();
+  r = await api('POST', '/api/messages', { to: 'bob', ...enc1 }, alice.token);
+  check('alice 发送密文', r.status === 200 && r.data.id === 1);
+  const polled = await bobPoll;
+  check(`bob 长轮询即时收到（${Date.now() - t0}ms）`, polled.data.messages.length === 1 && Date.now() - t0 < 2000);
+  const m1 = polled.data.messages[0];
+  check('服务器转发的记录只有密文字段', Object.keys(m1).sort().join(',') === 'ct,from,id,iv,salt,to,ts');
+  const bBase = await Q.derivePairBase(bob.priv, dir.alice);
+  check('bob 解密成功', (await Q.decryptMessage(bBase, m1)).t === SECRET_1);
+  check('alice 能解密自己发出的消息', (await Q.decryptMessage(aBase, m1)).t === SECRET_1);
+
+  const enc2 = await Q.encryptMessage(bBase, 'bob', 'alice', SECRET_2);
+  await api('POST', '/api/messages', { to: 'alice', ...enc2 }, bob.token);
+  r = await api('GET', '/api/messages?since=0', null, alice.token);
+  check('alice 拉取到 2 条历史', r.data.messages.length === 2);
+  check('alice 解密 bob 的回复', (await Q.decryptMessage(aBase, r.data.messages[1])).t === SECRET_2);
+  r = await api('GET', '/api/messages?since=1', null, alice.token);
+  check('since 增量拉取', r.data.messages.length === 1 && r.data.messages[0].id === 2);
+
+  console.log('\n[5] 篡改与越权');
+  const ctBytes = Q.b64dec(m1.ct); ctBytes[0] ^= 1;
+  let bad = false;
+  try { await Q.decryptMessage(bBase, { ...m1, ct: Q.b64enc(ctBytes) }); } catch { bad = true; }
+  check('篡改密文 → 解密失败', bad);
+  bad = false;
+  try { await Q.decryptMessage(bBase, { ...m1, to: 'carol' }); } catch { bad = true; }
+  check('篡改 from/to（AAD）→ 解密失败', bad);
+  r = await api('GET', '/api/messages?since=0', null, carol.token);
+  check('carol 拉不到 alice↔bob 的消息', r.data.messages.length === 0);
+  bad = false;
+  try { await Q.decryptMessage(await Q.derivePairBase(carol.priv, dir.alice), m1); } catch { bad = true; }
+  check('carol 拿到密文也解不开', bad);
+  r = await api('POST', '/api/messages', { to: 'nobody', ...enc1 }, alice.token);
+  check('发给不存在的用户 404', r.status === 404);
+
+  console.log('\n[6] 换钥');
+  const newId = await Q.generateIdentity();
+  r = await api('PUT', '/api/keys', { auth: await Q.deriveAuth('bob', 'x-wrong-x'), pubKey: newId.pubJwk }, bob.token);
+  check('换钥需要正确口令', r.status === 401);
+  r = await api('PUT', '/api/keys', { auth: bob.auth, pubKey: newId.pubJwk }, bob.token);
+  check('bob 换钥成功', r.status === 200);
+  r = await api('GET', '/api/users', null, alice.token);
+  const newBobPub = r.data.users.find((u) => u.username === 'bob').pubKey;
+  check('目录中 bob 指纹已变化（客户端 TOFU 可检测）',
+    (await Q.fingerprint(newBobPub)) !== (await Q.fingerprint(dir.bob)));
+
+  console.log('\n[7] 安全头 & 注销');
+  r = await api('GET', '/');
+  check('首页带 CSP 且禁止内联脚本', (r.headers.get('content-security-policy') || '').includes("script-src 'self'"));
+  r = await api('GET', '/..%2fserver.js');
+  check('路径穿越被拦截', r.status === 403 || r.status === 404);
+  await api('POST', '/api/logout', null, carol.token);
+  r = await api('GET', '/api/me', null, carol.token);
+  check('注销后 token 失效', r.status === 401);
+
+  console.log('\n[8] 服务器数据库无明文');
+  await new Promise((res) => setTimeout(res, 500)); // 等待落盘
+  const dbText = fs.readFileSync(path.join(dataDir, 'db.json'), 'utf8');
+  const needles = [SECRET_1, SECRET_2, 'A1B2', 'ZZ-9', ...PASSWORDS, alice.token, bob.token, alice.auth];
+  check('db.json 中搜不到任何明文/口令/token/auth', needles.every((s) => !dbText.includes(s)));
+  check('db.json 中没有私钥（无 JWK d 字段 / 无 pkcs8）', !/"d"\s*:/.test(dbText) && !dbText.includes(alice.blob.ct));
+} catch (e) {
+  failed++;
+  console.error('测试异常：', e);
+} finally {
+  server.kill();
+  fs.rmSync(dataDir, { recursive: true, force: true });
+  console.log(`\n结果：${passed} 通过，${failed} 失败`);
+  process.exit(failed ? 1 : 0);
+}
