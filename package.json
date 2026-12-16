@@ -1,0 +1,12 @@
+{
+  "name": "qclb-chat",
+  "version": "0.1.0",
+  "description": "QCLB 端到端加密聊天 —— 服务器只存密文（M1 原型）",
+  "type": "module",
+  "private": true,
+  "engines": { "node": ">=18" },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test/e2e.mjs"
+  }
+}

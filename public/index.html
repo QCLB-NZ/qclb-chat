@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#1f6feb">
+  <meta name="mobile-web-app-capable" content="yes">
+  <title>QCLB 加密聊天</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon-192.png">
+  <link rel="apple-touch-icon" href="/icon-192.png">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <!-- 登录 / 注册 -->
+  <section id="auth-view" class="auth">
+    <div class="card">
+      <h1>🔒 QCLB 加密聊天</h1>
+      <p class="sub">消息在浏览器内加密，服务器只存密文</p>
+      <div class="tabs">
+        <button id="tab-login" class="tab active" type="button">登录</button>
+        <button id="tab-register" class="tab" type="button">注册</button>
+      </div>
+      <form id="auth-form" autocomplete="on">
+        <label>用户名<input id="f-username" name="username" autocomplete="username" required minlength="3" maxlength="32" pattern="[a-z0-9][a-z0-9_.\-]{2,31}" placeholder="小写字母/数字/._-"></label>
+        <label>口令<input id="f-password" name="password" type="password" autocomplete="current-password" required minlength="8" placeholder="至少 8 位，用于解锁本地私钥"></label>
+        <label class="reg-only hidden">确认口令<input id="f-password2" type="password" autocomplete="new-password" minlength="8"></label>
+        <label class="reg-only invite-row hidden">邀请码<input id="f-invite" autocomplete="off"></label>
+        <button id="auth-submit" class="primary" type="submit">登录</button>
+      </form>
+      <div class="import-row">
+        <label class="link">导入密钥备份<input id="f-import" type="file" hidden></label>
+        <span id="import-status" class="muted"></span>
+      </div>
+      <p id="auth-msg" class="msg"></p>
+      <p class="hint">⚠ 私钥只保存在本浏览器。换设备前请先在聊天界面“导出密钥备份”。忘记口令无法找回私钥。</p>
+    </div>
+  </section>
+
+  <!-- 聊天 -->
+  <section id="chat-view" class="chat hidden">
+    <aside class="sidebar">
+      <header class="me">
+        <div><strong id="me-name"></strong> <span class="muted">（我）</span></div>
+        <div class="fp" title="我的公钥指纹，可与联系人线下核对">指纹 <code id="me-fp"></code></div>
+        <div class="me-actions">
+          <button id="btn-export" type="button">导出密钥备份</button>
+          <button id="btn-logout" type="button">退出</button>
+        </div>
+      </header>
+      <div id="backup-warn" class="banner warn hidden">⚠ 本机密钥尚未备份。清除浏览器数据、手机管家“清理垃圾”都会导致私钥丢失。<button id="btn-backup-now" type="button">立即备份</button></div>
+      <div id="notify-tip" class="banner hidden">开启通知，切到后台时也能提醒新消息<button id="btn-notify" type="button">开启</button></div>
+      <div id="install-tip" class="banner hidden">添加到主屏幕，像 App 一样全屏使用<button id="btn-install" type="button">安装</button></div>
+      <input id="contact-filter" class="filter" placeholder="搜索联系人">
+      <ul id="contacts" class="contacts"></ul>
+    </aside>
+    <main class="conv">
+      <div id="conv-empty" class="empty">← 选择一个联系人开始加密聊天</div>
+      <div id="conv-box" class="conv-box hidden">
+        <header class="conv-head">
+          <div><button id="btn-back" class="back" type="button">←</button> <strong id="peer-name"></strong></div>
+          <div class="fp">对方指纹 <code id="peer-fp"></code></div>
+        </header>
+        <div id="key-warn" class="key-warn hidden">
+          ⚠ 对方的公钥已变更！可能是对方换了设备，也可能是服务器在冒充。请通过电话/当面核对上方的新指纹后再继续。
+          <button id="btn-trust" type="button">已线下核对，信任新密钥</button>
+        </div>
+        <ol id="messages" class="messages"></ol>
+        <form id="send-form" class="send">
+          <textarea id="send-text" rows="1" maxlength="8000" enterkeyhint="send" placeholder="输入消息"></textarea>
+          <button id="send-btn" class="primary" type="submit">发送</button>
+        </form>
+      </div>
+    </main>
+  </section>
+
+  <div id="busy" class="busy hidden"><div>正在进行密钥运算…</div></div>
+  <div id="toast" class="toast hidden"></div>
+</body>
+</html>
