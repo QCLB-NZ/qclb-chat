@@ -26,7 +26,7 @@ def run(browser, url, data):
     errors = []
 
     def register(name, width):
-        context = browser.new_context(viewport={'width': width, 'height': 760}, service_workers='block')
+        context = browser.new_context(viewport={'width': width, 'height': 760}, service_workers='allow')
         page = context.new_page()
         page.set_default_timeout(7000)
         page.on('pageerror', lambda e: errors.append(str(e)))
@@ -37,6 +37,10 @@ def run(browser, url, data):
         page.fill('#f-password2', password)
         page.click('#auth-submit')
         expect(page.locator('#connection')).to_contain_text('已连接')
+        page.evaluate("""async () => {
+            if (!navigator.serviceWorker.controller) await new Promise(resolve =>
+                navigator.serviceWorker.addEventListener("controllerchange", resolve, {once:true}));
+        }""")
         return page
 
     a, b, c = register('alice', 1150), register('bob', 390), register('carol', 1024)
@@ -88,7 +92,7 @@ def run(browser, url, data):
     for page in [b,c]:
         expect(page.locator('.bubble').last).to_contain_text('new group message')
         page.get_by_text('查看图片',exact=False).first.click()
-        page.wait_for_function("document.querySelector('.bubble img')?.naturalWidth===1")
+        expect(page.locator('.bubble img').first).to_have_js_property('naturalWidth', 1)
     assert b.evaluate('document.body.scrollWidth <= innerWidth')
     send(c,'reply to group')
     expect(b.locator('.bubble').last).to_have_text('reply to group')
@@ -112,6 +116,11 @@ def run(browser, url, data):
     contact(a,'Secret team')
     expect(a.locator('.bubble').last).to_have_text('after removal')
     expect(a.locator('.badge')).to_have_count(0)
+    assert a.evaluate('''async () => {
+        const cache = await caches.open('qclb-shell-v2');
+        const urls = (await cache.keys()).map(r => new URL(r.url).pathname);
+        return urls.includes('/app.js') && !urls.some(u => u.startsWith('/api/'));
+    }''')
     assert not errors, errors
     for f in Path(data).rglob('*'):
         if f.is_file():

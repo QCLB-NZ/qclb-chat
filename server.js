@@ -3,6 +3,7 @@
 // 服务器职责：账号认证、公钥目录、密文存储与转发（长轮询）、离线缓存。
 // 服务器永远拿不到：消息明文、用户私钥、用户原始口令（客户端只发送 PBKDF2 派生出的认证值）。
 
+import { isDeepStrictEqual } from 'node:util';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -371,6 +372,10 @@ const routes = {
     if (version !== (old?.version || 0) + 1) throw new HttpError(409, '群资料已更新，请重新打开');
     if (limited('groups:' + username, 20, 60000)) throw new HttpError(429, '操作过于频繁');
     db.groups[group] = { group, members, version, from: username, ...groupCipher(body, members) };
+    const positions = db.reads[group];
+    if (positions) {
+      for (const name of Object.keys(positions)) if (!members.includes(name)) delete positions[name];
+    }
     saveNow();
     changed(new Set([...members, ...(old?.members || [])]));
     return { group, version };
@@ -399,7 +404,9 @@ const routes = {
       if (typeof clientId !== 'string' || !filePattern.test(clientId)) throw new HttpError(400, '消息编号无效');
       const old = db.messages.find(m => m.from === from && m.clientId === clientId);
       if (old) {
-        if (old.ct !== body.ct || old.to !== to || old.group !== group || old.file !== file)
+        if (old.ct !== body.ct || old.iv !== body.iv || old.salt !== body.salt ||
+            old.to !== to || old.group !== group || old.file !== file ||
+            old.version !== version || !isDeepStrictEqual(old.boxes, body.boxes))
           throw new HttpError(409, '重复消息编号');
         return { id: old.id, ts: old.ts };
       }
@@ -498,6 +505,16 @@ function housekeeping() {
     const before = db.messages.length;
     db.messages = db.messages.filter((m) => m.ts >= cutoff);
     if (db.messages.length !== before) changed = true;
+  }
+  const retained = new Set(db.messages.map(m => m.id));
+  for (const [thread, positions] of Object.entries(db.reads)) {
+    for (const [name, id] of Object.entries(positions)) {
+      if (!retained.has(id) || (thread.startsWith('g:') && !db.groups[thread]?.members.includes(name))) {
+        delete positions[name];
+        changed = true;
+      }
+    }
+    if (!Object.keys(positions).length) delete db.reads[thread];
   }
   if (changed) saveNow();
   const linked = new Set(db.messages.map(m => m.file).filter(Boolean));

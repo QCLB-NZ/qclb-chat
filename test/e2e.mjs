@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 // 端到端测试：启动临时服务器，用与浏览器相同的 qcrypto.js 模拟 alice / bob / carol
 // 运行：npm test
 import { spawn } from 'node:child_process';
@@ -132,6 +133,51 @@ try {
   check('carol 拿到密文也解不开', bad);
   r = await api('POST', '/api/messages', { to: 'nobody', ...enc1 }, alice.token);
   check('发给不存在的用户 404', r.status === 404);
+
+  console.log('\n[v2] 群成员、附件和重试');
+  const keys = Object.fromEntries(Object.entries(dir).map(([n,k]) => [n, k.x + '.' + k.y]));
+  const group = 'g:' + randomUUID();
+  const baseFor = name => Q.derivePairBase(alice.priv, dir[name]);
+  async function updateGroup(version, members, actor = alice) {
+    const meta = { group, version, members, from: 'alice' };
+    const cipher = await Q.sealGroup(meta, members, baseFor, { title: SECRET_1 });
+    return api('PUT', '/api/groups', { ...meta, keys, ...cipher }, actor.token);
+  }
+  const members = ['alice', 'bob', 'carol'];
+  check('建群', (await updateGroup(1, members)).status === 200);
+  check('非群主无法修改', (await updateGroup(2, members, bob)).status === 403);
+  const meta = { group, version: 1, from: 'alice', clientId: randomUUID() };
+  const context = 'qclb/file/v1|alice|' + meta.clientId;
+  const { ct, ...attachment } = await Q.sealBytes(Buffer.from(SECRET_2), context);
+  const upload = await fetch(BASE + '/api/files', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + alice.token }, body: ct,
+  });
+  const { id: file } = await upload.json();
+  check('密文上传', upload.ok && !!file);
+  const body = { ...meta, keys, file, ...await Q.sealGroup(meta, members, baseFor, { attachment }) };
+  const post = data => api('POST', '/api/messages', data, alice.token);
+  const sent = await post(body);
+  const { id } = sent.data;
+  check('原样重试返回相同编号', sent.status === 200 && (await post(body)).data.id === id);
+  check('更换密钥封装不能复用编号', (await post({ ...body, boxes: [] })).status === 409);
+  const sync = async user => (await api('GET', '/api/messages?revision=', null, user.token)).data;
+  const inbox = await sync(bob);
+  const msg = inbox.messages.find(m => m.id === id);
+  check('只返回当前成员的封装', !msg.boxes && msg.box.to === 'bob');
+  const payload = await Q.openGroup(bBase, 'bob', msg);
+  const download = () => fetch(BASE + '/api/files?message=' + id, {
+    headers: { Authorization: 'Bearer ' + bob.token },
+  });
+  const bytes = await (await download()).arrayBuffer();
+  check('群成员解密附件', Buffer.from(await Q.openBytes(payload.attachment, bytes, context)).toString() === SECRET_2);
+  check('旧客户端仅收到单聊', !(await api('GET', '/api/messages', null, bob.token)).data.messages.some(m => m.group));
+  await api('POST', '/api/read', { id }, bob.token);
+  check('群主收到回执', (await sync(alice)).reads[group]?.bob === id);
+  check('移除成员', (await updateGroup(2, ['alice','carol'])).status === 200);
+  check('清除离群成员回执', !(await sync(alice)).reads[group]?.bob);
+  check('离群后无法下载', (await download()).status === 404);
+  check('离群后无法已读', (await api('POST', '/api/read', { id }, bob.token)).status === 404);
+  check('旧版本无法新发', (await post({ ...body, clientId: randomUUID(), file: undefined })).status === 409);
 
   console.log('\n[6] 换钥');
   const newId = await Q.generateIdentity();
