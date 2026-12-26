@@ -5,6 +5,7 @@ import { parseLink, unpackLink } from './device-link.js';
 import { createInvitation } from './invitations.js';
 import { initGroupInbox } from './group-inbox.js';
 import { groupMembers } from './group-members.js';
+import { initLiveChat } from './live-chat.js';
 import { initMessageSearch } from './message-search.js';
 import { initTimeline } from './timeline.js';
 import { initContacts } from './contacts.js';
@@ -455,6 +456,7 @@ function toggleDrafts() {
   } catch { toast('浏览器存储不可用'); }
 }
 async function logout(expired = false) {
+  liveChat.reset();
   reminders?.stop();
   documents?.cancel();
   S.preferences.clear();
@@ -589,6 +591,16 @@ function checkedKeys(names) {
     return [name, u.pubKey.x + '.' + u.pubKey.y];
   }));
 }
+const liveChat = initLiveChat({
+  session:() => ({ enabled:S.config.experimentalMls === true, ready:S.ready, active:S.active,
+    token:S.token, me:S.me, myFp:S.myFp }),
+  fingerprint:peer => {
+    const member = S.users.get(peer);
+    return member && !member.keyChanged && member.fp === S.known[peer] ? member.fp : null;
+  },
+  getBase, checkedKeys, api, toast,
+});
+
 async function syncState(r, token, gen) {
   if (r.directory !== S.directory) await loadDirectory(token);
   const groups = new Map();
@@ -724,7 +736,7 @@ async function pollLoop() {
     try {
       const ctrl = S.pollAbort = new AbortController();
       const url = '/api/messages?since=' + S.lastId + '&revision=' +
-        encodeURIComponent(S.revision) + '&recalls=1&wait=' + (S.ready ? 25 : 0);
+        encodeURIComponent(S.revision) + liveChat.query() + '&recalls=1&wait=' + (S.ready ? 25 : 0);
       const r = await api('GET', url, null, ctrl.signal);
       if (!current(token) || gen !== S.pollGen) break;
       S.recallWindowMs = r.recallWindowMs || 0;
@@ -737,6 +749,8 @@ async function pollLoop() {
         S.lastId = m.id; // Only advance after processing this ordered poll result.
       }
       if (!S.ready && r.messages.length < 200) { S.ready = true; scheduleCache(); }
+      await liveChat.sync(r.live);
+      if (!current(token) || gen !== S.pollGen) break;
       connection(S.ready ? '已连接 · 端到端加密' : '同步历史消息…');
       $('create-group').disabled = !S.directory;
       if (r.messages.length) renderContacts();
@@ -1601,6 +1615,7 @@ async function init() {
   $('storage-close').onclick = () => $('storage-dialog').close();
   $('conversation-settings').onclick = () => {
     loadConversationSettings();
+    liveChat.refresh();
     $('conversation-dialog').showModal();
   };
   $('conversation-close').onclick = () => $('conversation-dialog').close();
@@ -1686,6 +1701,7 @@ async function init() {
   // A slow server must not block the offline reader or native form guards.
   api('GET', '/api/config', null, AbortSignal.timeout(8000)).then(config => {
     S.config = config;
+    if (S.token && S.me && config.experimentalMls) pollLoop();
     if (S.mode === 'register') document.querySelector('.invite-row').classList.toggle('hidden', !config.inviteRequired);
   }).catch(() => {});
   if (!androidShell && 'serviceWorker' in navigator) {

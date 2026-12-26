@@ -371,3 +371,35 @@ button.danger { color:white; background:#b42334; border-color:#b42334; }
 #backup-form label { display:block; margin-bottom:14px; }
 #backup-form input { margin-top:5px; }
 #backup-form button { width:100%; min-height:38px; }
+
+/* A separate surface keeps experimental messages out of normal history, drafts and search. */
+#live-inbox, #live-notice, #live-start { color:#125e58; background:#e4f6f2; border:0; font-weight:600; padding:10px 12px; }
+#live-inbox { margin:0 18px 10px; text-align:left; border-radius:10px; }
+#live-notice { border-radius:0; }
+@media(min-width:701px){ #live-notice { display:none; } }
+#live-start { width:100%; }
+#live-dialog { width:min(490px,95vw); padding:clamp(14px,4vw,24px); }
+#live-dialog[open] { display:flex; flex-direction:column; gap:12px; }
+#live-title small { background:#e4f6f2; color:#12665d; padding:3px 9px; border-radius:18px; font-size:12px; vertical-align:middle; }
+#live-header, .live-controls, #live-form { display:flex; align-items:center; gap:8px; }
+#live-header { justify-content:space-between; min-width:0; }
+#live-peer { overflow-wrap:anywhere; }
+#live-clock { font-variant-numeric:tabular-nums; white-space:nowrap; color:#546780; font-size:13px; }
+#live-review { overflow:auto; }
+#live-review p { margin:0 0 11px; line-height:1.65; }
+#live-warning { color:#824711; background:#fff4df; padding:10px 12px; border-radius:10px; }
+.live-fingerprints { background:#f2f5fa; padding:11px 13px; border-radius:12px; display:grid; gap:6px; }
+.live-fingerprints span { color:#526882; font-size:12px; }
+.live-fingerprints code { font-size:13px; color:#233d5f; overflow-wrap:anywhere; }
+#live-review label { display:flex; align-items:center; gap:9px; padding:14px 0; cursor:pointer; }
+#live-verified { width:18px; height:18px; accent-color:var(--accent); }
+.live-controls button { flex:1; min-height:42px; }
+#live-status { color:#46637a; margin:0; font-size:13px; }
+#live-status:empty { display:none; }
+#live-room:not([hidden]) { min-height:0; display:flex; flex-direction:column; gap:12px; }
+#live-list { flex:1 1 min(400px,50dvh); min-height:80px; background:#eff7f7; border-radius:15px; padding:14px; margin:0; display:flex; flex-direction:column; overflow:auto; overscroll-behavior:contain; gap:9px; }
+#live-list:empty::before { content:'仅限双方当前设备 · 最多 30 分钟'; margin:auto; font-size:13px; text-align:center; color:#4a676d; }
+#live-list li { align-self:flex-start; max-width:86%; list-style:none; white-space:pre-wrap; overflow-wrap:anywhere; background:white; border-radius:6px 14px 14px; padding:9px 12px; }
+#live-list .mine { align-self:flex-end; background:#116a64; color:#fff; border-radius:14px 6px 14px 14px; }
+#live-input { min-width:0; flex:1; padding:10px; min-height:42px; border-radius:10px; resize:vertical; max-height:20dvh; }
+#live-send { background:#116a64; border-color:#116a64; min-height:42px; }

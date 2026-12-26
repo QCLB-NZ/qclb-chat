@@ -73,3 +73,5 @@ jobs:
           python -m playwright install --with-deps chromium
       - name: Test three clients on a temporary local server
         run: python -u test/browser.py
+      - name: Exercise two temporary sessions on an isolated opt-in server
+        run: python -u test/browser_live.py
