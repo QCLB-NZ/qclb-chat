@@ -139,3 +139,9 @@ button.danger { color:white; background:#b42334; border-color:#b42334; }
 #revoke-form label { margin:12px 0; display:block; }
 #revoke-form input { margin-top:4px; }
 #devices-status { margin:12px 0 0; font-size:13px; }
+
+.import-row { display:flex; align-items:center; flex-wrap:wrap; gap:8px 14px; }
+#link-form input { margin:4px 0 12px; }
+#link-code:not([hidden]) { display:block; width:min(100%, 320px); margin:auto; image-rendering:pixelated; }
+.warning-text { color:#85440d; background:#fff5de; border-radius:8px; padding:10px; }
+#link-status { text-align:center; }

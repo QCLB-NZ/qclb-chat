@@ -31,6 +31,8 @@
         <button type="button" id="offline-read">离线查看本机缓存</button>
       </form>
       <div class="import-row">
+        <button type="button" id="link-receive">扫码关联已有设备</button>
+        <input type="file" id="link-file" hidden accept="image/*">
         <label class="link">导入密钥备份<input id="f-import" type="file" hidden></label>
         <button type="button" class="hidden" id="cancel-import">取消导入</button>
         <span id="import-status" class="muted"></span>
@@ -94,6 +96,7 @@
       <button id="devices-close" type="button">关闭</button>
     </div>
     <p class="muted">每次登录对应一个会话。退出会停止同步，无法删除该设备上已有的密钥、缓存或下载。</p>
+    <button type="button" class="primary" id="link-open">关联新设备</button>
     <ul id="devices-list"></ul>
     <div class="device-actions">
       <button id="devices-refresh" type="button">刷新</button>
@@ -108,6 +111,20 @@
       </div>
     </form>
     <p id="devices-status" role="status"></p>
+  </dialog>
+  <dialog id="link-dialog" aria-labelledby="link-title">
+    <div class="dialog-head">
+      <h2 id="link-title">关联新设备</h2>
+      <button id="link-close" type="button">关闭</button>
+    </div>
+    <p>在自己的新设备登录页点「扫码关联已有设备」，拍摄此码，再输入账号口令。会同步本机身份密钥及已记录的联系人指纹。</p>
+    <p class="warning-text">请勿分享或转发。新设备可以解密保留的历史消息，退出会话无法撤回密钥。</p>
+    <form id="link-form">
+      <label>本机验证口令<input id="link-password" type="password" autocomplete="current-password" required minlength="8"></label>
+      <button class="primary" type="submit" id="link-create">生成一次性关联码</button>
+    </form>
+    <canvas id="link-code" aria-label="给我的新设备扫描的一次性关联码" hidden></canvas>
+    <p id="link-status" role="status"></p>
   </dialog>
   <dialog id="offline-dialog" aria-label="离线缓存">
     <div class="tools"><strong>离线缓存 · 只读</strong><button id="offline-close">关闭</button></div>

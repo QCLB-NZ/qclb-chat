@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { prepareLink, parseLink, unpackLink } from '../public/device-link.js';
 import * as Q from '../public/qcrypto.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -329,6 +330,60 @@ try {
   check('非对象 JSON 返回客户端错误',
     (await api('POST', '/api/sessions/revoke', [], alice.token)).status === 400);
 
+  console.log('\n[关联] 短时设备关联与单次领取');
+  const origin = 'https://chat.example';
+  const trust = { bob: await Q.fingerprint(dir.bob) };
+  const link = await prepareLink(origin, alice.blob, trust);
+  const invite = parseLink(link.qr, origin);
+  const claim = { id:invite.id };
+  const relay = (action, data, token) => api('POST', '/api/links' + action, data, token);
+  const receiver = await signIn(alice);
+  const postLink = (data = link.request, token = alice.token) => relay('', data, token);
+  check('二维码不携带备份，服务请求不包含二维码密钥或联系人指纹',
+    !link.qr.includes(alice.blob.ct) && ![invite.key, alice.blob.ct, trust.bob].some(x => JSON.stringify(link.request).includes(x)));
+  let otherOrigin = false;
+  try { parseLink(link.qr, 'https://elsewhere.example'); } catch { otherOrigin = true; }
+  check('拒绝跨站关联码', otherOrigin);
+  check('拒绝失效的公钥和无效的加密参数',
+    (await postLink({ ...link.request, publicKey:'old' })).status === 409 &&
+    (await postLink({ ...link.request, iv:'bad' })).status === 400);
+  const created = await postLink();
+  check('关联有效期不超过 3 分钟', created.status === 200 && created.data.ttl > 0 && created.data.ttl <= 180000);
+  check('关联密文不写入数据库', !fs.readFileSync(dbFile, 'utf8').includes(link.request.ct));
+  check('未登录、发送方及其他账号不可领取',
+    (await relay('/receive', claim)).status === 401 &&
+    (await relay('/receive', claim, alice.token)).status === 404 &&
+    (await relay('/receive', claim, bob.token)).status === 404);
+  await relay('/cancel', claim, bob.token);
+  check('其他账号不能取消关联', (await relay('/status', claim, alice.token)).data.active);
+  const takes = await Promise.all([relay('/receive', claim, receiver), relay('/receive', claim, receiver)]);
+  check('两个请求同时领取时只允许成功一次', takes.filter(x => x.status === 200).length === 1 &&
+    takes.filter(x => x.status === 404).length === 1 && !(await relay('/status', claim, alice.token)).data.active);
+  const transferred = takes.find(x => x.status === 200).data;
+  const decoded = await unpackLink(invite, transferred);
+  check('接收端复原封装备份和已记录的指纹', decoded.blob.ct === alice.blob.ct && decoded.known.bob === trust.bob);
+  for (const altered of [{ ...invite, id:randomUUID() }, { ...invite, key:Q.b64enc(Q.randomBytes(32)) }]) {
+    let rejected = false;
+    try { await unpackLink(altered, transferred); } catch { rejected = true; }
+    check('拒绝错误的关联编号或二维码密钥', rejected);
+  }
+  const nextLink = await prepareLink(origin, alice.blob, trust);
+  const nextClaim = { id:nextLink.request.id };
+  await postLink();
+  await postLink(nextLink.request);
+  check('新码取代旧码', (await relay('/receive', claim, receiver)).status === 404);
+  await relay('/cancel', nextClaim, alice.token);
+  check('取消后无法领取', (await relay('/receive', nextClaim, receiver)).status === 404);
+  await postLink(link.request, receiver);
+  await api('POST', '/api/logout', null, receiver);
+  check('签发端退出后旧码失效', (await relay('/receive', claim, alice.token)).status === 404);
+  await postLink();
+  await stop();
+  await start();
+  check('服务重启清空临时关联', !(await relay('/status', claim, alice.token)).data.active);
+  const bobLink = await prepareLink(origin, bob.blob, {});
+  check('换钥前可生成关联码', (await postLink(bobLink.request, bob.token)).status === 200);
+
   console.log('\n[6] 换钥');
   const newId = await Q.generateIdentity();
   check('密钥版本不符时不覆盖公钥',
@@ -343,6 +398,8 @@ try {
   check('换钥需要正确口令', r.status === 401);
   r = await api('PUT', '/api/keys', { auth: bob.auth, pubKey: newId.pubJwk }, bob.token);
   check('bob 换钥成功', r.status === 200);
+  check('换钥后清理当前设备签发的旧码',
+    !(await relay('/status', { id:bobLink.request.id }, bob.token)).data.active);
   check('换钥后其他会话全部失效', (await api('GET','/api/me',null,bobSecond)).status === 401 &&
     (await sessions(bob.token)).length === 1);
   check('换钥后拒绝旧单聊密钥', (await post(direct)).status === 409);

@@ -1,6 +1,7 @@
 // QCLB 前端：UI、状态、长轮询。所有加密运算在 qcrypto.js 中完成。
 // 渲染一律使用 textContent，不使用 innerHTML，防止 XSS 窃取内存中的私钥。
 import { identityCode, drawCode, readCode } from './verify.js';
+import { parseLink, unpackLink } from './device-link.js';
 import { initDevices } from './devices.js';
 import * as Q from './qcrypto.js';
 
@@ -12,7 +13,7 @@ const USERNAME_RE = /^[a-z0-9][a-z0-9_.-]{2,31}$/;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const S = {
-  mode: 'login', config: {}, importedBlob: null,
+  mode: 'login', config: {}, importedBlob: null, incomingLink: null,
   token: null, me: null, priv: null, myPub: null, myFp: '',
   users: new Map(),   // name -> {username, pubKey, fp, keyChanged}
   known: {},          // name -> fp
@@ -64,7 +65,10 @@ function authMsg(text, ok = false) {
 const fmtTime = (ts) => new Date(ts).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
 
 // ---------------- 登录 / 注册 ----------------
+let importVersion = 0;
 function clearImport() {
+  importVersion++;
+  S.incomingLink = null;
   S.importedBlob = null;
   $('import-status').textContent = '';
   $('cancel-import').classList.add('hidden');
@@ -87,8 +91,9 @@ async function onAuthSubmit(ev) {
   const username = $('f-username').value.trim().toLowerCase();
   const password = $('f-password').value;
   if (!USERNAME_RE.test(username)) return authMsg('用户名需为 3-32 位小写字母/数字/._-');
-  if (S.importedBlob && S.importedBlob.username !== username)
-    return authMsg('账号与备份不一致，请先取消导入或改用备份中的账号');
+  const source = S.incomingLink || S.importedBlob;
+  if (source && source.username !== username)
+    return authMsg('账号不一致，请先取消导入或改用关联的账号');
   if (password.length < 8) return authMsg('口令至少 8 位');
   try {
     if (S.mode === 'register') {
@@ -124,11 +129,26 @@ async function replaceServerKey(username, password, previous) {
 }
 
 async function login(username, password) {
+  const link = S.incomingLink;
+  const backup = S.importedBlob;
+  importVersion++;
   const auth = await Q.deriveAuth(username, password);
   const r = await api('POST', '/api/login', { username, auth });
   S.token = r.token;
   try {
-    const imported = S.importedBlob && S.importedBlob.username === username ? S.importedBlob : null;
+    let transfer;
+    const serverFp = await Q.fingerprint(r.user.pubKey);
+    if (link) {
+      // Never turn a failed link into an account key replacement.
+      if (link.username !== username || link.fp !== serverFp) {
+        clearImport();
+        throw new Error('关联码与服务器当前身份不符，请在原设备核对指纹');
+      }
+      clearImport();
+      const payload = await api('POST', '/api/links/receive', { id:link.id }, AbortSignal.timeout(15000));
+      transfer = await unpackLink(link, payload);
+    }
+    const imported = transfer?.blob || backup;
     let blob = imported || JSON.parse(localStorage.getItem(LS_ID(username)) || 'null');
 
     const previousKey = r.user.pubKey.x + '.' + r.user.pubKey.y;
@@ -143,7 +163,6 @@ async function login(username, password) {
 
     const id = await Q.unwrapIdentity(blob, username, password);
     const localFp = await Q.fingerprint(id.pubJwk);
-    const serverFp = await Q.fingerprint(r.user.pubKey);
     let replacing = false;
     if (imported && localStorage.getItem(LS_ID(username))) {
       let previous;
@@ -154,6 +173,7 @@ async function login(username, password) {
           throw new Error('已取消恢复');
       }
     }
+    if (link && localFp !== serverFp) throw new Error('关联身份不匹配');
     if (!needsNewKey && localFp !== serverFp) {
       const ok = confirm('服务器上登记的公钥与本机私钥不一致（可能你在其他设备重新生成过密钥）。\n\n' +
         '点“确定”：用本机密钥覆盖服务器公钥（其他设备上的密钥随之失效）。\n点“取消”：放弃登录。');
@@ -163,7 +183,14 @@ async function login(username, password) {
     if (imported) {
       localStorage.setItem(LS_ID(username), JSON.stringify(blob));
       if (replacing) localStorage.removeItem(cacheKey(username));
-      localStorage.setItem(LS_BACKUP(username), '1'); // 从备份导入，说明已有备份
+      if (transfer) {
+        // A trusted fingerprint on this device wins over the transferred copy.
+        const existing = JSON.parse(localStorage.getItem(LS_KNOWN(username)) || '{}');
+        localStorage.setItem(LS_KNOWN(username), JSON.stringify({ ...transfer.known, ...existing }));
+        if (replacing) localStorage.removeItem(LS_BACKUP(username));
+      } else {
+        localStorage.setItem(LS_BACKUP(username), '1');
+      }
     }
 
     S.me = username; S.priv = id.privateKey; S.myPub = id.pubJwk; S.myFp = localFp;
@@ -181,8 +208,20 @@ async function onImport(ev) {
   const file = ev.target.files[0];
   ev.target.value = '';
   if (!file) return;
+  clearImport();
+  const version = importVersion;
   try {
-    clearImport();
+    if (ev.target.id === 'link-file') {
+      const link = parseLink(await readCode(file), location.origin);
+      if (version !== importVersion) return;
+      S.incomingLink = link;
+      $('cancel-import').classList.remove('hidden');
+      $('f-username').value = link.username;
+      setMode('login');
+      $('import-status').textContent = '即将关联 ' + link.username + '，请核对原设备指纹 ' + link.fp + '，然后输入口令登录。';
+      $('f-password').focus();
+      return;
+    }
     if (file.size > 16384) throw new Error();
     const blob = JSON.parse(await file.text());
     if (blob.v !== 1 || !blob.username || !blob.ct || !blob.pub) throw new Error();
@@ -190,13 +229,17 @@ async function onImport(ev) {
         blob.pub.d !== undefined || Q.b64dec(blob.iv).length !== 12 || Q.b64dec(blob.salt).length !== 16)
       throw new Error();
     const fp = await Q.fingerprint(blob.pub);
+    if (version !== importVersion) return;
     S.importedBlob = blob;
     $('cancel-import').classList.remove('hidden');
     $('f-username').value = blob.username;
     setMode('login');
     $('import-status').textContent = `已载入 ${blob.username} 的备份，指纹 ${fp}。登录后验证并恢复`;
-  } catch {
-    $('import-status').textContent = '不是有效的 QCLB 密钥备份文件';
+  } catch (err) {
+    if (version !== importVersion) return;
+    $('import-status').textContent = ev.target.id === 'link-file'
+      ? (err.name === 'Error' ? err.message : '关联码无法识别，请重新拍摄')
+      : '不是有效的 QCLB 密钥备份文件';
   }
 }
 
@@ -940,7 +983,10 @@ async function init() {
     $('auth-submit').disabled = true;
     return;
   }
-  closeDevices = initDevices({ api, session:() => ({ username:S.me, token:S.token }) });
+  closeDevices = initDevices({ api, session:() => ({
+    username:S.me, token:S.token, fp:S.myFp, known:S.known,
+    identity:() => localStorage.getItem(LS_ID(S.me)),
+  }) });
   $('tab-login').addEventListener('click', () => setMode('login'));
   $('tab-register').addEventListener('click', () => setMode('register'));
   $('auth-form').addEventListener('submit', onAuthSubmit);
@@ -952,6 +998,8 @@ async function init() {
     $('offline-list').replaceChildren();
   };
   $('cache-toggle').onclick = toggleCache;
+  $('link-receive').onclick = () => $('link-file').click();
+  $('link-file').onchange = onImport;
   $('f-import').addEventListener('change', onImport);
   $('btn-logout').addEventListener('click', () => logout(false));
   $('btn-export').addEventListener('click', onExport);

@@ -306,6 +306,74 @@ const attachmentRoutes = {
     fs.createReadStream(filePath(m.file)).on('error', () => res.destroy()).pipe(res);
   },
 };
+// One-use transfer of an encrypted identity between authenticated sessions.
+// Never persist requests, QR secrets or backup contents in db.json.
+const deviceLinks = new Map();
+const linkLifetime = 3 * 60 * 1000;
+function removeLink(id) {
+  const entry = deviceLinks.get(id);
+  if (entry) {
+    clearTimeout(entry.timer);
+    deviceLinks.delete(id);
+  }
+}
+function activeLink(id) {
+  const entry = deviceLinks.get(id);
+  if (!entry) return;
+  const session = db.sessions[entry.owner];
+  if (!session || session.exp <= Date.now() || entry.expiresAt <= Date.now()) {
+    removeLink(id);
+    return;
+  }
+  return entry;
+}
+
+const linkRoutes = {
+  'POST /api/links': async req => {
+    authUser(req);
+    const { id, iv, ct, publicKey } = await readJson(req);
+    const { username, sessionKey } = authUser(req);
+    if (typeof id !== 'string' || !filePattern.test(id) || !isB64(iv, 12) ||
+        !isB64(ct) || ct.length > 96 * 1024 || b64len(ct) < 16)
+      throw new HttpError(400, '设备关联请求无效或过大');
+    checkKeys({ [username]:publicKey }, [username]);
+    if (limited('link:' + username, 10, 600000))
+      throw new HttpError(429, '创建过于频繁，请稍后再试');
+    if (activeLink(id)) throw new HttpError(409, '请重新生成关联码');
+    // At most one pending transfer per account and a bounded global backlog.
+    for (const [key, item] of deviceLinks) if (item.username === username) removeLink(key);
+    if (deviceLinks.size >= 128) throw new HttpError(503, '设备关联繁忙，请稍后再试');
+    const ttl = Math.min(linkLifetime, db.sessions[sessionKey].exp - Date.now());
+    if (ttl <= 0) throw new HttpError(401, '登录已过期');
+    const expiresAt = Date.now() + ttl;
+    const timer = setTimeout(() => removeLink(id), ttl).unref();
+    deviceLinks.set(id, { username, owner:sessionKey, expiresAt, iv, ct, timer });
+    return { ttl };
+  },
+  'POST /api/links/status': async req => {
+    const { id } = await readJson(req);
+    const { sessionKey } = authUser(req);
+    const entry = activeLink(id);
+    return { active:entry?.owner === sessionKey };
+  },
+  'POST /api/links/cancel': async req => {
+    const { id } = await readJson(req);
+    const { sessionKey } = authUser(req);
+    if (activeLink(id)?.owner === sessionKey) removeLink(id);
+    return { ok:true };
+  },
+  'POST /api/links/receive': async req => {
+    const { id } = await readJson(req);
+    const { username, sessionKey } = authUser(req);
+    const entry = activeLink(id);
+    if (!entry || entry.username !== username || entry.owner === sessionKey)
+      throw new HttpError(404, '关联码已使用或失效，请在原设备重新生成');
+    // No await between lookup and deletion: simultaneous claims cannot both win.
+    removeLink(id);
+    return { iv:entry.iv, ct:entry.ct };
+  },
+};
+
 // Session handles are stable across restarts, but are neither bearer tokens nor
 // the hashes used for authentication. Legacy records do not need a migration.
 const sessionHandle = key => sha256hex('qclb/session/v1|' + key).slice(0, 32);
@@ -332,6 +400,7 @@ function endSessions(keys, next = db) {
   const sessions = { ...db.sessions };
   for (const key of keys) delete sessions[key];
   saveNow({ ...next, sessions });
+  for (const [id, item] of deviceLinks) if (keys.has(item.owner)) removeLink(id);
   for (const w of waiters) if (keys.has(w.sessionKey)) answer(w, true);
 }
 
@@ -442,11 +511,13 @@ const routes = {
     const removed = new Set(Object.keys(db.sessions).filter(key =>
       key !== me.sessionKey && db.sessions[key].u === me.username));
     endSessions(removed, { ...db, users: { ...db.users, [me.username]: updated } });
+    for (const [id, item] of deviceLinks) if (item.username === me.username) removeLink(id);
     directoryChanged();
     return { ok: true, user: publicUser(updated) };
   },
 
   ...sessionRoutes,
+  ...linkRoutes,
   ...attachmentRoutes,
 
   // 群主创建 / 更新成员。每次更新必须提交新版本和新的加密群名。
