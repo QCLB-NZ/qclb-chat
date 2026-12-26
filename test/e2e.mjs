@@ -8,6 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prepareLink, parseLink, unpackLink } from '../public/device-link.js';
 import * as Q from '../public/qcrypto.js';
+import { create as backup, rehearse } from '../tools/backup.mjs';
 import { testUploads } from './uploads.mjs';
 import { testAlerts, alertClient } from './alerts.mjs';
 import { testModeration } from './moderation.mjs';
@@ -178,8 +179,17 @@ try {
 
   await stop();
   // Recreate the pre-group database layout with real users, sessions and ciphertext.
-  const { groups, reads, ...legacy } = JSON.parse(fs.readFileSync(dbFile));
+  const { groups, reads, invitations, ...legacy } = JSON.parse(fs.readFileSync(dbFile));
   fs.writeFileSync(dbFile, JSON.stringify(legacy));
+  const trial = fs.mkdtempSync(path.join(os.tmpdir(), 'qclb-old-version-'));
+  try {
+    const target = path.join(trial, 'backup');
+    const snapshot = backup(dataDir, target);
+    const result = await rehearse(target, snapshot.sha256);
+    check('旧版真实密文和会话通过离线升级演练，源库未改动', result.after.messages === 2 &&
+      result.after.users === 3 && result.after.sessions === snapshot.sessions &&
+      fs.readFileSync(dbFile, 'utf8') === JSON.stringify(legacy));
+  } finally { fs.rmSync(trial, { recursive:true, force:true }); }
   await start();
   const upgraded = await api('GET', '/api/messages?revision=', null, bob.token);
   check('旧库升级保留会话及单聊密文', upgraded.data.groups.length === 0 &&
@@ -502,6 +512,16 @@ try {
   const needles = [SECRET_1, SECRET_2, 'A1B2', 'ZZ-9', ...PASSWORDS, alice.token, bob.token, alice.auth];
   check('db.json 中搜不到任何明文/口令/token/auth', needles.every((s) => !dbText.includes(s)));
   check('db.json 中没有私钥（无 JWK d 字段 / 无 pkcs8）', !/"d"\s*:/.test(dbText) && !dbText.includes(alice.blob.ct));
+  await stop();
+  const currentTrial = fs.mkdtempSync(path.join(os.tmpdir(), 'qclb-current-version-'));
+  try {
+    const target = path.join(currentTrial, 'backup');
+    const snapshot = backup(dataDir, target);
+    const result = await rehearse(target, snapshot.sha256, 0);
+    check('混合群聊、回执、撤回与换钥数据能通过完整备份及升级演练',
+      result.after.groups > 0 && result.after.messages === snapshot.messages &&
+      result.after.attachments === snapshot.attachments && fs.readFileSync(dbFile, 'utf8') === dbText);
+  } finally { fs.rmSync(currentTrial, { recursive:true, force:true }); }
 } catch (e) {
   failed++;
   console.error('测试异常：', e);
