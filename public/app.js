@@ -4,6 +4,7 @@ import { identityCode, drawCode, readCode } from './verify.js';
 import { parseLink, unpackLink } from './device-link.js';
 import { initDevices } from './devices.js';
 import { initVoice } from './voice.js';
+import { reactionText, emojis, canReact, makeReaction, applyReaction, counts } from './reactions.js';
 import { backupEnvelope, readBackup, initBackupCheck } from './backup.js';
 import * as Q from './qcrypto.js';
 
@@ -544,6 +545,15 @@ async function syncState(r, token, gen) {
 function remember(name, m) {
   if (S.seen.has(m.id)) return;
   S.seen.add(m.id);
+  if (m.reaction) {
+    const target = S.msgs.get(name)?.find(item => item.id === m.reaction.id);
+    if (applyReaction(target, m) && name === S.active) {
+      const row = $('messages').querySelector('[data-message="' + target.id + '"]');
+      if (row) drawReactions(row, target);
+      if (reactionTarget === target) drawPicker();
+    }
+    return;
+  }
   if (!isGroup(name)) scheduleCache();
   const list = S.msgs.get(name) || [];
   S.msgs.set(name, list);
@@ -570,13 +580,14 @@ async function receive(m, initial, token, gen) {
     item.text = data.t;
     item.attachment = data.attachment;
     item.quote = typeof data.quote === 'string' ? data.quote : '';
+    if (data.reaction && data.t === reactionText && !m.file && !item.quote) item.reaction = data.reaction;
   } catch {
     item.text = '⚠ 无法解密（密钥不匹配或内容被篡改）'; item.bad = true;
   }
   if (!current(token) || gen !== S.pollGen || S.seen.has(m.id)) return;
   remember(name, item);
   if (mine && m.clientId) clearPending(name, m.clientId);
-  if (!mine && !initial) notifyIncoming(name);
+  if (!mine && !initial && !item.reaction) notifyIncoming(name);
 }
 
 async function pollLoop() {
@@ -701,11 +712,13 @@ function renderConvHead() {
     g ? '请先在单聊核对以下成员的新指纹：' + changed.join('、') : '对方公钥已变更，请通过其他渠道核对指纹。';
   for (const id of ['send-text','send-btn','attach']) $(id).disabled = disabled;
   if (disabled) cancelVoice?.();
+  if (disabled || !canReact(reactionTarget, g)) closeReactions();
   $('voice').disabled = disabled || !!S.drafts.get(name)?.file;
   $('send-text').placeholder = disabled ? '核对密钥后才能发送' : '输入消息';
   renderQueue();
 }
 function openConv(name, push = true) {
+  closeReactions();
   if (S.active !== name) cancelVoice?.();
   if (push && S.active !== name) history.pushState({ conv: name }, '');
   S.active = name;
@@ -718,6 +731,7 @@ function openConv(name, push = true) {
   if (!$('send-text').disabled && !matchMedia('(pointer: coarse)').matches) $('send-text').focus();
 }
 function closeConv() {
+  closeReactions();
   cancelVoice?.();
   closeVerification();
   S.active = null;
@@ -735,6 +749,54 @@ function autoGrow() {
   ta.style.height = 'auto';
   ta.style.height = Math.min(ta.scrollHeight + 2, 140) + 'px';
 }
+let reactionTarget;
+function closeReactions() {
+  if (!reactionTarget) return;
+  reactionTarget = null;
+  $('reaction-options').replaceChildren();
+  $('reaction-people').replaceChildren();
+  $('reaction-dialog').close();
+}
+function drawPicker() {
+  const m = reactionTarget;
+  const options = $('reaction-options'), people = $('reaction-people');
+  options.replaceChildren(); people.replaceChildren();
+  for (const emoji of emojis) {
+    const option = button(emoji, () => {
+      closeReactions();
+      const name = S.active;
+      if (!name || $('send-btn').disabled || !canReact(m, S.groups.get(name)) || !S.msgs.get(name)?.includes(m)) return;
+      if (S.queue.get(name)?.some(job => job.reaction?.id === m.id)) return toast('此消息已有待发送的回应');
+      enqueue(name, { text:reactionText, reaction:makeReaction(m, S.me, emoji) });
+    });
+    option.setAttribute('aria-pressed', String(m.reactions?.get(S.me)?.emoji === emoji));
+    options.append(option);
+  }
+  for (const [emoji, names] of counts(m)) {
+    const line = document.createElement('p');
+    line.textContent = emoji + '　' + names.join('、');
+    people.append(line);
+  }
+}
+function openReactions(m) {
+  if ($('send-btn').disabled) return toast('请先核对会话密钥');
+  if (!canReact(m, S.groups.get(S.active))) return toast('新成员无法查看这条历史消息，不能发送回应');
+  reactionTarget = m;
+  drawPicker();
+  $('reaction-dialog').showModal();
+}
+function drawReactions(row, m) {
+  const el = row.querySelector('.reactions');
+  const follow = nearBottom();
+  el.replaceChildren();
+  for (const [emoji, names] of counts(m)) {
+    const chip = button(emoji + ' ' + names.length, () => openReactions(m));
+    chip.title = names.join('、');
+    chip.setAttribute('aria-pressed', String(names.includes(S.me)));
+    el.append(chip);
+  }
+  if (row.isConnected && follow) $('messages').scrollTop = $('messages').scrollHeight;
+}
 function applyRecall(name, event) {
   const { recalledId:id, from, ts, clientId } = event;
   const list = S.msgs.get(name);
@@ -742,6 +804,10 @@ function applyRecall(name, event) {
   if (index >= 0 && list[index].recalled) return;
   const notice = { id, from, ts, recalled:true, text:(from === S.me ? '我' : from) + '撤回了一条消息' };
   if (from === S.me && clientId) clearPending(name, clientId);
+  if (reactionTarget?.id === id) closeReactions();
+  for (const job of S.queue.get(name) || []) {
+    if (job.reaction?.id === id) clearPending(name, job.id);
+  }
   const draft = S.drafts.get(name);
   if (draft?.quoteId === id) {
     delete draft.quote;
@@ -839,6 +905,7 @@ function appendMessage(m, scroll) {
     updateDraft({ quote: m.from + '：' + label(m).slice(0,160), quoteId:m.id });
     $('send-text').focus();
   }));
+  if (!m.bad) meta.append(button('回应', () => openReactions(m)));
   const expires = m.ts + S.recallWindowMs;
   if (mine && S.recallWindowMs && expires > Date.now() + S.clockOffset) {
     const name = S.active;
@@ -847,7 +914,11 @@ function appendMessage(m, scroll) {
     meta.append(control);
     if (!recallTimer) recallTimer = setTimeout(expireControls, 1000);
   }
-  li.append(b, meta); ol.append(li);
+  const reactions = document.createElement('div');
+  reactions.className = 'reactions';
+  li.append(b, reactions, meta);
+  if (m.reactions) drawReactions(li, m);
+  ol.append(li);
   if (scroll && (follow || mine)) ol.scrollTop = ol.scrollHeight;
 }
 
@@ -938,7 +1009,7 @@ function renderQueue() {
   for (const job of S.queue.get(S.active) || []) {
     const line = document.createElement('div'); line.className = 'pending';
     const info = document.createElement('span');
-    info.textContent = (job.error || '发送中') + ' · ' + (job.file?.name || job.text);
+    info.textContent = (job.error || '发送中') + ' · ' + (job.reaction ? '表情回应' : job.file?.name || job.text);
     line.append(info);
     if (job.error) {
       info.className = 'failed';
@@ -964,14 +1035,20 @@ function onSend(ev) {
   const draft = S.drafts.get(name) || {};
   const text = $('send-text').value.trimEnd();
   if (!name || $('send-btn').disabled || (!text.trim() && !draft.file)) return;
+  enqueue(name, { ...draft, text });
+}
+function enqueue(name, content) {
   const group = S.groups.get(name);
   const queue = S.queue.get(name) || [];
   if (queue.length >= 8) return toast('请先处理待发送消息');
-  const job = { ...draft, text, name, token:S.token, from:S.me, id:crypto.randomUUID(),
+  const job = { ...content, name, token:S.token, from:S.me, id:crypto.randomUUID(),
     version:group?.version, keys:checkedKeys(peers(name)) };
   queue.push(job); S.queue.set(name,queue);
-  S.drafts.delete(name); renderDraft(); renderContacts();
-  transmit(job); $('send-text').focus();
+  if (!job.reaction) {
+    S.drafts.delete(name); renderDraft();
+    $('send-text').focus();
+  }
+  renderContacts(); transmit(job);
 }
 async function transmit(job, refreshUpload = true) {
   if (job.busy || !current(job.token) || !S.queue.get(job.name)?.includes(job)) return;
@@ -986,7 +1063,7 @@ async function transmit(job, refreshUpload = true) {
     if (!job.body) {
       if (job.file && !job.attachment) job.attachment = await upload(job);
       check(token);
-      const details = { quote:job.quote, attachment:job.attachment };
+      const details = { quote:job.quote, attachment:job.attachment, reaction:job.reaction };
       const base = { clientId:id, keys, file:job.attachment?.id };
       if (group) {
         const meta = { group:name, version, from, clientId:id };
@@ -996,11 +1073,13 @@ async function transmit(job, refreshUpload = true) {
       }
     }
     check(token);
+    if (!S.queue.get(name)?.includes(job)) return;
     const result = await api('POST','/api/messages',job.body,AbortSignal.timeout(30000));
     if (!current(token) || (group && (!S.groups.has(name) ||
         S.groups.get(name).joined?.[from] > version))) return;
     if (!Number.isSafeInteger(result.id)) throw new Error('未收到发送确认');
-    remember(name, { ...result, from, text, version, recipients:group?.members, quote:job.quote, attachment:job.attachment, clientId:id });
+    remember(name, { ...result, from, text, version, recipients:group?.members, quote:job.quote,
+      attachment:job.attachment, reaction:job.reaction, clientId:id });
     clearPending(name,id);
   } catch (e) {
     if (current(token) && e.code === 'MESSAGE_RECALLED') {
@@ -1230,6 +1309,7 @@ async function init() {
   };
   $('query').oninput = () => { renderMessages(); markRead(); };
   cancelVoice = initVoice({ attach:file => updateDraft({ file }), toast });
+  $('reaction-close').onclick = $('reaction-dialog').oncancel = closeReactions;
   $('attach').onclick = () => $('file').click();
   $('file').onchange = () => {
     const file = $('file').files[0]; $('file').value = '';

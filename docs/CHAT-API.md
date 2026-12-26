@@ -36,6 +36,12 @@
 - POST /api/messages 单聊传 to、salt、iv、ct、clientId、keys（双方）。群聊传 group、version、iv、ct、boxes、keys、clientId。附件可附加 file。返回 id、ts。兼容省略 clientId 和 keys 的旧版单聊。
 - clientId 为发送端生成的 UUID。同一发送者在消息保留期间重试应复用原密文及编号。冲突、群版本或公钥过期返回 409，重新同步并核对成员与指纹。非成员发送返回 403。
 
+## 加密表情回应
+
+使用普通的 POST /api/messages 与既有单聊或群聊加密格式。加密正文含 `t`（旧客户端的文字提示）和 `reaction`，后者为 `{v:1,id,from,clientId,emoji}`。id、from、clientId 指向本会话原消息，emoji 为空字符串表示取消。服务器无需解析这些字段。
+
+以外层发件人作为回应者，对每个原消息和回应者取消息编号最大的事件。即使取消也保留最后编号，避免延迟响应覆盖新状态。找不到原消息、原消息已撤回或标识不一致时跳过。轮询游标正常前进，已读位置、未读计数和系统通知只按普通消息计算。
+
 ## 撤回
 
 - 在 GET /api/messages 请求同时传 `revision` 和 `recalls=1`，响应包含 `serverTime`、`recallWindowMs`（毫秒）。未声明支持的客户端不会收到撤回事件。已同步的旧客户端需升级并重新拉取。

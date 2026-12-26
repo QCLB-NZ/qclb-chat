@@ -99,6 +99,12 @@ form#auth-form button { width: 100%; padding: 8px; margin-top: 4px; }
 #messages li { flex:none; }
 .meta { color:#596779; }
 .meta button { padding:2px 6px; font-size:12px; border:none; background:transparent; color:#185cbd; }
+.reactions:not(:empty), #reaction-options { display:flex; flex-wrap:wrap; gap:5px; margin-top:5px; }
+.mine .reactions { justify-content:flex-end; }
+.reactions button { border-radius:18px; min-height:28px; padding:2px 9px; font-size:13px; }
+#reaction-options button { flex:1 0 36px; padding:4px; min-height:42px; font-size:21px; }
+.reactions button[aria-pressed=true], #reaction-options button[aria-pressed=true] { background:#e1eeff; border-color:#1f6feb; }
+#reaction-people { max-height:40dvh; overflow:auto; overflow-wrap:anywhere; }
 #draft, .pending { background:#f8fbff; border-top:1px solid #d7e2f2; }
 #queue { max-height:25%; overflow:auto; }
 #attach, #voice { flex:none; width:40px; padding:0; font-size:20px; }

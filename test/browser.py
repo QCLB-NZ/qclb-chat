@@ -28,6 +28,12 @@ def send(page, text):
     expect(page.locator('.mine .bubble').last).to_contain_text(text)
 
 
+def react(page, emoji):
+    page.locator('.meta').last.get_by_text('回应', exact=True).click()
+    page.locator('#reaction-options').get_by_text(emoji, exact=True).click()
+    expect(page.locator('#reaction-dialog')).not_to_be_visible()
+
+
 def check_shell(page):
     # Exercise the installed worker before checking the full cache, including lazy QR imports.
     urls = page.evaluate('''async () => {
@@ -104,7 +110,21 @@ def run(browser, url, data):
     a.keyboard.press('Escape')
     b.click('#verify-close')
     print('QR mobile/desktop and self-code rejection OK', flush=True)
-    b.click('.meta button')
+    b.fill('#send-text', 'unsent draft')
+    with b.expect_request(lambda r: r.method == 'POST' and r.url == url + '/api/messages') as posted:
+        react(b, '👍')
+    assert all(needle not in posted.value.post_data for needle in ['👍', 'reaction', 'unsent draft'])
+    expect(a.locator('.reactions button')).to_have_text('👍 1')
+    expect(a.locator('.bubble')).to_have_count(1)
+    expect(a.locator('.badge')).to_have_count(0)
+    expect(b.locator('#send-text')).to_have_value('unsent draft')
+    react(b, '🎉')
+    expect(a.locator('.reactions button')).to_have_text('🎉 1')
+    react(b, '🎉')
+    expect(a.locator('.reactions button')).to_have_count(0)
+    expect(b.locator('.reactions button')).to_have_count(0)
+    print('encrypted reactions, replacement, removal and draft preservation OK', flush=True)
+    b.locator('.meta').last.get_by_text('回复').click()
     send(b, 'reply 🙂')
     expect(a.locator('blockquote')).to_contain_text('private text')
     a.click('#find')
@@ -165,6 +185,9 @@ def run(browser, url, data):
     expect(a.locator('#peer-fp')).to_contain_text('3 位')
     contact(c,'Secret team')
     expect(c.locator('.bubble')).to_have_count(0)
+    a.locator('.meta').first.get_by_text('回应').click()
+    expect(a.locator('#toast')).to_contain_text('新成员无法查看')
+    expect(a.locator('#reaction-dialog')).not_to_be_visible()
     a.context.set_offline(True)
     a.set_input_files('#file', {'name':'secret-photo.png','mimeType':'image/png','buffer':png})
     a.fill('#send-text', 'new group message')
@@ -181,6 +204,15 @@ def run(browser, url, data):
     assert b.evaluate('document.body.scrollWidth <= innerWidth')
     send(c,'reply to group')
     expect(b.locator('.bubble').last).to_have_text('reply to group')
+    expect(a.locator('.bubble').last).to_have_text('reply to group')
+    react(a, '👍')
+    react(b, '👍')
+    expect(c.locator('.reactions button')).to_have_text('👍 2')
+    c.locator('.reactions button').click()
+    expect(c.locator('#reaction-people')).to_contain_text('alice')
+    expect(c.locator('#reaction-people')).to_contain_text('bob')
+    c.click('#reaction-close')
+    assert b.evaluate('document.body.scrollWidth <= innerWidth')
     # Simulate a restart between encrypted upload and message commit.
     expired = []
     def expire_once(route):
@@ -237,6 +269,7 @@ def run(browser, url, data):
     a.click('#auth-submit')
     contact(a,'Secret team')
     expect(a.locator('.bubble').last).to_have_text('after rejoin')
+    expect(a.locator('.reactions button')).to_have_text('👍 2')
     expect(a.locator('[data-sent]').first).to_have_text('已发送')
     expect(a.locator('.badge')).to_have_count(0)
     expect(a.locator('#send-btn')).to_be_disabled()
@@ -373,7 +406,8 @@ def run(browser, url, data):
     for f in Path(data).rglob('*'):
         if f.is_file():
             raw = f.read_bytes()
-            for needle in [b'private text', b'Secret team', b'after removal', b'secret-doc', b'file content test', b'voice caption', png]:
+            for needle in [b'private text', b'Secret team', b'after removal', b'secret-doc', b'file content test',
+                           b'voice caption', b'unsent draft', '👍'.encode(), '🎉'.encode(), png]:
                 assert needle not in raw
     print('removal, re-login, encrypted storage OK')
 
