@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { prepareLink, parseLink, unpackLink } from '../public/device-link.js';
 import * as Q from '../public/qcrypto.js';
 import { create as backup, rehearse } from '../tools/backup.mjs';
+import { testTemporary } from './temporary.mjs';
 import { testUploads } from './uploads.mjs';
 import { testAlerts, alertClient } from './alerts.mjs';
 import { testModeration } from './moderation.mjs';
@@ -37,11 +38,11 @@ async function api(method, p, body, token) {
 
 let server;
 const dbFile = path.join(dataDir, 'db.json');
-async function start() {
+async function start(experimentalMls = false) {
   server = spawn(process.execPath, ['server.js'], {
     cwd: root,
     env: { ...process.env, HOST: '127.0.0.1', PORT: '0', QCLB_DATA_DIR: dataDir,
-      QCLB_INVITE: INVITE, QCLB_RETENTION_DAYS: '30' },
+      QCLB_INVITE: INVITE, QCLB_RETENTION_DAYS: '30', QCLB_EXPERIMENTAL_MLS: experimentalMls ? '1' : '0' },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
   await new Promise((resolve, reject) => {
@@ -462,6 +463,8 @@ try {
   await stop();
   await start();
   check('服务重启清空临时提醒授权', (await alerts.poll(originalAlert)).status === 401);
+  const liveGone = await testTemporary({ api, check, start, stop, alice, bob, carol, bobSecond, signIn,
+    keys, readDb:() => fs.readFileSync(dbFile, 'utf8') });
   const beforeKey = (await alerts.issue(bob.token)).data.ticket;
   check('服务重启清空临时关联', !(await relay('/status', claim, alice.token)).data.active);
   const bobLink = await prepareLink(origin, bob.blob, {});
@@ -477,10 +480,12 @@ try {
       (await api('PUT', '/api/keys', { auth:bob.auth, pubKey:newId.pubJwk, previous:keys.bob }, bob.token)).status === 500 &&
       (await api('GET', '/api/me', null, bobSecond)).data.pubKey.x === dir.bob.x);
   } finally { fs.rmdirSync(tmp); }
+  check('换钥未落盘时保留已接受的临时会话', !await liveGone());
   check('换钥未落盘时保留原提醒授权', (await alerts.poll(beforeKey)).status === 200);
   r = await api('PUT', '/api/keys', { auth: await Q.deriveAuth('bob', 'x-wrong-x'), pubKey: newId.pubJwk }, bob.token);
   check('换钥需要正确口令', r.status === 401);
   r = await api('PUT', '/api/keys', { auth: bob.auth, pubKey: newId.pubJwk }, bob.token);
+  check('换钥成功后立即终止临时会话', await liveGone());
   check('身份换钥后停止当前设备的提醒授权', (await alerts.poll(beforeKey)).status === 401);
   check('现有成员换钥后取消未处理邀请', await inviteRevoked());
   check('bob 换钥成功', r.status === 200);

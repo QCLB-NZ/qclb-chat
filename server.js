@@ -27,6 +27,7 @@ const CFG = {
   maxCiphertextB64: 48 * 1024,
   recallWindowMs: 2 * 60_000,
   longPollMaxSec: 30,
+  experimentalMls: process.env.QCLB_EXPERIMENTAL_MLS === '1',
 };
 
 // ---------------- 存储 ----------------
@@ -206,11 +207,12 @@ function messagesFor(username, since, modern, recalls, limit = 200) {
 function answer(w, force) {
   const sync = w.rev !== null && w.rev !== revision(w.u);
   const messages = messagesFor(w.u, w.since, w.rev !== null, w.recalls);
-  if (!force && !sync && !messages.length) return false;
+  const live = liveView(w);
+  if (!force && !sync && !messages.length && !live) return false;
   clearTimeout(w.timer);
   waiters.delete(w);
   try { authUser(w.req); } catch { send(w.res, 401, { error: '登录已过期' }); return true; }
-  send(w.res, 200, { messages, ...(sync ? syncFor(w.u) : {}),
+  send(w.res, 200, { messages, ...(live ? { live } : {}), ...(sync ? syncFor(w.u) : {}),
     ...(w.recalls ? { serverTime: Date.now(), recallWindowMs: CFG.recallWindowMs } : {}) });
   return true;
 }
@@ -500,6 +502,7 @@ function endSessions(keys, next = db) {
   saveNow({ ...next, sessions });
   for (const [id, item] of deviceLinks) if (keys.has(item.owner)) removeLink(id);
   for (const key of keys) closeAlert(alertSessions.get(key));
+  for (const room of liveRooms.values()) if (room.sessions.some(k => keys.has(k))) endLive(room);
   for (const w of waiters) if (keys.has(w.sessionKey)) answer(w, true);
 }
 
@@ -694,6 +697,123 @@ const inviteRoutes = {
   },
 };
 
+// Two-session experimental MLS relay. No database entries or ordinary message IDs.
+// Pending invitations are visible to the intended account. Accepting binds one login.
+const liveRooms = new Map();
+const liveConflict = () => new HttpError(409, '临时会话状态已变化');
+function liveSide(room, user, session) {
+  if (!room || room.expiresAt <= Date.now()) return -1;
+  if (room.sessions[0] === session) return 0;
+  if (room.sessions[1] === session || (!room.sessions[1] && room.users[1] === user)) return 1;
+  return -1;
+}
+function liveView(w) {
+  if (w.live == null) return;
+  const rooms = [], stamps = [];
+  for (const room of liveRooms.values()) {
+    const side = liveSide(room, w.u, w.sessionKey);
+    if (side < 0) continue;
+    const { id, stage, expiresAt, streams } = room;
+    stamps.push(room.stamp);
+    rooms.push({ id, stage, expiresAt, side, peer:room.users[1-side],
+      ...(room.signal?.to === side ? { box:room.signal.box } : {}),
+      frames:streams[1-side].frames, acknowledged:streams[side].ack });
+  }
+  const cursor = stamps.join('.') || '-';
+  if (w.live !== cursor) return { cursor, rooms, now:Date.now() };
+}
+function updateLive(room) {
+  room.stamp = crypto.randomUUID();
+  // Wake only the experimental feed. No Android alerts or ordinary sync revisions.
+  for (const w of waiters) if (w.live != null && room.users.includes(w.u)) answer(w, false);
+}
+function endLive(room) {
+  clearTimeout(room.timer);
+  liveRooms.delete(room.id);
+  updateLive(room);
+}
+function armLive(room, ttl) {
+  clearTimeout(room.timer);
+  room.expiresAt = Math.min(Date.now() + ttl, ...room.sessions.map(k => db.sessions[k].exp));
+  room.timer = setTimeout(() => endLive(room), Math.max(0, room.expiresAt - Date.now())).unref();
+}
+function liveBusy(key) {
+  for (const room of liveRooms.values()) if (room.sessions.includes(key)) return true;
+  return false;
+}
+function liveSignal(box) {
+  if (!box || typeof box.ct !== 'string' || box.ct.length > 16384)
+    throw new HttpError(400, '临时会话握手无效');
+  return ciphertext(box);
+}
+async function liveCommand(req) {
+  authUser(req);
+  const { id, action, to, keys, box, n, packet } = await readJson(req);
+  const { username, sessionKey } = authUser(req);
+  if (typeof id !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(id))
+    throw new HttpError(400, '临时会话编号无效');
+  if (action === 'invite') {
+    if (!validUser(to) || to === username) throw new HttpError(404, '收件人不存在');
+    checkKeys(keys, [username, to]);
+    const signal = { to:1, box:liveSignal(box) };
+    if (liveRooms.has(id) || liveBusy(sessionKey)) throw liveConflict();
+    if (liveRooms.size >= 64 || [...liveRooms.values()].filter(r => r.users[1] === to && r.stage === 'invite').length >= 6 ||
+        limited('live-invite:' + username, 10, 600000)) throw new HttpError(429, '临时会话繁忙，请稍后重试');
+    const room = { id, stage:'invite', users:[username, to], sessions:[sessionKey], signal,
+      streams:[0,1].map(() => ({ n:0, ack:0, frames:[] })) };
+    liveRooms.set(id, room);
+    armLive(room, 120000);
+    updateLive(room);
+    return { ok:true, expiresAt:room.expiresAt };
+  }
+  const room = liveRooms.get(id);
+  const side = liveSide(room, username, sessionKey);
+  if (side < 0) throw new HttpError(404, '临时会话已结束');
+  if (action === 'close') {
+    endLive(room);
+    return { ok:true };
+  }
+  if (action === 'accept' || action === 'welcome') {
+    if (action === 'accept' ? (side !== 1 || room.stage !== 'invite' || liveBusy(sessionKey))
+      : (side !== 0 || room.stage !== 'accept')) throw liveConflict();
+    checkKeys(keys, room.users);
+    room.signal = { to:1-side, box:liveSignal(box) };
+    room.stage = action;
+    if (action === 'accept') {
+      room.sessions.push(sessionKey);
+      armLive(room, 60000);
+    }
+  } else if (action === 'send') {
+    if (!Number.isSafeInteger(n) || n < 1 || n > 4096 || !isB64(packet) || packet.length > 12288 || b64len(packet) < 32)
+      throw new HttpError(400, '临时密文格式或序号无效');
+    const stream = room.streams[side];
+    if (n === stream.n && stream.digest === sha256hex(packet)) return { ok:true, n };
+    if (room.stage !== 'open' && !(room.stage === 'welcome' && side === 1) &&
+        !(room.stage === 'confirm' && side === 0)) throw liveConflict();
+    if (n !== stream.n + 1) throw liveConflict();
+    if (stream.frames.length >= 16 || limited('live-send:' + username, 180, 60000))
+      throw new HttpError(429, '请等待对方接收后再发送');
+    stream.frames.push({ n, packet });
+    stream.n = n;
+    stream.digest = sha256hex(packet);
+    if (room.stage === 'welcome') {
+      delete room.signal;
+      room.stage = 'confirm';
+    } else if (room.stage === 'confirm') {
+      room.stage = 'open';
+      armLive(room, 30 * 60000);
+    }
+  } else if (action === 'ack') {
+    const incoming = room.streams[1-side];
+    if (!Number.isSafeInteger(n) || n < 1 || n > incoming.n) throw liveConflict();
+    if (n <= incoming.ack) return { ok:true, n };
+    incoming.ack = n;
+    incoming.frames = incoming.frames.filter(f => f.n > n);
+  } else throw new HttpError(400, '临时会话操作无效');
+  updateLive(room);
+  return { ok:true, ...(action === 'send' || action === 'ack' ? { n } : {}), expiresAt:room.expiresAt };
+}
+
 const sessionRoutes = {
   'GET /api/sessions': async req => {
     const me = authUser(req);
@@ -729,7 +849,8 @@ const sessionRoutes = {
 const routes = {
   'GET /api/health': async () => ({ ok: true, time: Date.now() }),
 
-  'GET /api/config': async () => ({ inviteRequired: !!CFG.invite, retentionDays: CFG.retentionDays, chunkSize, groupLeave:true, groupModeration:true, groupInvites:true }),
+  'GET /api/config': async () => ({ inviteRequired: !!CFG.invite, retentionDays: CFG.retentionDays, chunkSize, groupLeave:true, groupModeration:true, groupInvites:true, experimentalMls:CFG.experimentalMls }),
+  ...(CFG.experimentalMls ? { 'POST /api/live':liveCommand } : {}),
 
   'POST /api/register': async (req) => {
     const ip = clientIp(req);
@@ -806,6 +927,7 @@ const routes = {
     }
     endSessions(removed, { ...db, invitations, users: { ...db.users, [me.username]: updated } });
     closeAlert(alertSessions.get(me.sessionKey));
+    for (const room of liveRooms.values()) if (room.users.includes(me.username)) endLive(room);
     for (const [id, item] of deviceLinks) if (item.username === me.username) removeLink(id);
     directoryChanged();
     return { ok: true, user: publicUser(updated) };
@@ -982,6 +1104,7 @@ const routes = {
     const since = Math.max(0, Number(url.searchParams.get('since')) || 0);
     const wait = Math.min(CFG.longPollMaxSec, Math.max(0, Number(url.searchParams.get('wait')) || 0));
     const w = { u, sessionKey, since, req, res, rev: url.searchParams.get('revision'),
+      live: CFG.experimentalMls && url.searchParams.has('revision') ? url.searchParams.get('live') : null,
       recalls: url.searchParams.has('revision') && url.searchParams.get('recalls') === '1' };
     if (answer(w, !wait)) return;
     w.timer = setTimeout(() => answer(w, true), wait * 1000);

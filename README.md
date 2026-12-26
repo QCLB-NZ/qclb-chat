@@ -172,6 +172,7 @@ Chat CI 会检查所有目标分支的 PR 和合入 main 的提交。新增客�
 |---|---|---|
 | HOST / PORT | 127.0.0.1 / 8787 | 监听地址与端口 |
 | QCLB_INVITE | 空 | 设置后，注册需要填写这个邀请码 |
+| QCLB_EXPERIMENTAL_MLS | 0 | 设为 1 仅用于隔离环境验证[临时会话中转](docs/CHAT-API.md#实验性双端临时中转)，请保持生产关闭 |
 | QCLB_TRUST_PROXY | 0 | 部署在 nginx 后面时设为 1，限流按 X-Real-IP 统计 |
 | QCLB_RETENTION_DAYS | 30 | 密文保留天数，0 表示永久保留 |
 | QCLB_SESSION_DAYS | 7 | 登录会话有效期（天） |
