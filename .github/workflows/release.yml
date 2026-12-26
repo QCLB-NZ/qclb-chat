@@ -31,8 +31,8 @@ jobs:
           cache-read-only: true
       - name: Test and assemble
         run: |
-          npm test
           python3 tools/package-release.py dist
+          python3 tools/check-release.py dist
           gradle -p android --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
       - name: Verify, name and checksum the assets
         run: |

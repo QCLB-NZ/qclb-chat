@@ -29,3 +29,9 @@
 - 阅读 [接口说明](CHAT-API.md)、[升级与回滚](CHAT-UPGRADE.md) 和 [Android 验收](../android/README.md)。用隔离副本做升级演练。测试、日志及 PR 均不要携带真实用户数据、会话凭证、私钥或签名文件。
 - 当前多设备共用身份密钥。移除会话可以停止后续同步，无法收回已保存的数据。静态 ECDH 尚无前向保密。
 - Android 调试版固定使用聊天域名。模拟器回归使用隔离测试入口，正式签名、真实设备文档读写、录音和系统省电行为仍需单独验收。
+
+## 体验版下载包验收
+
+在仓库根目录执行 `python3 tools/package-release.py dist` 和 `python3 tools/check-release.py dist`。第二条命令校对版本与文件名，再构建一次并比较 SHA-256，核对归档内容、Windows 批处理换行和源文件。随后在独立临时目录解压并运行整套 `npm test`，无需安装服务端依赖。仅对当前可信工作区自己生成的包运行此命令。
+
+Chat CI 的 Node 22 任务直接测试源码，Node 24 任务测试下载包。修改打包范围时需复核 `tools/package-release.py` 中的路径及扩展名清单。构建流程不会替代 Windows 真机双击、Android 真机和运维恢复测试。发布工作流仍需维护者手动触发及审核。

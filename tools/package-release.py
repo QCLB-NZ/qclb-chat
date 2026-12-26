@@ -17,6 +17,13 @@ sources = ['public', 'server.js', 'tools/backup.mjs', 'tools/demo.mjs', 'Start-W
 names = check_output(['git', 'ls-files', '-z', '--', *sources], cwd=root).decode().strip('\0').split('\0')
 if not set(sources) <= {name.split('/')[0] for name in names} | set(names):
     raise ValueError('Missing release files')
+allowed = {'public':{'.js','.html','.png','.css','.webmanifest','.txt','.svg','.ico'},
+           'docs':{'.md'}, 'test':{'.mjs','.py'}, 'deploy':{'.conf','.service'}}
+for name in names:
+    path = Path(name)
+    if name not in sources and (path.suffix not in allowed.get(path.parts[0], set()) or
+                                any(part.startswith('.') for part in path.parts)):
+        raise ValueError('Review unexpected file in distribution sources: ' + name)
 directory = Path(sys.argv[1]) if len(sys.argv) > 1 else root / 'dist'
 directory.mkdir(exist_ok=True, parents=True)
 with ZipFile(directory / f'QCLB-Chat-v{version}.zip', 'w') as archive:
