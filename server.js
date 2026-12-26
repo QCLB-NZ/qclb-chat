@@ -326,9 +326,10 @@ const revisions = new Map();
 let directory = crypto.randomUUID();
 const revision = u => directory + ':' + (revisions.get(u) || 0);
 const participants = m => m.group ? m.boxes.map(b => b.to) : [m.from, m.to];
+const currentMember = (m, u) => db.groups[m.group]?.members.includes(u) &&
+  m.version >= (db.groups[m.group].joined?.[u] ?? 1);
 const includesUser = (m, u) => m.group
-  ? db.groups[m.group]?.members.includes(u) &&
-    m.version >= (db.groups[m.group].joined?.[u] ?? 1) && m.boxes.some(b => b.to === u)
+  ? currentMember(m, u) && m.boxes.some(b => b.to === u)
   : m.from === u || m.to === u;
 const forUser = (m, u) => {
   if (!m.group) return m;
@@ -350,7 +351,7 @@ function syncFor(u) {
       if (pair.includes(u)) reads[pair.find(n => n !== u)] = positions;
     }
   }
-  return { revision: revision(u), directory, groups, reads, invitations:pendingInvites(u) };
+  return { revision: revision(u), directory, groups, reads, invitations:pendingInvites(u), historyBefore };
 }
 function changed(users) {
   for (const u of users) revisions.set(u, (revisions.get(u) || 0) + 1);
@@ -1365,32 +1366,53 @@ const server = http.createServer(async (req, res) => {
 });
 
 // 定期清理：过期会话、超过保留期的离线密文
+// This timestamp is a client hint only. The configured lifetime, never the
+// stored hint, controls deletion. Remember the boundary across policy changes.
+let historyBefore = Number.isSafeInteger(db.historyBefore) && db.historyBefore > 0 && db.historyBefore <= Date.now() &&
+  db.messages.every(m => m.ts >= db.historyBefore) ? db.historyBefore : 0;
 function housekeeping() {
   const now = Date.now();
-  let changed = false;
-  for (const [k, s] of Object.entries(db.sessions)) if (!activeSession(s, now)) { delete db.sessions[k]; changed = true; }
-  const expired = new Set();
+  let dirty = false;
+  for (const [k, s] of Object.entries(db.sessions)) {
+    if (activeSession(s, now)) continue;
+    delete db.sessions[k];
+    dirty = true;
+  }
+  const expired = new Set(), affected = new Set();
   if (CFG.retentionDays > 0) {
-    const cutoff = now - CFG.retentionDays * 86400_000;
+    const cutoff = Math.ceil(now - CFG.retentionDays * 86400_000);
     const before = db.messages.length;
-    for (const m of db.messages) if (m.ts < cutoff && m.file) expired.add(m.file);
-    db.messages = db.messages.filter((m) => m.ts >= cutoff);
-    if (db.messages.length !== before) changed = true;
+    db.messages = db.messages.filter(m => {
+      if (m.ts >= cutoff) return true;
+      if (m.file) expired.add(m.file);
+      for (const user of participants(m)) {
+        if (!m.group || currentMember(m, user)) affected.add(user);
+      }
+      return false;
+    });
+    historyBefore = Math.max(historyBefore, cutoff);
+    if (db.messages.length !== before) {
+      db.historyBefore = historyBefore;
+      dirty = true;
+    }
   }
   const retained = new Set(db.messages.map(m => m.recalledId ?? m.id));
   for (const [thread, positions] of Object.entries(db.reads)) {
     for (const [name, id] of Object.entries(positions)) {
       if (!retained.has(id) || (thread.startsWith('g:') && !db.groups[thread]?.members.includes(name))) {
         delete positions[name];
-        changed = true;
+        dirty = true;
+        for (const user of thread.startsWith('g:') ? db.groups[thread]?.members || [] : thread.split(':'))
+          affected.add(user);
       }
     }
     if (!Object.keys(positions).length) delete db.reads[thread];
   }
-  if (changed) {
+  if (dirty) {
     // Keep expired content inaccessible while persisting the deletion again.
     try { saveNow(); }
     catch (err) { save(); throw err; }
+    finally { if (affected.size) changed(affected); }
   }
   const linked = new Set(db.messages.map(m => m.file).filter(Boolean));
   for (const id of fs.readdirSync(fileDir)) {
