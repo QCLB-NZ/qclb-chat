@@ -37,6 +37,7 @@ public class MainActivity extends Activity {
     private boolean foreground;
     private ValueCallback<Uri[]> picker;
     private DocumentSaver saver;
+    private AlertBridge alerts;
     private WebView web;
     private static final String CSP = "default-src 'none'; script-src 'self'; style-src 'self'; "
             + "img-src 'self' data: blob:; media-src blob:; connect-src 'self'; worker-src 'none'; "
@@ -48,6 +49,7 @@ public class MainActivity extends Activity {
         super.onCreate(state);
         web = new WebView(this);
         saver = new DocumentSaver(this, web);
+        alerts = new AlertBridge(this, web);
         WebSettings settings = web.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
@@ -107,10 +109,14 @@ public class MainActivity extends Activity {
             @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap icon) {
                 finishAudio(false);
                 saver.disconnect();
+                alerts.disconnect();
             }
 
             @Override public void onPageFinished(WebView view, String url) {
-                if (ShellPolicy.HOME.equals(url)) saver.connect();
+                if (ShellPolicy.HOME.equals(url)) {
+                    saver.connect();
+                    alerts.connect();
+                }
             }
 
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
@@ -170,6 +176,10 @@ public class MainActivity extends Activity {
 
     @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
+        if (request == AlertBridge.NOTIFICATIONS) {
+            alerts.permissionResult();
+            return;
+        }
         if (request != RECORD_AUDIO || !requestingAudio) return;
         requestingAudio = false;
         boolean allowed = permissions.length == 1 && Manifest.permission.RECORD_AUDIO.equals(permissions[0])
@@ -205,6 +215,7 @@ public class MainActivity extends Activity {
     }
 
     // Returning null delegates API fetches to WebView. Instrumentation supplies an offline fixture.
+    AlertFeed alertFeed(String ticket) { return new AlertFeed(ticket); }
     WebResourceResponse apiResponse(WebResourceRequest request) { return null; }
 
     private static WebResourceResponse unavailable() {
@@ -225,6 +236,7 @@ public class MainActivity extends Activity {
     @Override public void onBackPressed() { back(); }
     @Override protected void onPause() {
         foreground = false;
+        alerts.pause();
         web.onPause();
         super.onPause();
     }
@@ -232,17 +244,20 @@ public class MainActivity extends Activity {
         super.onResume();
         foreground = true;
         web.onResume();
+        alerts.resume();
         if (!requestingAudio) finishAudio(true);
     }
     @Override protected void onStop() {
         finishAudio(false);
         web.evaluateJavascript("window.dispatchEvent(new Event('qclb-background'))", null);
+        AlertService.visible(this, false);
         super.onStop();
     }
     @Override protected void onDestroy() {
         finishAudio(false);
         finishPicker(null);
         saver.disconnect();
+        alerts.disconnect();
         web.stopLoading();
         web.destroy();
         web = null;

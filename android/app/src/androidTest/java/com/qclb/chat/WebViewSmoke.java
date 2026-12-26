@@ -2,6 +2,12 @@ package com.qclb.chat;
 
 import android.app.Activity;
 import android.app.Instrumentation;
+import android.app.Notification;
+import android.app.NotificationManager;
+import android.service.notification.StatusBarNotification;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import org.json.JSONException;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
@@ -24,6 +30,23 @@ public final class WebViewSmoke extends Instrumentation {
 
     public static final class OfflineActivity extends MainActivity {
         final ArrayBlockingQueue<Intent> destinations = new ArrayBlockingQueue<>(4);
+
+        final ArrayBlockingQueue<String> tags = new ArrayBlockingQueue<>(4);
+        final CountDownLatch released = new CountDownLatch(1);
+        volatile int polls;
+
+        @Override AlertFeed alertFeed(String ticket) {
+            return new AlertFeed(ticket) {
+                @Override List<String> poll() throws JSONException {
+                    int id = ++polls;
+                    try {
+                        String tag = tags.take();
+                        return parse("{\"events\":[{\"id\":" + id + ",\"tag\":\"" + tag + "\"}]}");
+                    } catch (InterruptedException done) { return java.util.Collections.emptyList(); }
+                }
+                @Override void revoke() { released.countDown(); }
+            };
+        }
 
         @Override WebResourceResponse apiResponse(WebResourceRequest request) {
             return new WebResourceResponse("application/json", "UTF-8",
@@ -82,6 +105,34 @@ public final class WebViewSmoke extends Instrumentation {
         @Override public void deny() { denied = true; }
     }
 
+    private Notification event() {
+        for (StatusBarNotification notice : screen.getSystemService(NotificationManager.class).getActiveNotifications()) {
+            if ("qclb-activity".equals(notice.getNotification().getChannelId())) return notice.getNotification();
+        }
+        return null;
+    }
+
+    private void testAlerts() throws InterruptedException {
+        js("document.getElementById('account-open').click();document.getElementById('alerts-toggle').click()");
+        expect("document.getElementById('alerts-state').textContent.includes('已开启')", "notification start");
+        runOnMainSync(() -> AlertService.visible(screen, false));
+        screen.tags.add("BqYgTsq5a8c72-DGoLG5pIuE5nkDCOeO-UUYdI-patE");
+        long limit = SystemClock.elapsedRealtime() + 6000;
+        while (screen.polls < 2 && SystemClock.elapsedRealtime() < limit) SystemClock.sleep(80);
+        waitForIdleSync();
+        check(screen.polls >= 2 && event() == null, "mute tag");
+        screen.tags.add("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        limit = SystemClock.elapsedRealtime() + 6000;
+        while (event() == null && SystemClock.elapsedRealtime() < limit) SystemClock.sleep(80);
+        Notification alert = event();
+        check(alert != null && "有新的加密动态".contentEquals(alert.extras.getCharSequence(Notification.EXTRA_TEXT)),
+                "private notification");
+        runOnMainSync(() -> AlertService.visible(screen, true));
+        js("document.getElementById('alerts-toggle').click()");
+        check(screen.released.await(5, TimeUnit.SECONDS), "notification stop");
+        js("document.getElementById('account-close').click()");
+    }
+
     private void exercise() throws InterruptedException {
         Intent intent = new Intent(getTargetContext(), MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         screen = (OfflineActivity) startActivitySync(intent);
@@ -93,7 +144,10 @@ public final class WebViewSmoke extends Instrumentation {
                 + "})()", "registration view");
         // The only account in this test exists in this WebView, until the emulator is discarded.
         js("(() => { localStorage.clear(); let pubKey;"
+                + "localStorage['qclb.preferences.v1.androidtest'] = JSON.stringify([{name:'bob', muted:true}]);"
                 + "window.fetch = async (path, init) => {"
+                + "if (path === '/api/alerts') return new Response(JSON.stringify({ticket:'a1.'+'n'.repeat(43),"
+                + "tagKey:'KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio='}));"
                 + "if (path === '/api/register') pubKey = JSON.parse(init.body).pubKey;"
                 + "if (path.startsWith('/api/messages')) return new Promise(() => {});"
                 + "return new Response(JSON.stringify({user:{pubKey},token:'local-fixture'})); };"
@@ -111,6 +165,7 @@ public final class WebViewSmoke extends Instrumentation {
             expect("!document.querySelector('#account-dialog').open", "closed account dialog");
             waitForIdleSync();
         }
+        testAlerts();
         Audio mixed = new Audio(true), single = new Audio(false);
         runOnMainSync(() -> {
             view.getWebChromeClient().onPermissionRequest(mixed);
