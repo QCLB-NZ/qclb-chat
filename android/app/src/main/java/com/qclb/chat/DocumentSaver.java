@@ -12,7 +12,8 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.IOException;
-import java.io.OutputStream;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /** One user-selected destination per save. Never expose a generic native file API. */
 final class DocumentSaver {
@@ -26,9 +27,10 @@ final class DocumentSaver {
     private static final class Job {
         final int id;
         final int size;
-        Uri uri;
-        SaveBuffer buffer;
+        ExecutorService worker;
+        DocumentWriter writer;
         boolean writing;
+        volatile boolean cancelled;
 
         Job(int id, int size) { this.id = id; this.size = size; }
     }
@@ -58,8 +60,17 @@ final class DocumentSaver {
     }
 
     private void discard() {
-        if (job != null && job.buffer != null && !job.writing) job.buffer.clear();
+        Job old = job;
         job = null;
+        if (old == null) return;
+        old.cancelled = true;
+        if (old.worker != null) {
+            old.worker.execute(() -> {
+                try { old.writer.close(); }
+                catch (IOException | RuntimeException ignored) { /* best effort after cancellation */ }
+            });
+            old.worker.shutdown();
+        }
     }
 
     private void reply(int id, String op, int offset) {
@@ -81,12 +92,12 @@ final class DocumentSaver {
             int id = msg.getInt("id");
             String op = msg.getString("op");
             if ("open".equals(op)) {
-                int size = msg.getInt("size");
-                if (job != null || selecting || size < 0 || size > SaveBuffer.MAX_SIZE) {
+                long size = msg.getLong("size");
+                if (job != null || selecting || size < 0 || size > DocumentWriter.LIMIT) {
                     reply(id, "error", 0);
                     return;
                 }
-                job = new Job(id, size);
+                job = new Job(id, (int) size);
                 Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT)
                         .addCategory(Intent.CATEGORY_OPENABLE)
                         .setType(SaveBuffer.mime(msg.getString("type")))
@@ -95,14 +106,10 @@ final class DocumentSaver {
                 selecting = true;
                 return;
             }
-            if (job == null || job.id != id || job.writing) return;
+            if (job == null || job.id != id) return;
             if ("cancel".equals(op)) { discard(); return; }
-            if (!"chunk".equals(op) || job.buffer == null) { finish("error"); return; }
-            if (job.buffer.append(msg.getInt("offset"), msg.getString("data"))) {
-                write(job);
-            } else {
-                reply(job.id, "next", job.buffer.offset());
-            }
+            if (!"chunk".equals(op) || job.worker == null || job.writing) { finish("error"); return; }
+            write(job, msg.getInt("offset"), msg.getString("data"));
         } catch (JSONException | RuntimeException invalid) {
             finish("error");
         }
@@ -120,31 +127,32 @@ final class DocumentSaver {
                 finish("error");
                 return;
             }
-            job.uri = uri;
-            job.buffer = new SaveBuffer(job.size);
+            job.writer = new DocumentWriter(job.size, () -> activity.getContentResolver().openOutputStream(uri, "wt"));
+            job.worker = Executors.newSingleThreadExecutor(r -> new Thread(r, "qclb-document-writer"));
             reply(job.id, "next", 0);
         } catch (RuntimeException invalid) {
             finish("error");
         }
     }
 
-    private void write(Job active) {
+    private void write(Job active, int offset, String encoded) {
         active.writing = true;
-        new Thread(() -> {
-            String result;
-            try (OutputStream out = activity.getContentResolver().openOutputStream(active.uri, "wt")) {
-                if (out == null) throw new IOException();
-                out.write(active.buffer.complete());
-                result = "saved";
+        active.worker.execute(() -> {
+            if (active.cancelled) return;
+            try {
+                boolean done = active.writer.append(offset, encoded);
+                int next = active.writer.offset();
+                activity.runOnUiThread(() -> {
+                    if (job != active) return;
+                    active.writing = false;
+                    if (done) finish("saved");
+                    else reply(active.id, "next", next);
+                });
             } catch (IOException | RuntimeException failure) {
-                result = "error";
-            } finally {
-                active.buffer.clear();
+                activity.runOnUiThread(() -> {
+                    if (job == active) finish("error");
+                });
             }
-            String status = result;
-            activity.runOnUiThread(() -> {
-                if (job == active) finish(status);
-            });
-        }, "qclb-document-writer").start();
+        });
     }
 }

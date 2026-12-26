@@ -1128,8 +1128,8 @@ function appendMessage(m, scroll) {
   else if (scroll) timeline.refresh();
 }
 
-const transfers = fileTransfers({ token:() => S.token, expired:() => logout(true), toast, android:androidShell });
-const maxFileSize = () => androidShell ? regularLimit : attachmentLimit(S.config);
+const transfers = fileTransfers({ token:() => S.token, expired:() => logout(true), toast, documents });
+const maxFileSize = () => attachmentLimit(S.config);
 const urls = new Map();
 function releaseMedia(root, id) {
   transfers.clear(id);
