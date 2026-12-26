@@ -98,7 +98,13 @@
           <button id="btn-trust" type="button">已线下核对，信任新密钥</button>
         </div>
         <input class="filter hidden" type="search" id="query" placeholder="仅在本机搜索本会话" aria-label="搜索消息">
-        <ol id="messages" class="messages"></ol>
+        <div class="timeline">
+          <ol id="messages" class="messages" aria-label="聊天记录" tabindex="0"></ol>
+          <button id="jump-latest" type="button" title="回到最新消息" hidden>
+            <span>回到最新</span>
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v14m-6-6 6 6 6-6"/></svg>
+          </button>
+        </div>
         <div id="queue"></div>
         <div id="draft-state" role="status"></div>
         <div id="draft" class="hidden"><span id="draft-summary"></span><button id="clear-draft">取消</button></div>

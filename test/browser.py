@@ -11,6 +11,7 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
 from browser_recovery import test_recovery
 from browser_voice import test_voice
+from browser_timeline import test_timeline
 from browser_invites import test_invites
 from browser_moderation import test_moderation
 from browser_upload import test_upload
@@ -203,6 +204,7 @@ def run(browser, url, data):
     expect(b.locator('#draft')).not_to_be_visible()
     expect(b.locator('#messages')).not_to_contain_text('temporary message')
     print('direct recall, reconnect and draft quote cleanup OK', flush=True)
+    test_timeline(a, b, send)
     for page in (a, b):
         page.click('#conversation-settings')
         page.check('#pref-pin')

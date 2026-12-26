@@ -104,7 +104,12 @@ form#auth-form button { width: 100%; padding: 8px; margin-top: 4px; }
 .back { display: none; padding: 0 8px; }
 .key-warn { background: #ffebe9; color: #82071e; padding: 10px 16px; border-bottom: 1px solid #ffcecb; }
 .key-warn button { margin-left: 8px; }
-.messages { list-style:none; margin:0; padding:24px; overflow-y:auto; flex:1; display:flex; flex-direction:column; gap:12px; }
+.timeline { position:relative; display:flex; flex:1; min-height:0; }
+#jump-latest { position:absolute; bottom:12px; right:16px; color:#1259ba; background:white; border:1px solid #cadaf2; box-shadow:0 3px 14px #25467426; border-radius:24px; min-height:38px; padding:7px 13px; font-size:13px; font-weight:500; }
+#jump-latest:hover { background:#edf4ff; }
+#jump-latest svg { width:16px; height:16px; margin-left:6px; vertical-align:middle; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; }
+.messages:focus-visible { outline:2px solid #99bfef; outline-offset:-2px; }
+.messages { min-width:0; overscroll-behavior:contain; list-style:none; margin:0; padding:24px; overflow-y:auto; flex:1; display:flex; flex-direction:column; gap:12px; }
 .messages li { max-width: 70%; align-self: flex-start; }
 .messages li.mine { align-self: flex-end; text-align: right; }
 .messages li.recalled { align-self:center; color:#596779; font-size:12px; text-align:center; overflow-wrap:anywhere; }

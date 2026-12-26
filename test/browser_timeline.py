@@ -1,0 +1,33 @@
+"""Scroll position and read receipts in a conversation shared by two sessions."""
+from playwright.sync_api import expect
+
+
+def test_timeline(sender, reader, send):
+    send(sender, 'tall message\n' + '\n'.join('line ' + str(i) for i in range(42)))
+    expect(sender.locator('[data-sent]').last).to_have_text('已读')
+    reader.locator('#messages').evaluate('ol => ol.scrollTop = 0')
+    jump = reader.locator('#jump-latest')
+    expect(jump).to_have_text('回到最新')
+    expect(jump).to_be_visible()
+    send(sender, 'stay in history')
+    expect(jump).to_have_text('1 条未读')
+    reader.set_viewport_size({'width': 320, 'height': 460})
+    reader.fill('#send-text', 'unsent\nmultiline\ndraft')
+    send(sender, 'still unread')
+    expect(jump).to_have_text('2 条未读')
+    expect(jump).to_be_in_viewport()
+    assert reader.locator('#messages').evaluate('ol => ol.scrollTop < 3')
+    expect(sender.locator('[data-sent]').last).to_have_text('已发送')
+    reader.click('#jump-latest')
+    expect(jump).to_be_hidden()
+    expect(sender.locator('[data-sent]').last).to_have_text('已读')
+    expect(reader.locator('#send-text')).to_have_value('unsent\nmultiline\ndraft')
+    reader.fill('#send-text', '')
+    reader.set_viewport_size({'width': 390, 'height': 760})
+    reader.click('#conversation-settings')
+    send(sender, 'covered by settings')
+    expect(reader.locator('.bubble').last).to_have_text('covered by settings')
+    expect(sender.locator('[data-sent]').last).to_have_text('已发送')
+    reader.click('#conversation-close')
+    expect(sender.locator('[data-sent]').last).to_have_text('已读')
+    print('mobile reading position, jump to latest, modal and read receipts OK', flush=True)

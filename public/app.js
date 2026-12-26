@@ -5,6 +5,7 @@ import { parseLink, unpackLink } from './device-link.js';
 import { createInvitation } from './invitations.js';
 import { initGroupInbox } from './group-inbox.js';
 import { groupMembers } from './group-members.js';
+import { initTimeline } from './timeline.js';
 import { initContacts } from './contacts.js';
 import { initDevices } from './devices.js';
 import { androidAlerts } from './android-alerts.js';
@@ -638,6 +639,7 @@ async function syncState(r, token, gen) {
   }
   S.directory = r.directory;
   S.reads = r.reads;
+  timeline.refresh();
   S.revision = r.revision;
   if (S.active) {
     renderConvHead();
@@ -667,7 +669,7 @@ function remember(name, m) {
   list.push(m);
   if (outOfOrder) list.sort((a,b) => a.id - b.id);
   if (name === S.active) {
-    if (outOfOrder) renderMessages();
+    if (outOfOrder) renderMessages(timeline.position());
     else appendMessage(m, true);
   }
 }
@@ -741,13 +743,12 @@ function unread(name) {
   }
   return count;
 }
-function nearBottom() {
-  const ol = $('messages');
-  return ol.scrollHeight - ol.scrollTop - ol.clientHeight < 65;
-}
+const searching = () => !$('query').classList.contains('hidden');
+const timeline = initTimeline({ unread:() => unread(S.active), read:markRead, searching });
 function markRead() {
   const name = S.active;
-  if (!name || !S.ready || document.hidden || $('query').value || !nearBottom()) return;
+  if (!name || !S.ready || document.hidden || searching() || document.querySelector('dialog[open]') ||
+      !$('messages').clientHeight || !timeline.atEnd()) return;
   const last = (S.msgs.get(name) || []).findLast(m => m.from !== S.me && !m.bad && !m.recalled);
   if (!last || last.id <= (S.reads[name]?.[S.me] || 0) || S.reading.has(name)) return;
   const token = S.token;
@@ -756,7 +757,7 @@ function markRead() {
     if (!current(token)) return;
     const read = S.reads[name] ??= {};
     read[S.me] = Math.max(last.id, read[S.me] || 0);
-    S.reading.delete(name); renderContacts(); markRead();
+    S.reading.delete(name); renderContacts(); timeline.refresh(); markRead();
   }).catch(() => { if (current(token)) S.reading.delete(name); });
 }
 const sentMessages = new WeakMap();
@@ -860,7 +861,9 @@ function openConv(name, push = true) {
   $('conv-box').classList.remove('hidden');
   $('chat-view').classList.add('in-conv');
   $('query').value = ''; $('query').classList.add('hidden');
-  renderConvHead(); renderDraft(); renderMessages();
+  const last = S.reads[name]?.[S.me] || 0;
+  const first = S.msgs.get(name)?.find(m => m.id > last && m.from !== S.me && !m.recalled);
+  renderConvHead(); renderDraft(); renderMessages(first && { id:first.id, offset:12 });
   renderContacts(); markRead();
   if (!$('send-text').disabled && !matchMedia('(pointer: coarse)').matches) $('send-text').focus();
 }
@@ -876,6 +879,7 @@ function closeConv() {
   $('conv-empty').classList.remove('hidden');
   clearUrls();
   $('messages').replaceChildren(); $('queue').replaceChildren();
+  timeline.end();
   $('send-text').value = ''; $('query').value = '';
   $('draft-state').textContent = '';
   renderContacts();
@@ -925,7 +929,7 @@ function openReactions(m) {
 }
 function drawReactions(row, m) {
   const el = row.querySelector('.reactions');
-  const follow = nearBottom();
+  const saved = row.isConnected && timeline.position();
   el.replaceChildren();
   for (const [emoji, names] of counts(m)) {
     const chip = button(emoji + ' ' + names.length, () => openReactions(m));
@@ -933,7 +937,7 @@ function drawReactions(row, m) {
     chip.setAttribute('aria-pressed', String(names.includes(S.me)));
     el.append(chip);
   }
-  if (row.isConnected && follow) $('messages').scrollTop = $('messages').scrollHeight;
+  if (row.isConnected) timeline.restore(saved);
 }
 function applyRecall(name, event) {
   const { recalledId:id, from, ts, clientId } = event;
@@ -968,9 +972,11 @@ function applyRecall(name, event) {
     if (S.active === name) {
       const row = $('messages').querySelector('[data-message="' + id + '"]');
       if (row) {
+        const saved = timeline.position();
         releaseMedia(row, id);
         if ($('query').value) row.remove();
         else showRecall(row, notice);
+        timeline.restore(saved);
       }
     }
   }
@@ -1003,23 +1009,24 @@ function expireControls() {
   }
   if (pending) recallTimer = setTimeout(expireControls, 1000);
 }
-function renderMessages() {
+function renderMessages(saved) {
   clearUrls();
   const ol = $('messages');
   ol.replaceChildren();
   ol.classList.toggle('searching', !!$('query').value);
   for (const m of S.msgs.get(S.active) || []) appendMessage(m, false);
-  ol.scrollTop = ol.scrollHeight;
+  timeline.restore(saved);
 }
 function appendMessage(m, scroll) {
   if (m.recalled && $('query').value) return;
   if (!matches(m.text + ' ' + (m.attachment?.name || ''), $('query').value)) return;
-  const ol = $('messages'), follow = nearBottom();
+  const ol = $('messages'), follow = scroll && timeline.atEnd();
   const li = document.createElement('li');
   li.dataset.message = m.id;
   if (m.recalled) {
     showRecall(li, m);
     ol.append(li);
+    if (follow) timeline.end();
     return;
   }
   const mine = m.from === S.me;
@@ -1058,7 +1065,8 @@ function appendMessage(m, scroll) {
   li.append(b, reactions, meta);
   if (m.reactions) drawReactions(li, m);
   ol.append(li);
-  if (scroll && (follow || mine)) ol.scrollTop = ol.scrollHeight;
+  if (follow) timeline.end();
+  else if (scroll) timeline.refresh();
 }
 
 const urls = new Map();
@@ -1097,8 +1105,8 @@ function addAttachment(b, m) {
       if (preview) {
         const img = document.createElement('img');
         img.alt = a.name; img.src = url;
-        const follow = nearBottom();
-        img.onload = () => { if (follow && b.isConnected) $('messages').scrollTop = $('messages').scrollHeight; };
+        const follow = timeline.atEnd();
+        img.onload = () => { if (follow && b.isConnected && $('jump-latest').hidden && !searching()) timeline.end(); };
         b.insertBefore(img,btn);
       } else if (audio) {
         const player = document.createElement('audio');
@@ -1235,6 +1243,7 @@ function enqueue(name, content) {
   queue.push(job); S.queue.set(name,queue);
   if (!job.reaction) {
     draftStore.forget(name);
+    if (!searching()) timeline.end();
     S.drafts.delete(name); renderDraft();
     $('send-text').focus();
   }
@@ -1600,13 +1609,7 @@ async function init() {
     pollLoop();
     markRead();
   });
-  // 软键盘弹出时保持消息列表贴底
-  window.visualViewport?.addEventListener('resize', () => {
-    const ol = $('messages');
-    if (S.active) ol.scrollTop = ol.scrollHeight;
-  });
   $('send-text').oninput = () => updateDraft({ text:$('send-text').value });
-  $('messages').onscroll = markRead;
   $('create-group').onclick = () => groupDialog(null);
   $('group-edit').onclick = () => groupDialog(S.groups.get(S.active));
   $('group-cancel').onclick = () => $('group-dialog').close();
