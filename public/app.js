@@ -1482,6 +1482,7 @@ async function init() {
   $('verify').onclick = openVerification;
   $('verify-close').onclick = closeVerification;
   $('verify-dialog').oncancel = closeVerification;
+  if (androidShell) $('verify-photo').hidden = true; // Use saved QR images via the system picker.
   $('verify-photo').onclick = () => $('verify-camera').click();
   $('verify-pick').onclick = () => $('verify-file').click();
   $('verify-camera').onchange = $('verify-file').onchange = scanVerification;
