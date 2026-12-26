@@ -195,6 +195,25 @@ try {
   check('旧客户端仅收到单聊', !(await api('GET', '/api/messages', null, bob.token)).data.messages.some(m => m.group));
   await api('POST', '/api/read', { id }, bob.token);
   check('群主收到回执', (await sync(alice)).reads[group]?.bob === id);
+  // Keep a pending receipt dirty while both immediate and delayed saves fail.
+  const tmp = dbFile + '.tmp';
+  fs.mkdirSync(tmp);
+  try {
+    await api('POST', '/api/read', { id }, carol.token);
+    check('写盘失败拒绝变更', (await updateGroup(2, ['alice','carol'])).status === 500);
+    await new Promise(resolve => setTimeout(resolve, 350));
+    const state = await sync(alice);
+    check('写盘失败保留群版本、回执和下载权限', state.groups[0].version === 1 &&
+      state.reads[group].bob === id && (await download()).ok);
+  } finally {
+    fs.rmdirSync(tmp);
+  }
+  const persisted = () => JSON.parse(fs.readFileSync(dbFile));
+  for (let n = 0; n < 50 && !persisted().reads[group]?.carol; n++) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  check('定时保存恢复后写入待保存回执', persisted().reads[group]?.carol === id &&
+    persisted().groups[group].version === 1);
   check('移除成员', (await updateGroup(2, ['alice','carol'])).status === 200);
   check('清除离群成员回执', !(await sync(alice)).reads[group]?.bob);
   check('离群后无法下载', (await download()).status === 404);
@@ -227,9 +246,16 @@ try {
   const attachmentPath = name => path.join(dataDir, 'attachments', name);
   const past = new Date(Date.now() - 7200000);
   fs.utimesSync(attachmentPath(orphan), past, past);
+  // An undeletable entry must not prevent cleanup of the following files.
+  const blocked = attachmentPath('00000000-0000-0000-0000-000000000000');
+  fs.mkdirSync(blocked);
+  fs.utimesSync(blocked, past, past);
   await start();
   check('过期密文、附件、回执一起清理', !(await sync(alice)).messages.some(m => m.id === id) &&
     !fs.existsSync(attachmentPath(file)) && !(await sync(alice)).reads[group]?.carol);
+  check('单个附件清理失败后服务仍可用', fs.existsSync(blocked) &&
+    (await api('GET', '/api/health')).status === 200);
+  fs.rmdirSync(blocked);
   check('清理未提交的过期上传', !fs.existsSync(attachmentPath(orphan)));
 
   console.log('\n[6] 换钥');

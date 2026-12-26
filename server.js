@@ -38,17 +38,32 @@ if (fs.existsSync(DB_FILE)) {
 }
 
 let saveTimer = null;
-function saveNow() {
-  clearTimeout(saveTimer); saveTimer = null;
+// Publish staged changes only after the atomic rename succeeds.
+function saveNow(next = db) {
   const tmp = DB_FILE + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(db));
+  fs.writeFileSync(tmp, JSON.stringify(next));
   fs.renameSync(tmp, DB_FILE); // 原子替换，防止写一半断电
+  db = next;
+  clearTimeout(saveTimer);
+  saveTimer = null;
 }
-function save() {
-  if (!saveTimer) saveTimer = setTimeout(saveNow, 200);
+function save(delay = 200) {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    try { saveNow(); }
+    catch (err) {
+      console.error('数据库保存失败，将重试', err);
+      save(Math.min(delay * 2, 30000));
+    }
+  }, delay);
 }
 for (const sig of ['SIGINT', 'SIGTERM']) {
-  process.on(sig, () => { try { if (saveTimer) saveNow(); } finally { process.exit(0); } });
+  process.on(sig, () => {
+    try { if (saveTimer) saveNow(); }
+    catch (err) { console.error('退出前保存失败', err); process.exit(1); }
+    process.exit(0);
+  });
 }
 
 // ---------------- 工具 ----------------
@@ -377,12 +392,13 @@ const routes = {
     // Older databases lack join versions. Their original boxes still gate access.
     const joined = Object.fromEntries(members.map(name => [name,
       old?.members.includes(name) ? old.joined?.[name] ?? 1 : version]));
-    db.groups[group] = { group, members, joined, version, from: username, ...groupCipher(body, members) };
-    const positions = db.reads[group];
-    if (positions) {
-      for (const name of Object.keys(positions)) if (!members.includes(name)) delete positions[name];
-    }
-    saveNow();
+    const updated = { group, members, joined, version, from: username, ...groupCipher(body, members) };
+    const positions = { ...db.reads[group] };
+    for (const name of Object.keys(positions)) if (!members.includes(name)) delete positions[name];
+    const reads = { ...db.reads };
+    if (Object.keys(positions).length) reads[group] = positions;
+    else delete reads[group];
+    saveNow({ ...db, groups: { ...db.groups, [group]: updated }, reads });
     changed(new Set([...members, ...(old?.members || [])]));
     return { group, version };
   },
@@ -531,19 +547,31 @@ function housekeeping() {
     }
     if (!Object.keys(positions).length) delete db.reads[thread];
   }
-  if (changed) saveNow();
+  if (changed) {
+    // Keep expired content inaccessible while persisting the deletion again.
+    try { saveNow(); }
+    catch (err) { save(); throw err; }
+  }
   const linked = new Set(db.messages.map(m => m.file).filter(Boolean));
   for (const id of fs.readdirSync(fileDir)) {
     if (!filePattern.test(id) || linked.has(id)) continue;
-    const at = uploads.get(id)?.at ?? fs.statSync(filePath(id)).mtimeMs;
-    if (expired.has(id) || at <= now - uploadTTL) {
-      fs.rmSync(filePath(id), { force: true });
-      uploads.delete(id);
+    try {
+      const at = uploads.get(id)?.at ?? fs.statSync(filePath(id)).mtimeMs;
+      if (expired.has(id) || at <= now - uploadTTL) {
+        fs.rmSync(filePath(id), { force: true });
+        uploads.delete(id);
+      }
+    } catch (err) {
+      console.error('附件清理失败', id, err);
     }
   }
 }
-housekeeping();
-setInterval(housekeeping, 3600_000).unref();
+function runHousekeeping() {
+  try { housekeeping(); }
+  catch (err) { console.error('定期清理失败', err); }
+}
+runHousekeeping();
+setInterval(runHousekeeping, 3600_000).unref();
 
 server.listen(CFG.port, CFG.host, () => {
   console.log(`[qclb-chat] listening on http://${CFG.host}:${CFG.port}  data=${CFG.dataDir}` +

@@ -62,6 +62,21 @@ def run(browser, url, data):
     a.fill('#query', 'reply')
     expect(a.locator('.bubble')).to_have_count(1)
     a.click('#find')
+    # Stay online throughout. Retrying must reuse the identical encrypted request.
+    attempts = []
+    def temporary_outage(route):
+        if route.request.method == 'POST':
+            attempts.append(route.request.post_data)
+            if len(attempts) == 1:
+                route.fulfill(status=503, json={'error': 'temporary outage'})
+                return
+        route.continue_()
+    a.route('**/api/messages', temporary_outage)
+    send(a, 'online retry')
+    expect(b.locator('.bubble').filter(has_text='online retry')).to_have_count(1)
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    a.unroute('**/api/messages', temporary_outage)
+    expect(a.locator('[data-sent]').last).to_have_text('已读')
     b.click('#btn-back')
     b.wait_for_selector('#contacts', state='visible')
     a.context.set_offline(True)
@@ -112,6 +127,7 @@ def run(browser, url, data):
         else:
             route.continue_()
     b.route('**/api/messages', expire_once)
+    b.route('**/api/files', lambda route: route.fulfill(status=503), times=1)
     b.set_input_files('#file', {'name':'secret-doc.txt','mimeType':'text/plain','buffer':b'file content test'*16000})
     b.click('#send-btn')
     with c.expect_download() as download:

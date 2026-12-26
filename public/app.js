@@ -590,6 +590,7 @@ function renderDraft() {
 function clearPending(name,id) {
   const queue = S.queue.get(name);
   if (!queue) return;
+  clearTimeout(queue.find(job => job.id === id)?.retryTimer);
   S.queue.set(name, queue.filter(job => job.id !== id));
   if (S.active === name) renderQueue();
   renderContacts();
@@ -604,7 +605,7 @@ function renderQueue() {
     line.append(info);
     if (job.error) {
       info.className = 'failed';
-      line.append(button('重试', () => transmit(job)), button('放弃', () => clearPending(job.name,job.id)));
+      line.append(button('重试', () => { job.retries = 0; transmit(job); }), button('放弃', () => clearPending(job.name,job.id)));
     }
     el.append(line);
   }
@@ -616,7 +617,7 @@ async function upload(job) {
     method:'POST', body:ct, signal:AbortSignal.timeout(120000),
     headers:{ Authorization:'Bearer ' + job.token, 'Content-Type':'application/octet-stream' },
   });
-  if (!res.ok) throw new Error('附件上传失败 (' + res.status + ')');
+  if (!res.ok) throw Object.assign(new Error('附件上传失败 (' + res.status + ')'), { status: res.status });
   const { id } = await res.json();
   return { ...meta, id, name:job.file.name, type:job.file.type };
 }
@@ -636,7 +637,8 @@ function onSend(ev) {
   transmit(job); $('send-text').focus();
 }
 async function transmit(job, refreshUpload = true) {
-  if (job.busy) return;
+  if (job.busy || !current(job.token) || !S.queue.get(job.name)?.includes(job)) return;
+  clearTimeout(job.retryTimer);
   job.retryOnline = false; job.busy = true; job.error = ''; renderQueue();
   const { name, from, text, token, id, keys, version } = job;
   try {
@@ -670,7 +672,14 @@ async function transmit(job, refreshUpload = true) {
       job.busy = false;
       return await transmit(job, false);
     }
-    job.retryOnline = e instanceof TypeError || e.name === 'TimeoutError';
+    const transient = e instanceof TypeError || e.name === 'TimeoutError' ||
+      [408, 500, 502, 503, 504].includes(e.status);
+    job.retries ??= 0;
+    job.retryOnline = transient && job.retries < 3;
+    if (job.retryOnline && navigator.onLine && S.queue.get(name)?.includes(job)) {
+      const delay = 1000 * 2 ** job.retries++;
+      job.retryTimer = setTimeout(() => transmit(job), delay);
+    }
     job.error = e.message || '发送失败';
     if (current(token) && e.status === 409) pollLoop();
   } finally {
