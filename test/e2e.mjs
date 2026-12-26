@@ -10,6 +10,8 @@ import { prepareLink, parseLink, unpackLink } from '../public/device-link.js';
 import * as Q from '../public/qcrypto.js';
 import { create as backup, rehearse } from '../tools/backup.mjs';
 import { testTemporary } from './temporary.mjs';
+import { testUploadRestarts } from './upload-restarts.mjs';
+import { testLargeFiles } from './large-files.mjs';
 import { testUploads } from './uploads.mjs';
 import { testAlerts, alertClient } from './alerts.mjs';
 import { testModeration } from './moderation.mjs';
@@ -38,11 +40,11 @@ async function api(method, p, body, token) {
 
 let server;
 const dbFile = path.join(dataDir, 'db.json');
-async function start(experimentalMls = false) {
+async function start(experimentalMls = false, fileMiB = 8) {
   server = spawn(process.execPath, ['server.js'], {
     cwd: root,
     env: { ...process.env, HOST: '127.0.0.1', PORT: '0', QCLB_DATA_DIR: dataDir,
-      QCLB_INVITE: INVITE, QCLB_RETENTION_DAYS: '30', QCLB_EXPERIMENTAL_MLS: experimentalMls ? '1' : '0' },
+      QCLB_MAX_FILE_MIB:String(fileMiB), QCLB_INVITE: INVITE, QCLB_RETENTION_DAYS: '30', QCLB_EXPERIMENTAL_MLS: experimentalMls ? '1' : '0' },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
   await new Promise((resolve, reject) => {
@@ -354,6 +356,9 @@ try {
   await start();
   check('撤回和重启不回退之前已读的位置', (await sync(alice)).reads.bob.bob === directId);
   await testUploads({ api, check, alice, bob, keys, base:BASE, pair:aBase, receiver:bBase, attachmentPath });
+  await testUploadRestarts({ api, check, alice, bob, keys, pair:aBase, receiver:bBase, base:() => BASE,
+    dataDir, start, stop });
+  await testLargeFiles({ api, check, alice, bob, carol, keys, dir, sync, base:() => BASE, start, stop, dbFile });
   await testLeave({ api, check, alice, bob, carol, keys, dir, sync });
   await testAlerts({ api, check, alice, bob, carol, keys, dir, readDb:() => fs.readFileSync(dbFile, 'utf8') });
   await testModeration({ api, check, alice, bob, carol, keys, dir, sync, tmp,

@@ -33,10 +33,19 @@ final class SaveBuffer {
 
     int offset() { return received; }
 
-    boolean append(int offset, String encoded) {
-        if (offset != received || encoded.length() > 4 * CHUNK / 3) throw new IllegalArgumentException();
+    static byte[] decode(String encoded, int remaining) {
+        if (encoded.length() > 4 * CHUNK / 3) throw new IllegalArgumentException();
         byte[] part = Base64.getDecoder().decode(encoded);
-        if (part.length != Math.min(CHUNK, bytes.length - received)) throw new IllegalArgumentException();
+        if (part.length != Math.min(CHUNK, remaining)) {
+            Arrays.fill(part, (byte) 0);
+            throw new IllegalArgumentException();
+        }
+        return part;
+    }
+
+    boolean append(int offset, String encoded) {
+        if (offset != received) throw new IllegalArgumentException();
+        byte[] part = decode(encoded, bytes.length - received);
         System.arraycopy(part, 0, bytes, received, part.length);
         received += part.length;
         Arrays.fill(part, (byte) 0);
