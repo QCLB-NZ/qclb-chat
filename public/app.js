@@ -5,6 +5,7 @@ import { parseLink, unpackLink } from './device-link.js';
 import { createInvitation } from './invitations.js';
 import { initGroupInbox } from './group-inbox.js';
 import { groupMembers } from './group-members.js';
+import { initMessageSearch } from './message-search.js';
 import { initTimeline } from './timeline.js';
 import { initContacts } from './contacts.js';
 import { initDevices } from './devices.js';
@@ -523,7 +524,6 @@ const isGroup = name => name?.startsWith('g:');
 const title = name => S.groups.get(name)?.title || name;
 const peers = name => isGroup(name) ? S.groups.get(name).members : [S.me, name];
 const label = m => m.text || m.attachment?.name || '附件';
-const matches = (value, query) => value.toLowerCase().includes(query.trim().toLowerCase());
 const current = token => token && S.token === token;
 function check(token) {
   if (!current(token)) throw new Error('会话已结束');
@@ -671,6 +671,7 @@ function remember(name, m) {
   if (name === S.active) {
     if (outOfOrder) renderMessages(timeline.position());
     else appendMessage(m, true);
+    messageSearch.refresh();
   }
 }
 
@@ -743,8 +744,11 @@ function unread(name) {
   }
   return count;
 }
-const searching = () => !$('query').classList.contains('hidden');
+const searching = () => messageSearch.open();
 const timeline = initTimeline({ unread:() => unread(S.active), read:markRead, searching });
+const messageSearch = initMessageSearch({
+  timeline, messages:() => S.msgs.get(S.active) || [], active:() => !!S.active, read:markRead,
+});
 function markRead() {
   const name = S.active;
   if (!name || !S.ready || document.hidden || searching() || document.querySelector('dialog[open]') ||
@@ -860,7 +864,7 @@ function openConv(name, push = true) {
   $('conv-empty').classList.add('hidden');
   $('conv-box').classList.remove('hidden');
   $('chat-view').classList.add('in-conv');
-  $('query').value = ''; $('query').classList.add('hidden');
+  messageSearch.reset();
   const last = S.reads[name]?.[S.me] || 0;
   const first = S.msgs.get(name)?.find(m => m.id > last && m.from !== S.me && !m.recalled);
   renderConvHead(); renderDraft(); renderMessages(first && { id:first.id, offset:12 });
@@ -880,7 +884,7 @@ function closeConv() {
   clearUrls();
   $('messages').replaceChildren(); $('queue').replaceChildren();
   timeline.end();
-  $('send-text').value = ''; $('query').value = '';
+  $('send-text').value = ''; messageSearch.reset();
   $('draft-state').textContent = '';
   renderContacts();
 }
@@ -974,9 +978,9 @@ function applyRecall(name, event) {
       if (row) {
         const saved = timeline.position();
         releaseMedia(row, id);
-        if ($('query').value) row.remove();
-        else showRecall(row, notice);
+        showRecall(row, notice);
         timeline.restore(saved);
+        messageSearch.refresh();
       }
     }
   }
@@ -1013,13 +1017,10 @@ function renderMessages(saved) {
   clearUrls();
   const ol = $('messages');
   ol.replaceChildren();
-  ol.classList.toggle('searching', !!$('query').value);
   for (const m of S.msgs.get(S.active) || []) appendMessage(m, false);
   timeline.restore(saved);
 }
 function appendMessage(m, scroll) {
-  if (m.recalled && $('query').value) return;
-  if (!matches(m.text + ' ' + (m.attachment?.name || ''), $('query').value)) return;
   const ol = $('messages'), follow = scroll && timeline.atEnd();
   const li = document.createElement('li');
   li.dataset.message = m.id;
@@ -1243,7 +1244,8 @@ function enqueue(name, content) {
   queue.push(job); S.queue.set(name,queue);
   if (!job.reaction) {
     draftStore.forget(name);
-    if (!searching()) timeline.end();
+    if (searching()) messageSearch.close();
+    timeline.end();
     S.drafts.delete(name); renderDraft();
     $('send-text').focus();
   }
@@ -1615,12 +1617,6 @@ async function init() {
   $('group-cancel').onclick = () => $('group-dialog').close();
   $('group-leave').onclick = leaveGroup;
   $('group-form').onsubmit = saveGroup;
-  $('find').onclick = () => {
-    $('query').value = '';
-    if (!$('query').classList.toggle('hidden')) $('query').focus();
-    renderMessages(); markRead();
-  };
-  $('query').oninput = () => { renderMessages(); markRead(); };
   cancelVoice = initVoice({ attach:file => updateDraft({ file }), toast });
   $('reaction-close').onclick = $('reaction-dialog').oncancel = closeReactions;
   $('attach').onclick = () => $('file').click();

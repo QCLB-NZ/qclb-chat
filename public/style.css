@@ -57,7 +57,6 @@ form#auth-form button { width: 100%; padding: 8px; margin-top: 4px; }
 .me-actions { display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); gap:8px; }
 .me-actions button { min-height:44px; }
 #btn-logout { grid-column:1/-1; color:#ad342b; }
-.filter { margin: 10px; width: calc(100% - 20px); }
 .contacts { list-style:none; margin:0; padding:4px 8px max(8px,env(safe-area-inset-bottom)); overflow-y:auto; flex:1; }
 .contacts li { padding:12px 8px; cursor:pointer; display:flex; align-items:center; gap:11px; border-radius:12px; }
 .contacts li::before { content:attr(data-initial); color:#255aa8; background:#e3eeff; }
@@ -206,7 +205,18 @@ dialog h2 { margin-top:0; font-size:19px; }
 #members input { width:18px; height:18px; flex:none; }
 #group-form .tools { padding:0; }
 #messages:empty::before { content:'还没有消息'; margin:auto; color:#63738b; }
-#messages.searching:empty::before { content:'没有匹配的消息'; }
+#message-search:not([hidden]) { display:flex; align-items:center; gap:3px; padding:7px 10px; background:#fff; border-bottom:1px solid #e1e7ef; }
+#message-search input { flex:1; min-width:0; border:0; background:#eff4fa; padding:8px 10px; border-radius:10px; }
+#search-count { font-size:12px; color:#4d6079; font-variant-numeric:tabular-nums; padding:0 4px; white-space:nowrap; }
+#message-search button { width:34px; height:36px; border:0; padding:6px; color:#235fae; }
+#message-search svg { width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; vertical-align:middle; }
+#search-hits { flex:1; min-width:0; overflow:auto; padding:12px; text-align:center; color:#536982; }
+#search-hits button { display:block; width:100%; padding:10px 14px; margin-bottom:6px; text-align:left; border:1px solid transparent; border-radius:12px; color:#203455; overflow-wrap:anywhere; }
+#search-hits [aria-current] { background:#e9f2ff; border-color:#649bf3; }
+#search-hits small { display:block; margin-bottom:4px; color:#536982; }
+#search-hits mark { background:#ffe9a1; color:#422c02; border-radius:3px; }
+#messages .located .bubble { outline:3px solid #d79012; outline-offset:3px; }
+#messages .located:focus { outline:none; }
 @media(max-width:700px){ .conv-head .fp {padding-left:0} .heading button {flex:none} }
 #verify-dialog { overflow-wrap:anywhere; }
 #verify-code { display:block; width:min(100%, 280px); margin:auto; image-rendering:pixelated; }
