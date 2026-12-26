@@ -35,6 +35,7 @@ async function api(method, path, body, signal) {
   if (!res.ok) {
     const err = new Error(data.error || `请求失败 (${res.status})`);
     err.status = res.status;
+    err.code = data.code;
     if (res.status === 401 && current(requestToken) && path !== '/api/keys') { logout(true); }
     throw err;
   }
@@ -292,8 +293,10 @@ async function syncState(r, token, gen) {
     }
   }
   if (!current(token) || gen !== S.pollGen) return;
-  for (const name of S.groups.keys()) {
-    if (groups.has(name)) continue;
+  for (const [name, previous] of S.groups) {
+    // Removal and re-entry may both have happened while offline.
+    const next = groups.get(name);
+    if (next && (next.joined?.[S.me] ?? 1) === (previous.joined?.[S.me] ?? 1)) continue;
     if (S.active === name) closeConv();
     S.msgs.delete(name); S.drafts.delete(name); S.queue.delete(name);
     if (editing?.group === name) $('group-dialog').close();
@@ -305,7 +308,7 @@ async function syncState(r, token, gen) {
   if (S.active) {
     renderConvHead();
     for (const node of $('messages').querySelectorAll('[data-sent]')) {
-      node.textContent = receipt(Number(node.dataset.sent));
+      node.textContent = receipt(sentMessages.get(node));
     }
   }
   renderContacts();
@@ -329,7 +332,7 @@ async function receive(m, initial, token, gen) {
   if (S.seen.has(m.id)) return;
   const mine = m.from === S.me;
   const name = m.group || (mine ? m.to : m.from);
-  const item = { id: m.id, from: m.from, ts: m.ts, clientId: m.clientId };
+  const item = { id: m.id, from: m.from, ts: m.ts, clientId: m.clientId, version:m.version, recipients:m.recipients };
   try {
     const base = await getBase(m.group ? m.from : name);
     const data = m.group ? await Q.openGroup(base, S.me, m) : await Q.decryptMessage(base, m);
@@ -408,8 +411,14 @@ function markRead() {
     S.reading.delete(name); renderContacts(); markRead();
   }).catch(() => { if (current(token)) S.reading.delete(name); });
 }
-function receipt(id) {
-  const count = Object.entries(S.reads[S.active] || {}).filter(([n,last]) => n !== S.me && last >= id).length;
+const sentMessages = new WeakMap();
+function receipt(message) {
+  const group = S.groups.get(S.active);
+  const count = Object.entries(S.reads[S.active] || {}).filter(([name, last]) => {
+    if (name === S.me || last < message.id) return false;
+    return !group || (group.members.includes(name) && message.recipients?.includes(name) &&
+      message.version >= (group.joined?.[name] ?? 1));
+  }).length;
   return count ? (isGroup(S.active) ? count + ' 人已读' : '已读') : '已发送';
 }
 
@@ -513,7 +522,8 @@ function appendMessage(m, scroll) {
   meta.append((!mine && isGroup(S.active) ? m.from + ' · ' : '') + fmtTime(m.ts) + ' ');
   if (mine) {
     const state = document.createElement('span'); state.dataset.sent = m.id;
-    state.textContent = receipt(m.id); meta.append(state);
+    sentMessages.set(state, m);
+    state.textContent = receipt(m); meta.append(state);
   }
   if (!m.bad) meta.append(button('回复', () => {
     updateDraft({ quote: m.from + '：' + label(m).slice(0,160) });
@@ -625,9 +635,9 @@ function onSend(ev) {
   S.drafts.delete(name); renderDraft(); renderContacts();
   transmit(job); $('send-text').focus();
 }
-async function transmit(job) {
+async function transmit(job, refreshUpload = true) {
   if (job.busy) return;
-  job.busy = true; job.error = ''; renderQueue();
+  job.retryOnline = false; job.busy = true; job.error = ''; renderQueue();
   const { name, from, text, token, id, keys, version } = job;
   try {
     check(token);
@@ -648,11 +658,19 @@ async function transmit(job) {
     }
     check(token);
     const result = await api('POST','/api/messages',job.body,AbortSignal.timeout(30000));
-    if (!current(token) || (group && !S.groups.has(name))) return;
+    if (!current(token) || (group && (!S.groups.has(name) ||
+        S.groups.get(name).joined?.[from] > version))) return;
     if (!Number.isSafeInteger(result.id)) throw new Error('未收到发送确认');
-    remember(name, { ...result, from, text, quote:job.quote, attachment:job.attachment, clientId:id });
+    remember(name, { ...result, from, text, version, recipients:group?.members, quote:job.quote, attachment:job.attachment, clientId:id });
     clearPending(name,id);
   } catch (e) {
+    if (current(token) && refreshUpload && job.file && job.body && e.code === 'UPLOAD_EXPIRED') {
+      // Only rebuild after the server checked clientId and rejected the expired upload.
+      job.body = job.attachment = undefined;
+      job.busy = false;
+      return await transmit(job, false);
+    }
+    job.retryOnline = e instanceof TypeError || e.name === 'TimeoutError';
     job.error = e.message || '发送失败';
     if (current(token) && e.status === 409) pollLoop();
   } finally {
@@ -785,7 +803,13 @@ async function init() {
     updateDraft({ file });
   };
   $('clear-draft').onclick = () => updateDraft({ file:null, quote:'' });
-  window.addEventListener('online', () => { if (S.me) pollLoop(); });
+  window.addEventListener('online', () => {
+    if (!S.me) return;
+    pollLoop();
+    for (const queue of S.queue.values()) {
+      for (const job of queue) if (job.retryOnline) transmit(job);
+    }
+  });
   window.addEventListener('offline', () => connection('已离线 · 可稍后重试', true));
   $('contact-filter').addEventListener('input', renderContacts);
   $('send-form').addEventListener('submit', onSend);

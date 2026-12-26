@@ -69,7 +69,7 @@ def run(browser, url, data):
     a.click('#send-btn')
     expect(a.locator('.failed')).to_be_visible()
     a.context.set_offline(False)
-    a.get_by_text('重试', exact=True).click()
+
     expect(a.locator('.pending')).to_have_count(0)
     expect(b.locator('.badge')).to_have_text('1')
     print('direct, mobile, drafts, read, quote, search, retry OK',flush=True)
@@ -87,20 +87,38 @@ def run(browser, url, data):
     expect(a.locator('#peer-fp')).to_contain_text('3 位')
     contact(c,'Secret team')
     expect(c.locator('.bubble')).to_have_count(0)
+    a.context.set_offline(True)
     a.set_input_files('#file', {'name':'secret-photo.png','mimeType':'image/png','buffer':png})
-    send(a, 'new group message')
+    a.fill('#send-text', 'new group message')
+    a.click('#send-btn')
+    expect(a.locator('.failed')).to_be_visible()
+    a.context.set_offline(False)
+    expect(a.locator('.pending')).to_have_count(0)
     for page in [b,c]:
         expect(page.locator('.bubble').last).to_contain_text('new group message')
         page.get_by_text('查看图片',exact=False).first.click()
         expect(page.locator('.bubble img').first).to_have_js_property('naturalWidth', 1)
+    expect(a.locator('[data-sent]').last).to_have_text('2 人已读')
+    expect(a.locator('[data-sent]').first).to_have_text('1 人已读')
     assert b.evaluate('document.body.scrollWidth <= innerWidth')
     send(c,'reply to group')
     expect(b.locator('.bubble').last).to_have_text('reply to group')
+    # Simulate a restart between encrypted upload and message commit.
+    expired = []
+    def expire_once(route):
+        if route.request.method == 'POST' and not expired:
+            expired.append(route.request.post_data_json['file'])
+            route.fulfill(status=409, json={'code': 'UPLOAD_EXPIRED', 'error': 'expired'})
+        else:
+            route.continue_()
+    b.route('**/api/messages', expire_once)
     b.set_input_files('#file', {'name':'secret-doc.txt','mimeType':'text/plain','buffer':b'file content test'*16000})
     b.click('#send-btn')
     with c.expect_download() as download:
         c.get_by_text('下载 · secret-doc.txt').click()
     assert download.value.path().read_bytes() == b'file content test'*16000
+    assert len(expired) == 1
+    b.unroute('**/api/messages', expire_once)
     print('group, new member, encrypted image and file OK',flush=True)
     a.click('#group-edit')
     a.uncheck('#members input[value=bob]')
@@ -109,12 +127,24 @@ def run(browser, url, data):
     expect(b.locator('#contacts')).not_to_contain_text('Secret team')
     send(a,'after removal')
     expect(c.locator('.bubble').last).to_have_text('after removal')
+    expect(a.locator('[data-sent]').first).to_have_text('已发送')
+    a.click('#group-edit')
+    a.check('#members input[value=bob]')
+    a.click('#group-save')
+    expect(a.locator('#peer-fp')).to_contain_text('3 位')
+    contact(b, 'Secret team')
+    expect(b.locator('.bubble')).to_have_count(0)
+    send(a, 'after rejoin')
+    expect(b.locator('.bubble')).to_have_text('after rejoin')
+    expect(a.locator('[data-sent]').last).to_have_text('2 人已读')
+    expect(a.locator('[data-sent]').first).to_have_text('已发送')
     a.click('#btn-logout')
     a.fill('#f-username','alice')
     a.fill('#f-password',password)
     a.click('#auth-submit')
     contact(a,'Secret team')
-    expect(a.locator('.bubble').last).to_have_text('after removal')
+    expect(a.locator('.bubble').last).to_have_text('after rejoin')
+    expect(a.locator('[data-sent]').first).to_have_text('已发送')
     expect(a.locator('.badge')).to_have_count(0)
     assert a.evaluate('''async () => {
         const cache = await caches.open('qclb-shell-v2');

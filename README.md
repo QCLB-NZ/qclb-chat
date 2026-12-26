@@ -13,7 +13,7 @@
 | M1 原型 | 注册登录 + 公钥目录 + 1:1 收发密文 + TOFU 防换钥 + PWA 适配 + 自动化测试 | ✅ 完成 |
 | M2 部署 | 分配 `chat.0720xxz.com` 域名、Let's Encrypt HTTPS（自动续期）、nginx 反代上线 | ✅ 完成 |
 | M3 成品与加固 | **Android APK 封装** + **前台常驻服务自建推送（不依赖厂商推送/FCM）** + 前向保密 + 邮箱注册 | 规划中（见 [ROADMAP.md](docs/ROADMAP.md)） |
-| M4 扩展 | 加密群聊 / 加密文件附件 / 多设备同步 | 待定 |
+| M4 扩展 | 加密群聊 / 加密文件附件 / 已读回执 | PR #2 开发中，未部署 |
 
 - 服务端：[server.js](server.js)，Node ≥ 18 单文件，**不用任何第三方依赖**，数据以 JSON 落盘
 - 客户端：纯静态页面 [public/](public)，使用原生 WebCrypto（ECDH P-256 / HKDF-SHA256 / AES-256-GCM）
@@ -43,7 +43,17 @@ npm test                            # 端到端测试：注册/登录/目录/收
 - 双方用的是静态 ECDH 密钥对，共享密钥对称，发送方也能解密自己发出的消息，用来显示历史。
 - **TOFU**：客户端第一次见到某个联系人的公钥时记下其指纹。之后指纹若发生变化，会弹出红色警告并禁止发送，直到用户确认已线下核对。
 
+## 群聊和附件
+
+群主可维护 2–24 人群。群名和每条消息各使用随机 AES-GCM 密钥，分别向成员封装。成员换钥后先在单聊中核对指纹，群资料无法验证时由群主重新保存。已读人数只计算收到过该消息、仍在同一次成员关系中且已读位置覆盖该消息的其他成员。
+
+图片和文件上限 8 MiB。文件名、类型、解密密钥与引用保存在加密正文内。服务器可见成员、时间、已读位置及密文大小。草稿和待发送任务仅保存在内存中，网络恢复时自动重试网络错误，刷新或退出前请确认发送结果。
+
+运行 `npm test` 验证 API、旧库迁移及过期清理。安装 Python Playwright 和 Chromium 后运行 `python3 test/browser.py` 验证三客户端、移动视口及 Service Worker。
+
 ## API
+
+详见 [同步、群和附件协议](docs/CHAT-API.md) 与 [升级和回滚](docs/CHAT-UPGRADE.md)。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -57,7 +67,7 @@ npm test                            # 端到端测试：注册/登录/目录/收
 | POST | /api/messages | `{to, salt, iv, ct}`，上传密文 |
 | GET | /api/messages?since=ID&wait=秒 | 拉取密文，长轮询，最长挂起 30 秒 |
 
-除 config / register / login 外，其余接口都要带 `Authorization: Bearer <token>`。数据库只保存 token 的 SHA-256。
+除 health / config / register / login 外，其余接口都要带 `Authorization: Bearer <token>`。数据库只保存 token 的 SHA-256。
 
 ## 配置（环境变量）
 
@@ -68,7 +78,7 @@ npm test                            # 端到端测试：注册/登录/目录/收
 | QCLB_TRUST_PROXY | 0 | 部署在 nginx 后面时设为 1，限流按 X-Real-IP 统计 |
 | QCLB_RETENTION_DAYS | 30 | 密文保留天数，0 表示永久保留 |
 | QCLB_SESSION_DAYS | 7 | 登录会话有效期（天） |
-| QCLB_DATA_DIR | ./data | db.json 所在目录 |
+| QCLB_DATA_DIR | ./data | 含 db.json 和 attachments/ 的数据目录 |
 
 ## 部署到 154.37.222.5（chat.0720xxz.com）
 
@@ -77,7 +87,7 @@ npm test                            # 端到端测试：注册/登录/目录/收
 3. 修改 service 文件中的 `QCLB_INVITE`，执行 `systemctl enable --now qclb-chat`
 4. 申请证书：`certbot certonly --nginx -d chat.0720xxz.com`；把 [deploy/nginx-qclb.conf](deploy/nginx-qclb.conf) 放进 `/etc/nginx/conf.d/`；执行 `nginx -t && systemctl reload nginx`
 5. 访问 https://chat.0720xxz.com 验证
-6. 备份：定期备份 `data/db.json`。里面只有密文，即使泄露也不会暴露消息内容
+6. 停写并备份完整数据目录，包含附件、账号及认证数据。限制访问并验证恢复，详见升级说明。
 
 ## 安卓使用说明（主要使用场景）
 
@@ -113,6 +123,6 @@ M1 以 **PWA** 的形式面向安卓：不用发 APK，用浏览器打开就能�
 - 前向保密（Double Ratchet）
 - 多设备同步：目前只能手动导出、导入备份；换钥之后，旧消息在新密钥下无法解密
 - 用户名与 @0720xxz.com 邮箱绑定（计划在 M2 实现）
-- 群聊、文件、语音、已读回执
+- 语音消息、撤回及表情回应
 
 > 注意：前端代码由服务器下发，因此“服务器被看光”不泄露内容的前提是服务器**只被读取、没有被篡改**。如果攻击者能修改服务器上的 JS，就可以在下一次登录时窃取口令。后续可以考虑用浏览器扩展或桌面客户端固定前端代码，或者引入子资源完整性校验。

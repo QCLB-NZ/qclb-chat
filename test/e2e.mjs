@@ -29,15 +29,28 @@ async function api(method, p, body, token) {
   return { status: res.status, data, headers: res.headers };
 }
 
-const server = spawn(process.execPath, ['server.js'], {
-  cwd: root,
-  env: { ...process.env, PORT: String(PORT), QCLB_DATA_DIR: dataDir, QCLB_INVITE: INVITE },
-  stdio: ['ignore', 'pipe', 'inherit'],
-});
-await new Promise((resolve, reject) => {
-  server.stdout.on('data', (d) => { if (String(d).includes('listening')) resolve(); });
-  server.on('exit', (c) => reject(new Error('server exited ' + c)));
-});
+let server;
+const dbFile = path.join(dataDir, 'db.json');
+async function start() {
+  server = spawn(process.execPath, ['server.js'], {
+    cwd: root,
+    env: { ...process.env, HOST: '127.0.0.1', PORT: String(PORT), QCLB_DATA_DIR: dataDir,
+      QCLB_INVITE: INVITE, QCLB_RETENTION_DAYS: '30' },
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  await new Promise((resolve, reject) => {
+    server.stdout.on('data', d => { if (String(d).includes('listening')) resolve(); });
+    server.once('exit', c => reject(new Error('server exited ' + c)));
+  });
+}
+async function stop() {
+  if (!server || server.exitCode !== null || server.signalCode) return;
+  await new Promise(resolve => {
+    server.once('exit', resolve);
+    server.kill();
+  });
+}
+await start();
 
 // 模拟一个客户端
 async function makeClient(username, password) {
@@ -134,6 +147,15 @@ try {
   r = await api('POST', '/api/messages', { to: 'nobody', ...enc1 }, alice.token);
   check('发给不存在的用户 404', r.status === 404);
 
+  await stop();
+  // Recreate the pre-group database layout with real users, sessions and ciphertext.
+  const { groups, reads, ...legacy } = JSON.parse(fs.readFileSync(dbFile));
+  fs.writeFileSync(dbFile, JSON.stringify(legacy));
+  await start();
+  const upgraded = await api('GET', '/api/messages?revision=', null, bob.token);
+  check('旧库升级保留会话及单聊密文', upgraded.data.groups.length === 0 &&
+    (await Q.decryptMessage(bBase, upgraded.data.messages[0])).t === SECRET_1);
+
   console.log('\n[v2] 群成员、附件和重试');
   const keys = Object.fromEntries(Object.entries(dir).map(([n,k]) => [n, k.x + '.' + k.y]));
   const group = 'g:' + randomUUID();
@@ -179,12 +201,53 @@ try {
   check('离群后无法已读', (await api('POST', '/api/read', { id }, bob.token)).status === 404);
   check('旧版本无法新发', (await post({ ...body, clientId: randomUUID(), file: undefined })).status === 409);
 
+  check('重新入群', (await updateGroup(3, members)).status === 200);
+  check('重入不恢复历史附件或消息', (await download()).status === 404 &&
+    !(await sync(bob)).messages.some(m => m.id === id));
+  const pending = await fetch(BASE + '/api/files', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + alice.token }, body: ct,
+  });
+  const orphan = (await pending.json()).id;
+  await stop();
+  await start();
+  check('重启保留已提交附件', (await fetch(BASE + '/api/files?message=' + id, {
+    headers: { Authorization: 'Bearer ' + carol.token },
+  })).ok);
+  check('重启保留重入边界', (await download()).status === 404);
+  check('重启后原样重试不重复落库', (await post(body)).data.id === id &&
+    (await sync(alice)).messages.filter(m => m.id === id).length === 1);
+  const direct = { to: 'bob', keys, clientId: randomUUID(), ...enc1 };
+  const stale = await post({ ...direct, file: orphan });
+  check('重启后明确告知客户端重新上传', stale.status === 409 && stale.data.code === 'UPLOAD_EXPIRED');
+  await api('POST', '/api/read', { id }, carol.token);
+  await stop();
+  const snapshot = JSON.parse(fs.readFileSync(dbFile));
+  snapshot.messages.find(m => m.id === id).ts = Date.now() - 31 * 86400000;
+  fs.writeFileSync(dbFile, JSON.stringify(snapshot));
+  const attachmentPath = name => path.join(dataDir, 'attachments', name);
+  const past = new Date(Date.now() - 7200000);
+  fs.utimesSync(attachmentPath(orphan), past, past);
+  await start();
+  check('过期密文、附件、回执一起清理', !(await sync(alice)).messages.some(m => m.id === id) &&
+    !fs.existsSync(attachmentPath(file)) && !(await sync(alice)).reads[group]?.carol);
+  check('清理未提交的过期上传', !fs.existsSync(attachmentPath(orphan)));
+
   console.log('\n[6] 换钥');
   const newId = await Q.generateIdentity();
   r = await api('PUT', '/api/keys', { auth: await Q.deriveAuth('bob', 'x-wrong-x'), pubKey: newId.pubJwk }, bob.token);
   check('换钥需要正确口令', r.status === 401);
   r = await api('PUT', '/api/keys', { auth: bob.auth, pubKey: newId.pubJwk }, bob.token);
   check('bob 换钥成功', r.status === 200);
+  check('换钥后拒绝旧单聊密钥', (await post(direct)).status === 409);
+  check('换钥后拒绝旧群封装', (await post({ ...body, version: 3, file: undefined,
+    clientId: randomUUID() })).status === 409);
+  check('换钥后拒绝旧群资料密钥', (await updateGroup(4, members)).status === 409);
+  const updatedBase = await Q.derivePairBase(alice.priv, newId.pubJwk);
+  const updated = await post({ ...direct, keys: { ...keys, bob: newId.pubJwk.x + '.' + newId.pubJwk.y },
+    ...await Q.encryptMessage(updatedBase, 'alice', 'bob', SECRET_1) });
+  const latest = (await sync(bob)).messages.find(m => m.id === updated.data.id);
+  check('更新密钥后可收发单聊', (await Q.decryptMessage(
+    await Q.derivePairBase(newId.privateKey, dir.alice), latest)).t === SECRET_1);
   r = await api('GET', '/api/users', null, alice.token);
   const newBobPub = r.data.users.find((u) => u.username === 'bob').pubKey;
   check('目录中 bob 指纹已变化（客户端 TOFU 可检测）',
@@ -209,7 +272,7 @@ try {
   failed++;
   console.error('测试异常：', e);
 } finally {
-  server.kill();
+  await stop();
   fs.rmSync(dataDir, { recursive: true, force: true });
   console.log(`\n结果：${passed} 通过，${failed} 失败`);
   process.exit(failed ? 1 : 0);

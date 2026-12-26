@@ -197,11 +197,13 @@ let directory = crypto.randomUUID();
 const revision = u => directory + ':' + (revisions.get(u) || 0);
 const participants = m => m.group ? m.boxes.map(b => b.to) : [m.from, m.to];
 const includesUser = (m, u) => m.group
-  ? db.groups[m.group]?.members.includes(u) && m.boxes.some(b => b.to === u)
+  ? db.groups[m.group]?.members.includes(u) &&
+    m.version >= (db.groups[m.group].joined?.[u] ?? 1) && m.boxes.some(b => b.to === u)
   : m.from === u || m.to === u;
 const forUser = (m, u) => {
   if (!m.group) return m;
   const { boxes, ...rest } = m;
+  if (m.id && m.from === u) rest.recipients = participants(m);
   return { ...rest, box: boxes.find(b => b.to === u) };
 };
 function syncFor(u) {
@@ -251,6 +253,7 @@ const filePattern = /^[a-f0-9-]{36}$/;
 const fileDir = path.join(CFG.dataDir, 'attachments');
 fs.mkdirSync(fileDir, { recursive: true });
 const uploads = new Map();
+const uploadTTL = 3600_000;
 const fileLimit = 8 * 1024 * 1024 + 16;
 const filePath = id => path.join(fileDir, id);
 const attachmentRoutes = {
@@ -371,7 +374,10 @@ const routes = {
     if (old && old.from !== username) throw new HttpError(403, '仅群主可以修改成员');
     if (version !== (old?.version || 0) + 1) throw new HttpError(409, '群资料已更新，请重新打开');
     if (limited('groups:' + username, 20, 60000)) throw new HttpError(429, '操作过于频繁');
-    db.groups[group] = { group, members, version, from: username, ...groupCipher(body, members) };
+    // Older databases lack join versions. Their original boxes still gate access.
+    const joined = Object.fromEntries(members.map(name => [name,
+      old?.members.includes(name) ? old.joined?.[name] ?? 1 : version]));
+    db.groups[group] = { group, members, joined, version, from: username, ...groupCipher(body, members) };
     const positions = db.reads[group];
     if (positions) {
       for (const name of Object.keys(positions)) if (!members.includes(name)) delete positions[name];
@@ -423,7 +429,14 @@ const routes = {
       if (clientId || body.keys) checkKeys(body.keys, [from, to]);
       payload = { to, ...ciphertext(body) };
     }
-    if (file !== undefined && uploads.get(file)?.username !== from) throw new HttpError(409, '附件已过期，请重新发送');
+    if (file !== undefined) {
+      const upload = uploads.get(file);
+      if (upload?.username !== from || Date.now() - upload.at >= uploadTTL || !fs.existsSync(filePath(file))) {
+        const err = new HttpError(409, '附件已过期，请重新发送');
+        err.code = 'UPLOAD_EXPIRED';
+        throw err;
+      }
+    }
     const m = { id: db.nextId++, from, ts: Date.now(), ...payload, clientId, file };
     db.messages.push(m);
     try { saveNow(); } catch (err) { db.messages.pop(); db.nextId--; throw err; }
@@ -487,7 +500,7 @@ const server = http.createServer(async (req, res) => {
     }
   } catch (e) {
     if (e instanceof HttpError) {
-      if (!res.headersSent) send(res, e.status, { error: e.message });
+      if (!res.headersSent) send(res, e.status, { error: e.message, code: e.code });
     } else {
       console.error(e);
       if (!res.headersSent) send(res, 500, { error: '服务器内部错误' });
@@ -500,9 +513,11 @@ function housekeeping() {
   const now = Date.now();
   let changed = false;
   for (const [k, s] of Object.entries(db.sessions)) if (s.exp < now) { delete db.sessions[k]; changed = true; }
+  const expired = new Set();
   if (CFG.retentionDays > 0) {
     const cutoff = now - CFG.retentionDays * 86400_000;
     const before = db.messages.length;
+    for (const m of db.messages) if (m.ts < cutoff && m.file) expired.add(m.file);
     db.messages = db.messages.filter((m) => m.ts >= cutoff);
     if (db.messages.length !== before) changed = true;
   }
@@ -520,7 +535,8 @@ function housekeeping() {
   const linked = new Set(db.messages.map(m => m.file).filter(Boolean));
   for (const id of fs.readdirSync(fileDir)) {
     if (!filePattern.test(id) || linked.has(id)) continue;
-    if (fs.statSync(filePath(id)).mtimeMs < now - 3600000) {
+    const at = uploads.get(id)?.at ?? fs.statSync(filePath(id)).mtimeMs;
+    if (expired.has(id) || at <= now - uploadTTL) {
       fs.rmSync(filePath(id), { force: true });
       uploads.delete(id);
     }
