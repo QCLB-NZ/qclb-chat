@@ -93,7 +93,22 @@ function clearImport() {
   $('import-status').textContent = '';
   $('cancel-import').classList.add('hidden');
 }
+function revealPassword(show) {
+  $('f-password').type = show ? 'text' : 'password';
+  const toggle = $('show-pass');
+  toggle.setAttribute('aria-pressed', String(show));
+  toggle.title = show ? '隐藏口令' : '显示口令';
+  toggle.setAttribute('aria-label', toggle.title);
+}
 function setMode(mode) {
+  revealPassword(false);
+  $('tab-login').setAttribute('aria-pressed', String(mode === 'login'));
+  $('tab-register').setAttribute('aria-pressed', String(mode === 'register'));
+  $('f-username').placeholder = mode === 'register' ? '3–32 位小写字母、数字或 . _ -' : '请输入用户名';
+  $('f-password').placeholder = mode === 'register' ? '至少 8 位，请妥善保存' : '请输入口令';
+  $('f-password2').disabled = mode !== 'register';
+  $('f-password2').required = mode === 'register';
+  if (mode === 'login') $('f-password2').value = '';
   $('offline-read').classList.toggle('hidden', mode !== 'login');
   if (mode === 'register') clearImport();
   S.mode = mode;
@@ -108,6 +123,7 @@ function setMode(mode) {
 
 async function onAuthSubmit(ev) {
   ev.preventDefault();
+  revealPassword(false);
   if ($('auth-submit').disabled) return;
   const username = $('f-username').value.trim().toLowerCase();
   const password = $('f-password').value;
@@ -1545,6 +1561,9 @@ async function init() {
   $('tab-login').addEventListener('click', () => setMode('login'));
   $('tab-register').addEventListener('click', () => setMode('register'));
   $('auth-form').addEventListener('submit', onAuthSubmit);
+  $('show-pass').onclick = () => revealPassword($('f-password').type === 'password');
+  document.addEventListener('visibilitychange', () => { if (document.hidden) revealPassword(false); });
+  $('import-backup').onclick = () => $('f-import').click();
   $('auth-submit').disabled = false;
   $('cancel-import').onclick = clearImport;
   $('offline-read').onclick = offlineRead;
