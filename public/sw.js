@@ -1,6 +1,6 @@
 // QCLB Service Worker：让安卓可“添加到主屏幕”以独立 App 方式运行，并负责系统通知。
 // 只缓存静态外壳；/api/* 一律直连网络，绝不缓存（密文也不进缓存）。
-const VERSION = 'qclb-shell-v1';
+const VERSION = 'qclb-shell-v2';
 const SHELL = ['/', '/index.html', '/style.css', '/app.js', '/qcrypto.js', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', (e) => {

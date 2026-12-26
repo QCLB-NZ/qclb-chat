@@ -86,3 +86,33 @@ form#auth-form button { width: 100%; padding: 8px; margin-top: 4px; }
   .messages li { max-width: 88%; }
   .back { display: inline-block; font-size: 20px; line-height: 1; border: none; background: transparent; width: 44px; min-height: 44px; }
 }
+
+.tools, .heading, #draft, .pending { display:flex; align-items:center; gap:8px; }
+.tools, #draft, .pending { justify-content:space-between; padding:8px 12px; }
+.heading strong, #draft span, .pending span { flex:1; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+#connection { color:#18714a; font-size:13px; }
+#connection.wait, #group-error, .failed { color:#b44a21; }
+.contacts li { min-width:0; }
+.contacts .name { white-space:nowrap; }
+.contacts small { display:block; overflow:hidden; text-overflow:ellipsis; color:#626f80; font-size:12px; }
+#messages li { flex:none; }
+.meta { color:#596779; }
+.meta button { padding:2px 6px; font-size:12px; border:none; background:transparent; color:#185cbd; }
+#draft, .pending { background:#f8fbff; border-top:1px solid #d7e2f2; }
+#queue { max-height:25%; overflow:auto; }
+#attach { flex:none; width:40px; font-size:20px; }
+#send-text { min-width:0; }
+#send-btn { flex:none; }
+.bubble blockquote { margin:0 0 6px; padding:4px 8px; border-left:3px solid currentColor; opacity:.85; font-size:12px; }
+.bubble img { display:block; max-width:min(55vw,360px); max-height:300px; object-fit:contain; margin:6px 0; border-radius:6px; }
+.bubble button { margin-top:5px; display:block; max-width:100%; overflow-wrap:anywhere; }
+dialog { border:none; border-radius:16px; padding:20px; width:min(420px,94vw); color:inherit; }
+dialog::backdrop { background:#12264366; }
+dialog h2 { margin-top:0; font-size:19px; }
+#members { overflow:auto; max-height:42dvh; }
+#members label { display:flex; align-items:center; gap:9px; padding:10px; border-bottom:1px solid #eaeef2; overflow-wrap:anywhere; }
+#members input { width:18px; height:18px; flex:none; }
+#group-form .tools { padding:0; }
+#messages:empty::before { content:'还没有消息'; margin:auto; color:#63738b; }
+#messages.searching:empty::before { content:'没有匹配的消息'; }
+@media(max-width:700px){ .conv-head .fp {padding-left:0} .heading button {flex:none} }

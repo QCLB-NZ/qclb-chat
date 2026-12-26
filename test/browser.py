@@ -1,0 +1,134 @@
+"""Optional integration test: Python Playwright and Chromium, no production accounts."""
+import base64
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+from playwright.sync_api import sync_playwright, expect
+
+root = Path(__file__).resolve().parents[1]
+password = 'example-test-only'
+png = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
+
+
+def contact(page, name):
+    page.locator('#contacts li').filter(has_text=name).first.click()
+
+
+def send(page, text):
+    page.fill('#send-text', text)
+    page.click('#send-btn')
+    expect(page.locator('.mine .bubble').last).to_contain_text(text)
+
+
+def run(browser, url, data):
+    errors = []
+
+    def register(name, width):
+        context = browser.new_context(viewport={'width': width, 'height': 760}, service_workers='block')
+        page = context.new_page()
+        page.set_default_timeout(7000)
+        page.on('pageerror', lambda e: errors.append(str(e)))
+        page.goto(url)
+        page.click('#tab-register')
+        page.fill('#f-username', name)
+        page.fill('#f-password', password)
+        page.fill('#f-password2', password)
+        page.click('#auth-submit')
+        expect(page.locator('#connection')).to_contain_text('已连接')
+        return page
+
+    a, b, c = register('alice', 1150), register('bob', 390), register('carol', 1024)
+    contact(a, 'bob')
+    a.fill('#send-text', 'private draft')
+    contact(a, 'carol')
+    expect(a.locator('#send-text')).to_have_value('')
+    contact(a, 'bob')
+    expect(a.locator('#send-text')).to_have_value('private draft')
+    send(a, 'private text')
+    expect(b.locator('.badge')).to_have_text('1')
+    contact(b, 'alice')
+    expect(b.locator('.bubble')).to_have_text('private text')
+    expect(a.locator('[data-sent]')).to_have_text('已读')
+    b.click('.meta button')
+    send(b, 'reply 🙂')
+    expect(a.locator('blockquote')).to_contain_text('private text')
+    a.click('#find')
+    a.fill('#query', 'reply')
+    expect(a.locator('.bubble')).to_have_count(1)
+    a.click('#find')
+    b.click('#btn-back')
+    b.wait_for_selector('#contacts', state='visible')
+    a.context.set_offline(True)
+    a.fill('#send-text','retry after offline')
+    a.click('#send-btn')
+    expect(a.locator('.failed')).to_be_visible()
+    a.context.set_offline(False)
+    a.get_by_text('重试', exact=True).click()
+    expect(a.locator('.pending')).to_have_count(0)
+    expect(b.locator('.badge')).to_have_text('1')
+    print('direct, mobile, drafts, read, quote, search, retry OK',flush=True)
+    a.click('#create-group')
+    a.fill('#group-title','Secret team')
+    a.check('#members input[value=bob]')
+    a.click('#group-save')
+    expect(a.locator('#peer-name')).to_have_text('Secret team')
+    send(a, 'before joining')
+    contact(b, 'Secret team')
+    expect(b.locator('.bubble')).to_have_text('before joining')
+    a.click('#group-edit')
+    a.check('#members input[value=carol]')
+    a.click('#group-save')
+    expect(a.locator('#peer-fp')).to_contain_text('3 位')
+    contact(c,'Secret team')
+    expect(c.locator('.bubble')).to_have_count(0)
+    a.set_input_files('#file', {'name':'secret-photo.png','mimeType':'image/png','buffer':png})
+    send(a, 'new group message')
+    for page in [b,c]:
+        expect(page.locator('.bubble').last).to_contain_text('new group message')
+        page.get_by_text('查看图片',exact=False).first.click()
+        page.wait_for_function("document.querySelector('.bubble img')?.naturalWidth===1")
+    assert b.evaluate('document.body.scrollWidth <= innerWidth')
+    send(c,'reply to group')
+    expect(b.locator('.bubble').last).to_have_text('reply to group')
+    b.set_input_files('#file', {'name':'secret-doc.txt','mimeType':'text/plain','buffer':b'file content test'*16000})
+    b.click('#send-btn')
+    with c.expect_download() as download:
+        c.get_by_text('下载 · secret-doc.txt').click()
+    assert download.value.path().read_bytes() == b'file content test'*16000
+    print('group, new member, encrypted image and file OK',flush=True)
+    a.click('#group-edit')
+    a.uncheck('#members input[value=bob]')
+    a.click('#group-save')
+    expect(b.locator('#contacts')).to_be_visible()
+    expect(b.locator('#contacts')).not_to_contain_text('Secret team')
+    send(a,'after removal')
+    expect(c.locator('.bubble').last).to_have_text('after removal')
+    a.click('#btn-logout')
+    a.fill('#f-username','alice')
+    a.fill('#f-password',password)
+    a.click('#auth-submit')
+    contact(a,'Secret team')
+    expect(a.locator('.bubble').last).to_have_text('after removal')
+    expect(a.locator('.badge')).to_have_count(0)
+    assert not errors, errors
+    for f in Path(data).rglob('*'):
+        if f.is_file():
+            raw = f.read_bytes()
+            for needle in [b'private text', b'Secret team', b'after removal', b'secret-doc', b'file content test', png]:
+                assert needle not in raw
+    print('removal, re-login, encrypted storage OK')
+
+
+with tempfile.TemporaryDirectory() as data, sync_playwright() as pw:
+    env = dict(os.environ, QCLB_DATA_DIR=data, QCLB_INVITE='', PORT='18787', HOST='127.0.0.1')
+    server = subprocess.Popen(['node','server.js'],cwd=root,env=env,stdout=subprocess.PIPE)
+    try:
+        assert b'listening' in server.stdout.readline()
+        browser = pw.chromium.launch(executable_path=shutil.which('chromium'))
+        run(browser, 'http://127.0.0.1:18787', data)
+        browser.close()
+    finally:
+        server.terminate()
+        server.wait()
