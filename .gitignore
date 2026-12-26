@@ -9,5 +9,8 @@ android/build/
 android/local.properties
 *.jks
 *.keystore
+*.p12
+*.pfx
+*.jceks
 *.apk
 /dist/

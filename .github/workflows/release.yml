@@ -37,7 +37,8 @@ jobs:
       - name: Verify, name and checksum the assets
         run: |
           apk=android/app/build/outputs/apk/debug/app-debug.apk
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"
+          python3 android/test_apk_info.py
+          python3 android/apk_info.py "$apk" --kind debug
           python3 android/check-assets.py "$apk"
           version=$(node -p "require('./package.json').version")
           cp "$apk" "dist/QCLB-Chat-v$version-android-debug.apk"
