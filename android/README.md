@@ -1,0 +1,16 @@
+# QCLB Android 调试版
+
+首版使用 Android 系统 WebView，最低 Android 8。请使用最新的 Android System WebView。应用从 APK 的 assets 加载当前仓库的 `public/`，使用固定的 `https://chat.0720xxz.com/api/`，不加载远程网页或网页的 Service Worker。只有用户主动登录后才会使用账号。后端版本决定可用功能。
+
+## 构建与验证
+
+用 Android Studio 打开本目录，或准备 JDK 17、Gradle 8.11.1、Android SDK 35 和 Build Tools 35.0.0 后在仓库根目录运行以下命令。
+
+```sh
+gradle -p android :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
+python3 android/check-assets.py android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+涉及前端、Android 或构建流程的 PR 会触发 Android APK 工作流。CI 验证调试签名，逐字节核对前端资源，并将调试 APK 与 SHA-256 校验文件保存七天。调试包名为 `com.qclb.chat.debug`，每次临时构建可能使用不同签名，请使用测试账号。卸载会清除本机身份和数据。
+
+当前里程碑为内置客户端与文字聊天。文件选择、下载、录音及原生后台提醒仍需单独接入。请勿使用此阶段的 APK 注册需要长期保存密钥的账号。正式分发需要独立的签名与真机验证，仓库不存放签名密钥。

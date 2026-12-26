@@ -12,6 +12,7 @@ import { backupEnvelope, readBackup, initBackupCheck } from './backup.js';
 import * as Q from './qcrypto.js';
 
 const $ = (id) => document.getElementById(id);
+const androidShell = /\bQCLBAndroid\/1\b/.test(navigator.userAgent);
 const LS_ID = (u) => `qclb.identity.${u}`;   // 口令封装后的私钥
 const LS_KNOWN = (u) => `qclb.known.${u}`;   // TOFU：已信任的联系人公钥指纹
 const LS_BACKUP = (u) => `qclb.backup.${u}`; // 最近实际验证过的备份指纹
@@ -1527,7 +1528,7 @@ async function init() {
     renderMessages(); markRead();
   };
   $('query').oninput = () => { renderMessages(); markRead(); };
-  cancelVoice = initVoice({ attach:file => updateDraft({ file }), toast });
+  if (!androidShell) cancelVoice = initVoice({ attach:file => updateDraft({ file }), toast });
   $('reaction-close').onclick = $('reaction-dialog').oncancel = closeReactions;
   $('attach').onclick = () => $('file').click();
   $('file').onchange = () => {
@@ -1556,7 +1557,7 @@ async function init() {
     S.config = config;
     if (S.mode === 'register') document.querySelector('.invite-row').classList.toggle('hidden', !config.inviteRequired);
   }).catch(() => {});
-  if ('serviceWorker' in navigator) {
+  if (!androidShell && 'serviceWorker' in navigator) {
     try {
       S.swReg = await navigator.serviceWorker.register('/sw.js');
       navigator.serviceWorker.addEventListener('message', (e) => {

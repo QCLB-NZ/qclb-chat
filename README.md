@@ -19,6 +19,10 @@
 - 客户端：纯静态页面 [public/](public)，使用原生 WebCrypto（ECDH P-256 / HKDF-SHA256 / AES-256-GCM）
 - 加密核心：[public/qcrypto.js](public/qcrypto.js)，浏览器和测试代码用的是同一份
 
+## Android 测试版
+
+见 [Android 构建与验证](android/README.md)。内置本次提交的静态前端，使用固定的 HTTPS 聊天 API。GitHub Actions 生成独立包名的调试版，仅供开发验证。
+
 ## 快速开始
 
 ```bash

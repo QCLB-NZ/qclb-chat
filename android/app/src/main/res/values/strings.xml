@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">QCLB 加密聊天</string>
+    <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:statusBarColor">#FFFFFF</item>
+        <item name="android:colorAccent">#1D62DF</item>
+    </style>
+</resources>
