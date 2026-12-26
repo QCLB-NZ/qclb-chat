@@ -32,13 +32,55 @@ const CFG = {
 
 // ---------------- 存储 ----------------
 const DB_FILE = path.join(CFG.dataDir, 'db.json');
-fs.mkdirSync(CFG.dataDir, { recursive: true });
+const fileDir = path.join(CFG.dataDir, 'attachments');
+const progressDir = path.join(CFG.dataDir, 'upload-progress');
+
+// A missing database must not turn an existing attachment store into orphans.
+// Check before creating subdirectories, resuming uploads or applying retention.
+function loadDatabase() {
+  const root = fs.existsSync(CFG.dataDir) ? fs.realpathSync(CFG.dataDir) : CFG.dataDir;
+  const staging = name => /^\.incomplete-/.test(name);
+  const parent = path.dirname(root);
+  if (staging(path.basename(root)) || (path.basename(root) === 'data' && fs.existsSync(parent) &&
+      (!fs.existsSync(root) && fs.readdirSync(parent).some(staging))))
+    throw new Error('恢复尚未完成，请核对 QCLB_DATA_DIR 并重新验证备份');
+  if (path.basename(root) === 'data' && fs.existsSync(path.join(parent, 'manifest.json'))) {
+    let manifest;
+    try { manifest = JSON.parse(fs.readFileSync(path.join(parent, 'manifest.json'), 'utf8')); }
+    catch { throw new Error('无法核对备份清单，请检查 QCLB_DATA_DIR'); }
+    if (Array.isArray(manifest?.files) && manifest.files.some(item => item?.path === 'db.json'))
+      throw new Error('不能直接启动备份，请先 restore 到新目录');
+  }
+  if (!fs.existsSync(DB_FILE)) {
+    if (fs.existsSync(DB_FILE + '.tmp') || fs.existsSync(path.join(root, 'data', 'db.json')) ||
+        (fs.existsSync(root) && fs.readdirSync(root).some(staging)) ||
+        [fileDir, progressDir].some(dir => fs.existsSync(dir) && fs.readdirSync(dir).length))
+      throw new Error('缺少 db.json 但检测到已有数据，请核对 QCLB_DATA_DIR 或从备份恢复');
+    return { users:{}, sessions:{}, messages:[], nextId:1 };
+  }
+  let data;
+  try { data = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); }
+  catch { throw new Error('无法读取 db.json，请检查文件和备份'); }
+  const record = value => value && typeof value === 'object' && !Array.isArray(value);
+  if (!record(data) || !record(data.users) || !record(data.sessions) || !Array.isArray(data.messages) ||
+      !['groups','reads','invitations'].every(key => data[key] === undefined || record(data[key])))
+    throw new Error('db.json 数据库结构不完整，已停止启动');
+  let last = 0;
+  for (const m of data.messages) {
+    if (!record(m) || !Number.isSafeInteger(m.id) || m.id <= last || !Number.isFinite(m.ts) ||
+        !Object.hasOwn(data.users, m.from) ||
+        !(m.group ? Object.hasOwn(data.groups || {}, m.group) : Object.hasOwn(data.users, m.to)))
+      throw new Error('db.json 消息顺序、时间或引用无效，已停止启动');
+    last = m.id;
+  }
+  if (!Number.isSafeInteger(data.nextId) || data.nextId <= last)
+    throw new Error('db.json 下一消息编号无效，已停止启动');
+  return data;
+}
 
 /** @type {{users:Object<string,any>, sessions:Object<string,any>, messages:any[], nextId:number}} */
-let db = { invitations: {}, groups: {}, reads: {}, users: {}, sessions: {}, messages: [], nextId: 1 };
-if (fs.existsSync(DB_FILE)) {
-  db = { ...db, ...JSON.parse(fs.readFileSync(DB_FILE, 'utf8')) };
-}
+let db = { invitations:{}, groups:{}, reads:{}, ...loadDatabase() };
+fs.mkdirSync(CFG.dataDir, { recursive:true, mode:0o700 });
 
 let saveTimer = null;
 // Publish staged changes only after the atomic rename succeeds.
@@ -316,8 +358,7 @@ function groupPolicy(old, owner, members, admins) {
 }
 
 const filePattern = /^[a-f0-9-]{36}$/;
-const fileDir = path.join(CFG.dataDir, 'attachments');
-fs.mkdirSync(fileDir, { recursive: true });
+fs.mkdirSync(fileDir, { recursive:true, mode:0o700 });
 const uploads = new Map();
 const uploadTTL = 3600_000;
 const fileLimit = 8 * 1024 * 1024 + 16;
@@ -338,7 +379,6 @@ function validUploadSize(size, fileVersion) {
 const filePath = id => path.join(fileDir, id);
 // Keep small per-upload checkpoints separate from db.json. Never checkpoint a file
 // handle, a credential, the original filename, or any decryption material.
-const progressDir = path.join(CFG.dataDir, 'upload-progress');
 fs.mkdirSync(progressDir, { recursive:true, mode:0o700 });
 const progressFile = id => path.join(progressDir, id + '.json');
 function removeCheckpoint(file) {
