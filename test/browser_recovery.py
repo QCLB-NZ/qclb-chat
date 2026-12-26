@@ -41,10 +41,12 @@ def test_recovery(browser, url, password):
     old_fp = original.locator('#me-fp').inner_text()
 
     with original.expect_download() as download:
+        original.click('#account-open')
         original.click('#btn-export')
     backup = download.value.path().read_bytes()
     # A download request is not proof that a usable file was saved.
     expect(original.locator('#backup-warn')).to_be_visible()
+    original.click('#account-open')
     original.click('#backup-open')
     original.context.set_offline(True)
 
@@ -73,6 +75,7 @@ def test_recovery(browser, url, password):
     expect(restored.locator('#import-status')).to_contain_text(old_fp)
     authenticate(restored)
     expect(restored.locator('#me-fp')).to_have_text(old_fp)
+    restored.click('#account-open')
     restored.click('#btn-logout')
     restored.close()
 
@@ -119,6 +122,7 @@ def test_recovery(browser, url, password):
     authenticate(new)
     expect(new.locator('#connection')).to_contain_text('已连接')
     expect(new.locator('#me-fp')).not_to_have_text(old_fp)
+    new.click('#account-open')
     new.click('#backup-open')
     new.set_input_files('#backup-file', {'name':'old.json','mimeType':'application/json','buffer':backup})
     new.fill('#backup-password', password)
