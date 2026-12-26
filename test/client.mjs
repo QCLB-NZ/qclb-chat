@@ -3,6 +3,23 @@ import assert from 'node:assert/strict';
 import { applyReaction, canReact, counts, makeReaction } from '../public/reactions.js';
 import { draftKey, localDrafts } from '../public/drafts.js';
 import { generateIdentity, sealDraft, openDraft, openSnapshot } from '../public/qcrypto.js';
+import { uploadChunks } from '../public/upload.js';
+import { preferenceKey, readPreferences, savePreference, notificationText } from '../public/preferences.js';
+
+test('per-account notification preferences hide sender names or suppress the notification', () => {
+  const records = new Map();
+  const storage = { setItem:(k,v) => records.set(k,v), removeItem:k => records.delete(k) };
+  const entries = savePreference(new Map(), 'alice', 'bob', { private:true, pinned:true }, storage);
+  assert.equal(records.has(preferenceKey('carol')), false);
+  const settings = readPreferences(records.get(preferenceKey('alice')));
+  assert.equal(settings.get('bob').pinned, true);
+  assert.ok(!notificationText('bob', settings.get('bob')).includes('bob'));
+  assert.equal(notificationText('bob', { muted:true }), null);
+  assert.equal(notificationText('g:team', { muted:true }), null);
+  assert.ok(notificationText('bob').includes('bob'));
+  savePreference(entries, 'alice', 'bob', null, storage);
+  assert.equal(records.size, 0);
+});
 
 const target = () => ({ id:10, clientId:'m1', from:'alice', version:2 });
 
@@ -89,4 +106,27 @@ test('draft store is opt-in, drops expired or changed threads, and cancels obsol
   store.clear();
   await saving;
   assert.equal(map.size, 0);
+});
+
+test('a resumed file sends only the remaining bytes and verifies each acknowledgement', async () => {
+  const id = '87654321-1234-5678-a123-000000000001';
+  const state = { id, size:10, chunkSize:4, offset:4 };
+  const sent = [], positions = [];
+  const options = {
+    clientId:'m1', ct:Uint8Array.from({ length:10 }, (_, i) => i).buffer,
+    progress:(_, done) => positions.push(done),
+    request:async (method, path, body) => {
+      if (method === 'POST') return state;
+      assert.equal(method, 'PUT');
+      sent.push([...new Uint8Array(body)]);
+      return { ...state, offset:Number(new URLSearchParams(path.split('?')[1]).get('offset')) + body.byteLength };
+    },
+  };
+  assert.equal(await uploadChunks(options), id);
+  assert.deepEqual(positions, [4, 8, 10]);
+  assert.deepEqual(sent, [[4, 5, 6, 7], [8, 9]]);
+  await assert.rejects(uploadChunks({ ...options, request:async () => ({ ...state, offset:3 }) }), /进度/);
+  await assert.rejects(uploadChunks({ ...options, request:async () => state }), /分片进度/);
+  await assert.rejects(uploadChunks({ ...options, request:async () => ({ ...state, busy:true }) }),
+    err => err.code === 'UPLOAD_BUSY');
 });

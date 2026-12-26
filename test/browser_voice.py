@@ -40,9 +40,17 @@ def test_voice(sender, recipient, url):
     expect(sender.locator('#draft')).not_to_be_visible()
     expect(sender.locator('#send-text')).to_have_value('voice caption')
     sender.click('#voice')
+    expect(sender.locator('#voice-stop')).to_be_enabled()
+    sender.evaluate("window.dispatchEvent(new Event('qclb-background'))")
+    expect(sender.locator('#voice-dialog')).not_to_be_visible()
+    assert sender.evaluate('testTrack.readyState') == 'ended'
+    assert not uploads
+    sender.click('#voice')
     expect(sender.locator('#voice-status')).to_contain_text('录音中')
     expect(sender.locator('#voice-status')).not_to_contain_text('· 0 /')
     sender.click('#voice-stop')
+    expect(sender.locator('#voice-use')).to_be_visible()
+    sender.evaluate("window.dispatchEvent(new Event('qclb-background'))")
     expect(sender.locator('#voice-use')).to_be_visible()
     assert sender.evaluate('testTrack.readyState') == 'ended'
     expect(sender.locator('#voice-preview')).to_have_js_property('readyState', 4)
