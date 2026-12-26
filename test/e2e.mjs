@@ -10,6 +10,7 @@ import { prepareLink, parseLink, unpackLink } from '../public/device-link.js';
 import * as Q from '../public/qcrypto.js';
 import { create as backup, rehearse } from '../tools/backup.mjs';
 import { testTemporary } from './temporary.mjs';
+import { testUploadRestarts } from './upload-restarts.mjs';
 import { testUploads } from './uploads.mjs';
 import { testAlerts, alertClient } from './alerts.mjs';
 import { testModeration } from './moderation.mjs';
@@ -354,6 +355,8 @@ try {
   await start();
   check('撤回和重启不回退之前已读的位置', (await sync(alice)).reads.bob.bob === directId);
   await testUploads({ api, check, alice, bob, keys, base:BASE, pair:aBase, receiver:bBase, attachmentPath });
+  await testUploadRestarts({ api, check, alice, bob, keys, pair:aBase, receiver:bBase, base:() => BASE,
+    dataDir, start, stop });
   await testLeave({ api, check, alice, bob, carol, keys, dir, sync });
   await testAlerts({ api, check, alice, bob, carol, keys, dir, readDb:() => fs.readFileSync(dbFile, 'utf8') });
   await testModeration({ api, check, alice, bob, carol, keys, dir, sync, tmp,
