@@ -306,6 +306,19 @@ const uploads = new Map();
 const uploadTTL = 3600_000;
 const fileLimit = 8 * 1024 * 1024 + 16;
 const chunkSize = 512 * 1024;
+const configuredMiB = Number(process.env.QCLB_MAX_FILE_MIB || 8);
+const maxAttachmentBytes = (Number.isInteger(configuredMiB) && configuredMiB >= 8 && configuredMiB <= 64
+  ? configuredMiB : 8) * 1024 * 1024;
+const segmentedPlainSize = size => size - 16 * Math.ceil(size / chunkSize);
+function validUploadSize(size, fileVersion) {
+  if (!Number.isSafeInteger(size) || size < 16) return false;
+  if (fileVersion === undefined) return size <= fileLimit;
+  if (fileVersion !== 2) return false;
+  // Each segment occupies at most one transport chunk, including its GCM tag.
+  const count = Math.ceil(size / chunkSize);
+  const plain = segmentedPlainSize(size);
+  return plain > fileLimit - 16 && plain <= maxAttachmentBytes && size - (count-1) * chunkSize > 16;
+}
 const filePath = id => path.join(fileDir, id);
 // Keep small per-upload checkpoints separate from db.json. Never checkpoint a file
 // handle, a credential, the original filename, or any decryption material.
@@ -316,9 +329,9 @@ function removeCheckpoint(file) {
   try { fs.unlinkSync(file); }
   catch (err) { if (err.code !== 'ENOENT') console.error('上传进度清理失败', err.code); }
 }
-function checkpoint(id, { username, clientId, size, at }, offset) {
+function checkpoint(id, { username, clientId, size, at, fileVersion }, offset) {
   const target = progressFile(id), tmp = target + '.tmp';
-  const value = JSON.stringify({ version:1, username, clientId, size, at, offset });
+  const value = JSON.stringify({ version:1, username, clientId, size, at, offset, fileVersion });
   try {
     fs.writeFileSync(tmp, value, { flag:'wx', mode:0o600, flush:true });
     fs.renameSync(tmp, target);
@@ -344,17 +357,17 @@ function resumeUploads() {
     try {
       const info = fs.lstatSync(file);
       if (!info.isFile() || info.size > 2048) throw new Error();
-      const { version, username, clientId, size, at, offset } = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const { version, username, clientId, size, at, offset, fileVersion } = JSON.parse(fs.readFileSync(file, 'utf8'));
       const upload = fs.lstatSync(filePath(id));
       if (version !== 1 || !validUser(username) || typeof clientId !== 'string' || !filePattern.test(clientId) ||
-          !Number.isSafeInteger(size) || size < 16 || size > fileLimit ||
+          !validUploadSize(size, fileVersion) ||
           !Number.isSafeInteger(at) || at < 0 || at > Date.now() ||
           !Number.isSafeInteger(offset) || offset < 0 || offset > size || (offset !== size && offset % chunkSize) ||
           !upload.isFile() || upload.size < offset || upload.size > size ||
           committed.has(username + ':' + clientId)) throw new Error();
       // A crash during the next write can leave an unconfirmed tail.
       if (upload.size > offset) fs.truncateSync(filePath(id), offset);
-      uploads.set(id, { username, clientId, size, at, offset });
+      uploads.set(id, { username, clientId, size, at, offset, fileVersion });
     } catch {
       // An invalid record must never authorize binding, cancelling, or writing a file.
       removeCheckpoint(file);
@@ -366,12 +379,20 @@ resumeUploads();
 function uploadError(code, message) {
   return Object.assign(new HttpError(409, message), { code });
 }
-function checkUpload(username, size) {
-  if (!Number.isSafeInteger(size) || size < 16 || size > fileLimit)
-    throw new HttpError(413, '附件最大 8 MiB');
+function checkUpload(username, size, fileVersion) {
+  if (!validUploadSize(size, fileVersion))
+    throw new HttpError(413, fileVersion === 2 ? '分块附件大小无效或超过上限' : '普通附件最大 8 MiB');
+  if (fileVersion === 2) {
+    let reserved = segmentedPlainSize(size);
+    for (const upload of uploads.values()) {
+      if (upload.username === username && upload.fileVersion === 2 && Date.now() - upload.at < uploadTTL)
+        reserved += segmentedPlainSize(upload.size);
+    }
+    if (reserved > 256 * 1024 * 1024) throw new HttpError(429, '待发送大文件过多');
+  }
   if (limited('files:' + username, 30, uploadTTL)) throw new HttpError(429, '上传过于频繁');
 }
-const progress = (id, u) => ({ id, offset:u.offset, size:u.size, chunkSize, busy:!!u.busy });
+const progress = (id, u) => ({ id, offset:u.offset, size:u.size, chunkSize, busy:!!u.busy, fileVersion:u.fileVersion });
 function activeUpload(req, url) {
   const { username } = authUser(req);
   const id = url.searchParams.get('id'), u = uploads.get(id);
@@ -384,19 +405,19 @@ const attachmentRoutes = {
   // A repeated start after a lost response returns the committed byte offset.
   // The client keeps the original ciphertext for this clientId across retries.
   'POST /api/files/upload': async req => {
-    const { clientId, size } = await readJson(req);
+    const { clientId, size, fileVersion } = await readJson(req);
     const { username } = authUser(req);
     if (typeof clientId !== 'string' || !filePattern.test(clientId)) throw new HttpError(400, '消息编号无效');
     for (const [id, u] of uploads) {
       if (u.clientId !== clientId || u.username !== username || Date.now() - u.at >= uploadTTL) continue;
       if (!fs.existsSync(filePath(id))) { forgetUpload(id); continue; }
-      if (size !== u.size) throw new HttpError(409, '附件大小已变化');
+      if (size !== u.size || u.fileVersion !== fileVersion) throw new HttpError(409, '附件大小或格式已变化');
       return progress(id, u);
     }
-    checkUpload(username, size);
+    checkUpload(username, size, fileVersion);
     const id = crypto.randomUUID();
     fs.writeFileSync(filePath(id), '', { flag:'wx' });
-    const u = { username, clientId, size, offset:0, at:Date.now() };
+    const u = { username, clientId, size, fileVersion, offset:0, at:Date.now() };
     try { checkpoint(id, u, 0); }
     catch (err) { fs.rmSync(filePath(id), { force:true }); throw err; }
     uploads.set(id, u);
@@ -463,8 +484,21 @@ const attachmentRoutes = {
     const m = db.messages.find(x => x.id === Number(url.searchParams.get('message')));
     if (!m?.file || !includesUser(m, username) || !filePattern.test(m.file) || !fs.existsSync(filePath(m.file)))
       throw new HttpError(404, '附件不存在或已过期');
-    res.writeHead(200, { ...SEC_HEADERS, 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store' });
-    fs.createReadStream(filePath(m.file)).on('error', () => res.destroy()).pipe(res);
+    const file = filePath(m.file);
+    const size = fs.statSync(file).size;
+    let start = 0, end = size - 1;
+    const part = url.searchParams.get('part');
+    if (m.fileVersion === 2) {
+      if (part == null) throw new HttpError(409, '请使用支持大文件的客户端');
+      if (!/^(0|[1-9][0-9]{0,2})$/.test(part) || Number(part) >= Math.ceil(size / chunkSize))
+        throw new HttpError(400, '附件分块编号无效');
+      start = Number(part) * chunkSize;
+      end = Math.min(size, start + chunkSize) - 1;
+    } else if (part != null) throw new HttpError(400, '此附件不支持分块下载');
+    if (end < start) throw new HttpError(404, '附件不存在或已过期');
+    res.writeHead(200, { ...SEC_HEADERS, 'Content-Type':'application/octet-stream',
+      'Content-Length':end - start + 1, 'Cache-Control':'no-store' });
+    fs.createReadStream(file, { start, end }).on('error', () => res.destroy()).pipe(res);
   },
 };
 // One-use transfer of an encrypted identity between authenticated sessions.
@@ -910,7 +944,7 @@ const sessionRoutes = {
 const routes = {
   'GET /api/health': async () => ({ ok: true, time: Date.now() }),
 
-  'GET /api/config': async () => ({ inviteRequired: !!CFG.invite, retentionDays: CFG.retentionDays, chunkSize, uploadCheckpoints:true, groupLeave:true, groupModeration:true, groupInvites:true, experimentalMls:CFG.experimentalMls }),
+  'GET /api/config': async () => ({ inviteRequired: !!CFG.invite, retentionDays: CFG.retentionDays, chunkSize, maxAttachmentBytes, uploadCheckpoints:true, groupLeave:true, groupModeration:true, groupInvites:true, experimentalMls:CFG.experimentalMls }),
   ...(CFG.experimentalMls ? { 'POST /api/live':liveCommand } : {}),
 
   'POST /api/register': async (req) => {
@@ -1151,6 +1185,7 @@ const routes = {
       if (upload.clientId && (upload.clientId !== clientId || upload.busy || upload.offset !== upload.size ||
           fs.statSync(filePath(file)).size !== upload.size))
         throw uploadError('UPLOAD_INCOMPLETE', '请完成当前消息的附件上传');
+      if (upload.fileVersion === 2) payload.fileVersion = 2;
     }
     const m = { id: db.nextId++, from, ts: Date.now(), ...payload, clientId, file };
     db.messages.push(m);
