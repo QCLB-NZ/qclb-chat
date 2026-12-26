@@ -11,6 +11,7 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
 from browser_recovery import test_recovery
 from browser_voice import test_voice
+from browser_moderation import test_moderation
 from browser_upload import test_upload
 
 root = Path(__file__).resolve().parents[1]
@@ -324,6 +325,7 @@ def run(browser, url, data):
         expect(page.locator('.bubble audio')).to_have_count(0)
     print('group recall and audio disposal OK', flush=True)
     test_upload(b, c)
+    test_moderation(a, b, c)
     a.click('#group-edit')
     a.uncheck('#members input[value=bob]')
     a.click('#group-save')
@@ -338,6 +340,10 @@ def run(browser, url, data):
     expect(a.locator('#peer-fp')).to_contain_text('3 位')
     contact(b, 'Secret team')
     expect(b.locator('.bubble')).to_have_count(0)
+    b.click('#group-edit')
+    expect(b.locator('#members button')).to_have_count(0)
+    expect(b.locator('#group-policy')).to_be_empty()
+    b.click('#group-cancel')
     send(a, 'after rejoin')
     expect(b.locator('.bubble')).to_have_text('after rejoin')
     expect(a.locator('[data-sent]').last).to_have_text('2 人已读')
@@ -538,7 +544,7 @@ def run(browser, url, data):
         if f.is_file():
             raw = f.read_bytes()
             for needle in [b'private text', b'Secret team', b'after removal', b'secret-doc', b'file content test',
-                           b'voice caption', b'unsent draft', '👍'.encode(), '🎉'.encode(), png]:
+                           b'voice caption', b'preserved while muted', b'unsent draft', '👍'.encode(), '🎉'.encode(), png]:
                 assert needle not in raw
     print('removal, re-login, encrypted storage OK')
 

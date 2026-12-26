@@ -2,6 +2,7 @@
 // 渲染一律使用 textContent，不使用 innerHTML，防止 XSS 窃取内存中的私钥。
 import { identityCode, drawCode, readCode } from './verify.js';
 import { parseLink, unpackLink } from './device-link.js';
+import { groupMembers } from './group-members.js';
 import { initContacts } from './contacts.js';
 import { initDevices } from './devices.js';
 import { androidAlerts } from './android-alerts.js';
@@ -458,7 +459,7 @@ async function logout(expired = false) {
   [S.users, S.bases, S.msgs, S.groups, S.queue, S.reading, S.drafts].forEach((m) => m.clear());
   S.seen.clear();
   Object.assign(S, { reads:{}, revision:'', directory:'', ready:false, nextGroup:null, recallWindowMs:0, clockOffset:0 });
-  $('group-dialog').close(); editing = null;
+  $('group-dialog').close(); editing = memberControls = null;
   for (const id of ['group-title','contact-filter','file']) $(id).value = '';
   for (const id of ['members','draft-summary','me-name','me-fp','peer-name','peer-fp']) $(id).replaceChildren();
   closeConv();
@@ -594,6 +595,16 @@ async function syncState(r, token, gen) {
         !$('group-save').disabled && !$('group-leave').disabled) {
       $('group-dialog').close();
       toast('群成员已更新，请重新打开群资料');
+    }
+    if (next?.version === previous.version && editing?.group === name && $('group-dialog').open)
+      memberControls?.sync(next);
+    if (next?.muted?.includes(S.me) && !previous.muted?.includes(S.me)) {
+      for (const job of S.queue.get(name) || []) {
+        clearTimeout(job.retryTimer);
+        job.retryOnline = false;
+        job.error = '你已被本群禁言';
+        job.uploadAbort?.abort(new Error(job.error));
+      }
     }
     if (next && (next.joined?.[S.me] ?? 1) === (previous.joined?.[S.me] ?? 1)) continue;
     if (S.active === name) closeConv();
@@ -819,17 +830,19 @@ function renderConvHead() {
   $('group-edit').classList.toggle('hidden', !g);
   const changed = peers(name).filter(n => n !== S.me && S.users.get(n)?.keyChanged);
   const alone = g?.members.length === 1;
-  const disabled = !!g?.invalid || !!changed.length || alone;
+  const muted = !!g?.muted?.includes(S.me);
+  const disabled = !!g?.invalid || !!changed.length || alone || muted;
   $('key-warn').classList.toggle('hidden', !disabled);
   $('btn-trust').classList.toggle('hidden', !!g);
   $('key-warn').firstChild.textContent = g?.invalid ? '群资料无法验证，请联系群主更新。' :
     alone ? '群里只剩你了，请先添加其他成员。' :
+    muted ? '你已被本群禁言，仍可阅读消息。' :
     g ? '请先在单聊核对以下成员的新指纹：' + changed.join('、') : '对方公钥已变更，请通过其他渠道核对指纹。';
   for (const id of ['send-text','send-btn','attach']) $(id).disabled = disabled;
   if (disabled) cancelVoice?.();
   if (disabled || !canReact(reactionTarget, g)) closeReactions();
   $('voice').disabled = disabled || !!S.drafts.get(name)?.file;
-  $('send-text').placeholder = disabled ? '核对密钥后才能发送' : '输入消息';
+  $('send-text').placeholder = muted ? '已禁言' : alone ? '请添加成员' : disabled ? '核对密钥后才能发送' : '输入消息';
   renderQueue();
 }
 function openConv(name, push = true) {
@@ -898,6 +911,7 @@ function drawPicker() {
   }
 }
 function openReactions(m) {
+  if (S.groups.get(S.active)?.muted?.includes(S.me)) return toast('你已被本群禁言');
   if ($('send-btn').disabled) return toast('请先核对会话密钥');
   if (!canReact(m, S.groups.get(S.active))) return toast('新成员无法查看这条历史消息，不能发送回应');
   reactionTarget = m;
@@ -1021,6 +1035,7 @@ function appendMessage(m, scroll) {
     state.textContent = receipt(m); meta.append(state);
   }
   if (!m.bad) meta.append(button('回复', () => {
+    if (S.groups.get(S.active)?.muted?.includes(S.me)) return toast('你已被本群禁言');
     updateDraft({ quote: m.from + '：' + label(m).slice(0,160), quoteId:m.id });
     $('send-text').focus();
   }));
@@ -1152,7 +1167,9 @@ function renderQueue() {
     }
     if (job.error) {
       info.className = 'failed';
-      line.append(button('重试', () => { job.retries = 0; transmit(job); }), button('放弃', () => abandon(job)));
+      const retry = button('重试', () => { job.retries = 0; transmit(job); });
+      retry.disabled = !!S.groups.get(job.name)?.muted?.includes(S.me);
+      line.append(retry, button('放弃', () => abandon(job)));
     } else if (job.uploadAbort) line.append(button('取消上传', () => abandon(job)));
     el.append(line);
   }
@@ -1226,6 +1243,7 @@ async function transmit(job, refreshUpload = true) {
   try {
     check(token);
     const group = S.groups.get(name);
+    if (group?.muted?.includes(S.me)) throw new Error('你已被本群禁言');
     if (version !== group?.version || JSON.stringify(keys) !== JSON.stringify(checkedKeys(peers(name))))
       throw new Error('会话已变更，请重新发送');
     if (!job.body) {
@@ -1242,6 +1260,7 @@ async function transmit(job, refreshUpload = true) {
     }
     check(token);
     if (!S.queue.get(name)?.includes(job)) return;
+    if (S.groups.get(name)?.muted?.includes(S.me)) throw new Error('你已被本群禁言');
     const result = await api('POST','/api/messages',job.body,AbortSignal.timeout(30000));
     if (!current(token) || (group && (!S.groups.has(name) ||
         S.groups.get(name).joined?.[from] > version))) return;
@@ -1272,14 +1291,27 @@ async function transmit(job, refreshUpload = true) {
       job.retryTimer = setTimeout(() => transmit(job), delay);
     }
     job.error = e.message || '发送失败';
-    if (current(token) && e.status === 409 && !chunkRetry) pollLoop();
+    if (current(token) && (e.code === 'GROUP_MUTED' || (e.status === 409 && !chunkRetry))) pollLoop();
   } finally {
     job.busy = false;
     if (current(token) && S.active === name) renderQueue();
   }
 }
 
-let editing;
+let editing, memberControls;
+async function setGroupMute(group, member, muted) {
+  const token = S.token;
+  if (!confirm((muted ? '立即禁言 ' : '立即解除禁言 ') + member + '？此操作无需保存群资料。')) return;
+  $('group-error').textContent = '';
+  try {
+    await api('PUT', '/api/groups/mute', {
+      group:group.group, version:group.version, moderationVersion:group.moderationVersion || 0, member, muted,
+    }, AbortSignal.timeout(15000));
+  } catch (error) {
+    if (current(token) && editing?.group === group.group) $('group-error').textContent = error.message;
+  }
+  if (current(token)) pollLoop();
+}
 function groupDialog(g) {
   editing = g;
   const editable = !g || g.from === S.me;
@@ -1289,17 +1321,13 @@ function groupDialog(g) {
   $('group-error').textContent = '';
   $('group-save').hidden = !editable;
   $('group-leave').hidden = editable || !S.config.groupLeave;
-  $('members').replaceChildren();
-  for (const name of S.users.keys()) {
-    if (!editable && !g.members.includes(name)) continue;
-    const label = document.createElement('label');
-    const box = document.createElement('input');
-    box.type = 'checkbox'; box.value = name;
-    box.checked = name === S.me || !!g?.members.includes(name);
-    box.disabled = !editable || name === S.me;
-    label.append(box, name, name === (g?.from || S.me) ? '（群主）' : '');
-    $('members').append(label);
-  }
+  const enabled = !!S.config.groupModeration;
+  $('group-policy').textContent = enabled && editable ?
+    '管理员可以禁言普通成员。任免需保存，禁言和解禁立即生效。' :
+    enabled && g?.admins?.includes(S.me) && !g.invalid ? '你是管理员，可立即禁言或解禁普通成员。' : '';
+  if (g?.invalid && editable) $('group-policy').textContent = '群资料无法验证，请重新确认群名、成员及管理员。';
+  memberControls = groupMembers({ list:$('members'), group:g, names:S.users.keys(), me:S.me,
+    enabled, onMute:setGroupMute });
   $('group-dialog').showModal();
 }
 async function leaveGroup() {
@@ -1328,7 +1356,8 @@ async function saveGroup(event) {
   event.preventDefault();
   if (editing && editing.from !== S.me) return;
   const token = S.token;
-  const members = [...$('members').querySelectorAll(':checked')].map(el => el.value).sort();
+  const members = memberControls.members();
+  const admins = S.config.groupModeration ? memberControls.admins() : undefined;
   const name = $('group-title').value.trim();
   const group = editing?.group || 'g:' + crypto.randomUUID();
   const meta = { from:S.me, group, members, version:(editing?.version || 0)+1 };
@@ -1336,9 +1365,9 @@ async function saveGroup(event) {
   try {
     if (!name || members.length < 2 || members.length > 24) throw new Error('请输入群名并选择 2–24 位成员');
     const keys = checkedKeys(members);
-    const sealed = await Q.sealGroup(meta,members,getBase,{ title:name });
+    const sealed = await Q.sealGroup(meta,members,getBase,{ title:name, admins });
     check(token);
-    await api('PUT','/api/groups',{ ...meta, ...sealed, keys });
+    await api('PUT','/api/groups',{ ...meta, ...sealed, keys, admins }, AbortSignal.timeout(15000));
     check(token);
     $('group-dialog').close();
     if (S.groups.get(group)?.version === meta.version) openConv(group);

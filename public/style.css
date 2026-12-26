@@ -181,7 +181,13 @@ dialog { border:none; border-radius:16px; padding:20px; width:min(420px,94vw); c
 dialog::backdrop { background:#12264366; }
 dialog h2 { margin-top:0; font-size:19px; }
 #members { overflow:auto; max-height:42dvh; }
-#members label { display:flex; align-items:center; gap:9px; padding:10px; border-bottom:1px solid #eaeef2; overflow-wrap:anywhere; }
+#members [data-member] { display:flex; gap:5px; align-items:center; padding:5px 0; border-bottom:1px solid #eaeef2; }
+#members label { display:flex; align-items:center; flex:1; gap:7px; min-width:0; padding:8px 0; overflow-wrap:anywhere; }
+#members button { flex:none; padding:4px 8px; min-height:34px; font-size:13px; }
+#members .admin-role[aria-pressed=true] { color:#1655b6; background:#eaf2ff; border-color:#7eadf5; }
+#members .muted-member, #members .mute-action { color:#ac451d; font-size:13px; }
+#group-policy:empty { display:none; }
+#group-policy { font-size:13px; margin:8px 0; }
 #members input { width:18px; height:18px; flex:none; }
 #group-form .tools { padding:0; }
 #messages:empty::before { content:'还没有消息'; margin:auto; color:#63738b; }
