@@ -3,7 +3,6 @@ package com.qclb.chat;
 import android.app.Activity;
 import android.content.Intent;
 import android.net.Uri;
-import android.provider.DocumentsContract;
 import android.webkit.WebMessage;
 import android.webkit.WebMessagePort;
 import android.webkit.WebView;
@@ -18,7 +17,7 @@ import java.util.concurrent.Executors;
 /** One user-selected destination per save. Never expose a generic native file API. */
 final class DocumentSaver {
     static final int CREATE_DOCUMENT = 502;
-    private final Activity activity;
+    private final MainActivity activity;
     private final WebView web;
     private WebMessagePort port;
     private boolean selecting;
@@ -35,7 +34,7 @@ final class DocumentSaver {
         Job(int id, int size) { this.id = id; this.size = size; }
     }
 
-    DocumentSaver(Activity activity, WebView web) {
+    DocumentSaver(MainActivity activity, WebView web) {
         this.activity = activity;
         this.web = web;
     }
@@ -122,12 +121,12 @@ final class DocumentSaver {
         if (result != Activity.RESULT_OK) { finish("cancel"); return; }
         Uri uri = data == null || data.getClipData() != null ? null : data.getData();
         try {
-            if (uri == null || !PickerPolicy.accepts(web.getUrl(), uri.toString(),
-                    DocumentsContract.isDocumentUri(activity, uri))) {
+            DocumentWriter.Target target = uri == null ? null : activity.documentTarget(uri);
+            if (uri == null || !PickerPolicy.accepts(web.getUrl(), uri.toString(), target != null)) {
                 finish("error");
                 return;
             }
-            job.writer = new DocumentWriter(job.size, () -> activity.getContentResolver().openOutputStream(uri, "wt"));
+            job.writer = new DocumentWriter(job.size, target);
             job.worker = Executors.newSingleThreadExecutor(r -> new Thread(r, "qclb-document-writer"));
             reply(job.id, "next", 0);
         } catch (RuntimeException invalid) {
