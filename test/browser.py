@@ -130,6 +130,11 @@ def run(browser, url, data):
     expect(b.locator('.badge')).to_have_text('1')
     contact(b, 'alice')
     expect(b.locator('.bubble')).to_have_text('private text')
+    b.set_viewport_size({'width':320, 'height':580})
+    assert b.evaluate('document.body.scrollWidth <= innerWidth')
+    for control in ['#peer-name','#verify','#find','#conversation-settings','#send-btn']:
+        expect(b.locator(control)).to_be_in_viewport()
+    b.set_viewport_size({'width':390, 'height':760})
     expect(a.locator('[data-sent]')).to_have_text('已读')
     a.click('#verify')
     b.click('#verify')
@@ -308,6 +313,7 @@ def run(browser, url, data):
     expect(a.locator('[data-sent]').last).to_have_text('2 人已读')
     expect(a.locator('[data-sent]').first).to_have_text('已发送')
     assert a.evaluate("localStorage.getItem('qclb.drafts.v1.alice')") is None
+    a.click('#account-open')
     a.click('#storage-open')
     a.once('dialog', lambda dialog: dialog.accept())
     a.click('#draft-toggle')
@@ -317,6 +323,7 @@ def run(browser, url, data):
     contact(a, 'carol')
     a.set_input_files('#file', {'name':'draft-file.txt', 'mimeType':'text/plain', 'buffer':b'private file'})
     a.fill('#send-text', 'saved locally only')
+    a.click('#account-open')
     a.click('#btn-logout')
     expect(a.locator('#auth-view')).to_be_visible()
     raw_drafts = a.evaluate("localStorage.getItem('qclb.drafts.v1.alice')")
@@ -342,6 +349,7 @@ def run(browser, url, data):
     expect(a.locator('#draft')).to_be_hidden()
     a.fill('#send-text', '')
     assert a.evaluate("JSON.parse(localStorage['qclb.drafts.v1.alice']).rows.length") == 0
+    a.click('#account-open')
     a.click('#storage-open')
     a.once('dialog', lambda dialog: dialog.accept())
     a.click('#draft-toggle')
@@ -373,11 +381,13 @@ def run(browser, url, data):
     print('QR explicit key confirmation OK')
     check_shell(a)
     assert a.evaluate("localStorage.getItem('qclb.cache.v1.alice')") is None
+    a.click('#account-open')
     a.click('#storage-open')
     a.once('dialog', lambda dialog: dialog.accept())
     a.click('#cache-toggle')
     a.click('#storage-close')
     with a.expect_download() as backup:
+        a.click('#account-open')
         a.click('#btn-export')
     original = backup.value.path().read_bytes()
     for _ in range(60):
@@ -386,6 +396,7 @@ def run(browser, url, data):
             break
         a.wait_for_timeout(100)
     assert raw and 'private text' not in raw and 'after rejoin' not in raw
+    a.click('#account-open')
     a.click('#btn-logout')
     a.context.set_offline(True)
     a.reload(wait_until='domcontentloaded')
@@ -415,6 +426,7 @@ def run(browser, url, data):
     expect(a.locator('#connection')).to_contain_text('已连接')
     contact(a, 'bob')
     expect(a.locator('.bubble').first).to_contain_text('private text')
+    a.click('#account-open')
     a.click('#storage-open')
     for _ in range(2):
         a.once('dialog', lambda dialog: dialog.accept())
@@ -430,6 +442,7 @@ def run(browser, url, data):
     mobile.on('pageerror', lambda e: errors.append(str(e)))
     mobile.goto(url)
     # Transfer to the empty device through the actual one-time QR, without changing keys.
+    a.click('#account-open')
     a.click('#devices-open')
     a.click('#link-open')
     a.fill('#link-password', 'wrong-password')
@@ -470,6 +483,7 @@ def run(browser, url, data):
     send(mobile, 'from my second login')
     contact(a, 'bob')
     expect(a.locator('.mine .bubble').last).to_have_text('from my second login')
+    a.click('#account-open')
     a.click('#devices-open')
     expect(a.locator('.device-current')).to_have_count(1)
     a.locator('#devices-list li').filter(has_text='Android').get_by_role('button', name='退出').click()

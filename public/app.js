@@ -434,6 +434,8 @@ async function logout(expired = false) {
   draftStore?.close();
   draftStore = null;
   $('storage-dialog').close();
+  $('account-dialog').close();
+  $('me-avatar').textContent = '';
   closeDevices?.();
   closeBackup?.();
   ++cacheRevision;
@@ -466,6 +468,7 @@ async function enterChat() {
   renderCacheButton();
   S.known = JSON.parse(localStorage.getItem(LS_KNOWN(S.me)) || '{}');
   $('me-name').textContent = S.me;
+  $('me-avatar').textContent = S.me[0].toUpperCase();
   $('me-fp').textContent = S.myFp;
   $('auth-view').classList.add('hidden');
   $('chat-view').classList.remove('hidden');
@@ -776,6 +779,8 @@ function renderContacts() {
     const pref = S.preferences.get(name);
     const li = document.createElement('li');
     li.classList.toggle('active', name === S.active);
+    li.dataset.initial = isGroup(name) ? '群' : name[0].toUpperCase();
+    li.dataset.tint = isGroup(name) ? 'group' : String(name.charCodeAt(0) % 4);
     const n = document.createElement('span');
     n.className = 'name'; n.textContent = (isGroup(name) ? '群 · ' : '') + title(name);
     const preview = document.createElement('small');
@@ -1483,7 +1488,11 @@ async function init() {
   $('btn-trust').addEventListener('click', onTrust);
   $('btn-back').addEventListener('click', () => { if (history.state?.conv) history.back(); else closeConv(); });
   window.addEventListener('popstate', () => { if (S.active) closeConv(); });
-  $('btn-backup-now').addEventListener('click', onExport);
+  $('account-open').onclick = $('btn-backup-now').onclick = () => $('account-dialog').showModal();
+  $('account-close').onclick = () => $('account-dialog').close();
+  $('account-dialog').addEventListener('click', e => {
+    if (e.target.closest('.me-actions button')) $('account-dialog').close();
+  }, true);
   $('btn-notify').addEventListener('click', async () => {
     try { await Notification.requestPermission(); } catch { /* ignore */ }
     refreshBanners();
