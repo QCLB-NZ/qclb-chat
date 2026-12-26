@@ -88,6 +88,7 @@ function setMode(mode) {
 
 async function onAuthSubmit(ev) {
   ev.preventDefault();
+  if ($('auth-submit').disabled) return;
   const username = $('f-username').value.trim().toLowerCase();
   const password = $('f-password').value;
   if (!USERNAME_RE.test(username)) return authMsg('用户名需为 3-32 位小写字母/数字/._-');
@@ -95,6 +96,7 @@ async function onAuthSubmit(ev) {
   if (source && source.username !== username)
     return authMsg('账号不一致，请先取消导入或改用关联的账号');
   if (password.length < 8) return authMsg('口令至少 8 位');
+  $('auth-submit').disabled = true;
   try {
     if (S.mode === 'register') {
       if (password !== $('f-password2').value) return authMsg('两次输入的口令不一致');
@@ -103,7 +105,76 @@ async function onAuthSubmit(ev) {
     await withBusy(() => login(username, password));
   } catch (e) {
     authMsg(e.message || String(e));
+  } finally {
+    $('auth-submit').disabled = false;
   }
+}
+
+// A browser may lose the response *after* a key change reached the server.
+// Stage the password-wrapped copy first. Match by the returned public key on retry.
+const pendingIdentity = (user, pub) => 'qclb.pending.' + user + '.' + pub.x + '.' + pub.y;
+function storeIdentity(blob, changed) {
+  const { username, pub } = blob;
+  try {
+    if (changed) {
+      localStorage.removeItem(LS_BACKUP(username));
+      localStorage.removeItem(cacheKey(username));
+    }
+    localStorage.setItem(LS_ID(username), JSON.stringify(blob));
+    localStorage.removeItem(pendingIdentity(username, pub));
+  } catch {
+    throw new Error('本机保存密钥失败。请释放存储空间后重新登录，不要清除本站数据。');
+  }
+}
+async function publishIdentity(blob, request) {
+  const key = pendingIdentity(blob.username, blob.pub);
+  try { localStorage.setItem(key, JSON.stringify(blob)); }
+  catch { throw new Error('本机存储空间不足或不可用，未向服务器提交新密钥'); }
+  try {
+    const response = await request();
+    if (response.user?.pubKey?.x !== blob.pub.x || response.user?.pubKey?.y !== blob.pub.y)
+      throw new Error('密钥确认响应无效');
+  } catch (err) {
+    if (err.status >= 400 && err.status < 500 && err.status !== 408) {
+      localStorage.removeItem(key);
+      throw err;
+    }
+    throw new Error('未确认密钥保存结果。请在此浏览器重新登录，暂勿清除本站数据。');
+  }
+  storeIdentity(blob, true);
+}
+
+function confirmKeyChange(username, serverFp, localFp) {
+  const dialog = $('recovery-dialog');
+  const name = $('recovery-name');
+  const submit = $('recovery-submit');
+  $('recovery-heading').textContent = localFp ? '核对身份密钥' : '在本机恢复身份';
+  $('recovery-description').textContent = localFp ?
+    '此密钥与账号当前指纹不一致。请先确认是否已在其他设备更换密钥。' :
+    '本机没有 ' + username + ' 的密钥。请通过登录中的设备或密钥备份恢复，保留已有聊天记录。';
+  $('recovery-server').textContent = '账号指纹 ' + serverFp;
+  $('recovery-local').textContent = localFp ? '待使用指纹 ' + localFp : '';
+  $('recovery-more').open = false;
+  $('recovery-summary').textContent = localFp ? '仍要用此密钥替换账号身份' : '无法恢复，重置身份密钥';
+  $('recovery-account').textContent = username;
+  submit.textContent = localFp ? '替换账号密钥' : '生成新密钥';
+  name.value = '';
+  submit.disabled = true;
+  name.oninput = () => { submit.disabled = name.value !== username; };
+  dialog.returnValue = '';
+  dialog.showModal();
+  return new Promise(resolve => {
+    dialog.onclose = () => {
+      const outcome = dialog.returnValue;
+      const accepted = outcome === 'replace' && name.value === username && $('recovery-more').open;
+      name.value = '';
+      if (outcome === 'link' || outcome === 'file') {
+        clearImport();
+        $(outcome === 'link' ? 'link-file' : 'f-import').click();
+      }
+      resolve(accepted);
+    };
+  });
 }
 
 async function register(username, password, invite) {
@@ -112,20 +183,8 @@ async function register(username, password, invite) {
   const id = await Q.generateIdentity();
   const blob = await Q.wrapIdentity(id.privateKey, id.pubJwk, username, password);
   const auth = await Q.deriveAuth(username, password);
-  await api('POST', '/api/register', { username, auth, pubKey: id.pubJwk, invite });
-  localStorage.removeItem(LS_BACKUP(username));
-  localStorage.removeItem(cacheKey(username));
-  localStorage.setItem(LS_ID(username), JSON.stringify(blob));
-}
-
-async function replaceServerKey(username, password, previous) {
-  const id = await Q.generateIdentity();
-  const blob = await Q.wrapIdentity(id.privateKey, id.pubJwk, username, password);
-  await api('PUT', '/api/keys', { auth: await Q.deriveAuth(username, password), pubKey: id.pubJwk, previous });
-  localStorage.setItem(LS_ID(username), JSON.stringify(blob));
-  localStorage.removeItem(LS_BACKUP(username));
-  localStorage.removeItem(cacheKey(username));
-  return blob;
+  await publishIdentity(blob, () => api('POST', '/api/register',
+    { username, auth, pubKey: id.pubJwk, invite }, AbortSignal.timeout(30000)));
 }
 
 async function login(username, password) {
@@ -149,16 +208,17 @@ async function login(username, password) {
       transfer = await unpackLink(link, payload);
     }
     const imported = transfer?.blob || backup;
-    let blob = imported || JSON.parse(localStorage.getItem(LS_ID(username)) || 'null');
+    const staged = localStorage.getItem(pendingIdentity(username, r.user.pubKey));
+    let blob = imported || JSON.parse(staged || localStorage.getItem(LS_ID(username)) || 'null');
 
     const previousKey = r.user.pubKey.x + '.' + r.user.pubKey.y;
-    const needsNewKey = !blob;
-    if (!blob) {
-      const ok = confirm(`本浏览器没有 ${username} 的身份私钥。\n\n` +
-        `· 如果你有密钥备份文件：点“取消”，再用“导入密钥备份”。\n` +
-        `· 点“确定”将生成新密钥并替换服务器上的公钥：之前的消息将无法解密，联系人会看到“密钥已变更”警告。`);
-      if (!ok) throw new Error('已取消登录');
-      blob = await replaceServerKey(username, password, previousKey);
+    const creating = !blob;
+    if (creating) {
+      if (!await confirmKeyChange(username, serverFp)) throw new Error('未更改密钥');
+      const fresh = await Q.generateIdentity();
+      blob = await Q.wrapIdentity(fresh.privateKey, fresh.pubJwk, username, password);
+      await publishIdentity(blob, () => api('PUT', '/api/keys',
+        { auth, pubKey:fresh.pubJwk, previous:previousKey }, AbortSignal.timeout(30000)));
     }
 
     const id = await Q.unwrapIdentity(blob, username, password);
@@ -174,15 +234,14 @@ async function login(username, password) {
       }
     }
     if (link && localFp !== serverFp) throw new Error('关联身份不匹配');
-    if (!needsNewKey && localFp !== serverFp) {
-      const ok = confirm('服务器上登记的公钥与本机私钥不一致（可能你在其他设备重新生成过密钥）。\n\n' +
-        '点“确定”：用本机密钥覆盖服务器公钥（其他设备上的密钥随之失效）。\n点“取消”：放弃登录。');
-      if (!ok) throw new Error('已取消登录');
-      await api('PUT', '/api/keys', { auth, pubKey: id.pubJwk, previous:previousKey });
+    if (!creating && localFp !== serverFp) {
+      if (!await confirmKeyChange(username, serverFp, localFp)) throw new Error('未更改密钥');
+      await publishIdentity(blob, () => api('PUT', '/api/keys',
+        { auth, pubKey:id.pubJwk, previous:previousKey }, AbortSignal.timeout(30000)));
+    } else if (imported || staged) {
+      storeIdentity(blob, replacing || !!staged);
     }
     if (imported) {
-      localStorage.setItem(LS_ID(username), JSON.stringify(blob));
-      if (replacing) localStorage.removeItem(cacheKey(username));
       if (transfer) {
         // A trusted fingerprint on this device wins over the transferred copy.
         const existing = JSON.parse(localStorage.getItem(LS_KNOWN(username)) || '{}');
@@ -196,7 +255,7 @@ async function login(username, password) {
     S.me = username; S.priv = id.privateKey; S.myPub = id.pubJwk; S.myFp = localFp;
     clearImport();
   } catch (e) {
-    try { await api('POST', '/api/logout'); } catch { /* ignore */ }
+    try { await api('POST', '/api/logout', null, AbortSignal.timeout(5000)); } catch { /* ignore */ }
     S.token = null;
     throw e;
   }
@@ -990,6 +1049,7 @@ async function init() {
   $('tab-login').addEventListener('click', () => setMode('login'));
   $('tab-register').addEventListener('click', () => setMode('register'));
   $('auth-form').addEventListener('submit', onAuthSubmit);
+  $('auth-submit').disabled = false;
   $('cancel-import').onclick = clearImport;
   $('offline-read').onclick = offlineRead;
   $('offline-close').onclick = () => $('offline-dialog').close();
@@ -1026,7 +1086,7 @@ async function init() {
   window.addEventListener('appinstalled', () => { S.installPrompt = null; refreshBanners(); });
   // 从后台切回：安卓会冻结后台页面导致长轮询挂死，立即重建
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden || !S.token) return;
+    if (document.hidden || !S.me) return;
     pollLoop();
     markRead();
   });

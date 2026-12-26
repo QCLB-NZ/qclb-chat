@@ -145,3 +145,9 @@ button.danger { color:white; background:#b42334; border-color:#b42334; }
 #link-code:not([hidden]) { display:block; width:min(100%, 320px); margin:auto; image-rendering:pixelated; }
 .warning-text { color:#85440d; background:#fff5de; border-radius:8px; padding:10px; }
 #link-status { text-align:center; }
+
+#recovery-dialog code { display:block; color:#576574; overflow-wrap:anywhere; }
+.recovery-options { display:grid; gap:8px; margin:20px 0; }
+#recovery-more summary { color:#ab2938; cursor:pointer; }
+#recovery-name { margin:4px 0 12px; }
+#recovery-dialog button { min-height:36px; }

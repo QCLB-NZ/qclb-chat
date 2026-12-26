@@ -24,10 +24,10 @@
       </div>
       <form id="auth-form" autocomplete="on">
         <label>用户名<input id="f-username" name="username" autocomplete="username" required minlength="3" maxlength="32" pattern="[a-z0-9][a-z0-9_.\-]{2,31}" placeholder="小写字母/数字/._-"></label>
-        <label>口令<input id="f-password" name="password" type="password" autocomplete="current-password" required minlength="8" placeholder="至少 8 位，用于解锁本地私钥"></label>
+        <label>口令<input id="f-password" type="password" autocomplete="current-password" required minlength="8" placeholder="至少 8 位，用于解锁本地私钥"></label>
         <label class="reg-only hidden">确认口令<input id="f-password2" type="password" autocomplete="new-password" minlength="8"></label>
         <label class="reg-only invite-row hidden">邀请码<input id="f-invite" autocomplete="off"></label>
-        <button id="auth-submit" class="primary" type="submit">登录</button>
+        <button id="auth-submit" disabled class="primary" type="submit">登录</button>
         <button type="button" id="offline-read">离线查看本机缓存</button>
       </form>
       <div class="import-row">
@@ -90,6 +90,29 @@
     </main>
   </section>
 
+  <dialog id="recovery-dialog" aria-labelledby="recovery-heading">
+    <form method="dialog">
+      <div class="dialog-head">
+        <h2 id="recovery-heading"></h2>
+        <button value="cancel" id="recovery-cancel" autofocus>取消</button>
+      </div>
+      <p id="recovery-description"></p>
+      <code id="recovery-server"></code>
+      <code id="recovery-local"></code>
+      <div class="recovery-options">
+        <button value="link" class="primary">扫码关联已有设备</button>
+        <button value="file">导入密钥备份</button>
+      </div>
+      <details id="recovery-more">
+        <summary id="recovery-summary"></summary>
+        <p class="warning-text">替换密钥会退出其他会话。旧消息可能无法解密，联系人需要重新核对指纹。此操作不能恢复丢失的密钥。</p>
+        <label>输入账号 <strong id="recovery-account"></strong> 确认
+          <input id="recovery-name" autocomplete="off" autocapitalize="none" spellcheck="false">
+        </label>
+        <button value="replace" class="danger" id="recovery-submit" disabled>生成新密钥</button>
+      </details>
+    </form>
+  </dialog>
   <dialog id="devices-dialog" aria-labelledby="devices-title">
     <div class="dialog-head">
       <h2 id="devices-title">已登录设备</h2>

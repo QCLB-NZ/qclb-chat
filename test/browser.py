@@ -9,6 +9,7 @@ import tempfile
 import traceback
 from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
+from browser_recovery import test_recovery
 
 root = Path(__file__).resolve().parents[1]
 password = 'example-test-only'
@@ -348,7 +349,9 @@ with tempfile.TemporaryDirectory() as data, sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=binary)
         print(f'Chromium {browser.version}', flush=True)
         try:
-            run(browser, match[1].decode(), data)
+            url = match[1].decode()
+            run(browser, url, data)
+            test_recovery(browser, url, password)
         except Exception as exc:
             if os.getenv('GITHUB_ACTIONS'):
                 frames = traceback.extract_tb(exc.__traceback__)
