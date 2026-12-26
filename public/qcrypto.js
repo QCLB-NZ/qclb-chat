@@ -111,12 +111,12 @@ async function msgKey(base, salt, info) {
 }
 
 /** 加密一条消息 → {salt, iv, ct}（全部 base64），直接 POST 给服务器 */
-export async function encryptMessage(base, from, to, text) {
+export async function encryptMessage(base, from, to, text, details = {}) {
   const salt = randomBytes(16);
   const iv = randomBytes(12);
   const info = msgInfo(from, to);
   const key = await msgKey(base, salt, info);
-  const pt = te.encode(JSON.stringify({ t: text, ts: Date.now() }));
+  const pt = te.encode(JSON.stringify({ ...details, t: text, ts: Date.now() }));
   const ct = await subtle.encrypt({ name: 'AES-GCM', iv, additionalData: info }, key, pt);
   return { salt: b64enc(salt), iv: b64enc(iv), ct: b64enc(ct) };
 }
@@ -129,4 +129,43 @@ export async function decryptMessage(base, m) {
   const obj = JSON.parse(td.decode(pt));
   if (typeof obj.t !== 'string') throw new Error('消息格式错误');
   return obj;
+}
+
+// Each group payload gets a fresh content key. Wrap it separately for every
+// recipient, including the sender's own history copy, using the v1 channel.
+async function contentKey(raw) {
+  return subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
+}
+export async function sealBytes(bytes, context) {
+  const key = randomBytes(32);
+  const iv = randomBytes(12);
+  const ct = await subtle.encrypt({ name: 'AES-GCM', iv, additionalData: te.encode(context) },
+    await contentKey(key), bytes);
+  return { key: b64enc(key), iv: b64enc(iv), ct };
+}
+export async function openBytes({ key, iv }, bytes, context) {
+  return subtle.decrypt({ name: 'AES-GCM', iv: b64dec(iv), additionalData: te.encode(context) },
+    await contentKey(b64dec(key)), bytes);
+}
+
+function groupContext(m) {
+  // The owner's encrypted title authenticates the exact list shown to senders.
+  return JSON.stringify(['qclb/group/v1', m.group, m.version, m.from, m.clientId || m.members]);
+}
+export async function sealGroup(meta, members, getBase, payload) {
+  const context = groupContext(meta);
+  const sealed = await sealBytes(te.encode(JSON.stringify(payload)), context);
+  const boxes = await Promise.all(members.map(async to => ({
+    to, ...await encryptMessage(await getBase(to), meta.from, to,
+      JSON.stringify({ key: sealed.key, context })),
+  })));
+  return { iv: sealed.iv, ct: b64enc(sealed.ct), boxes };
+}
+export async function openGroup(base, me, m) {
+  const context = groupContext(m);
+  const wrapped = await decryptMessage(base, { ...m.box, from: m.from, to: me });
+  const { key, context: bound } = JSON.parse(wrapped.t);
+  if (bound !== context) throw new Error('群消息不匹配');
+  const bytes = await openBytes({ key, iv: m.iv }, b64dec(m.ct), context);
+  return JSON.parse(td.decode(bytes));
 }

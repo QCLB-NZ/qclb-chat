@@ -17,7 +17,8 @@ const S = {
   bases: new Map(),   // name -> Promise<CryptoKey(HKDF)>
   msgs: new Map(),    // name -> [{id, from, to, ts, text, bad}]
   seen: new Set(), lastId: 0,
-  unread: new Map(), active: null,
+  groups: new Map(), drafts: new Map(), queue: new Map(), reading: new Set(),
+  active: null, reads: {}, revision: '', directory: '', ready: false, nextGroup: null,
   pollGen: 0, pollAbort: null,
   swReg: null, installPrompt: null,
 };
@@ -26,6 +27,7 @@ const S = {
 async function api(method, path, body, signal) {
   const headers = {};
   if (body) headers['Content-Type'] = 'application/json';
+  const requestToken = S.token;
   if (S.token) headers.Authorization = 'Bearer ' + S.token;
   const res = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined, signal, cache: 'no-store' });
   let data = {};
@@ -33,7 +35,8 @@ async function api(method, path, body, signal) {
   if (!res.ok) {
     const err = new Error(data.error || `请求失败 (${res.status})`);
     err.status = res.status;
-    if (res.status === 401 && S.token && path !== '/api/keys') { logout(true); }
+    err.code = data.code;
+    if (res.status === 401 && current(requestToken) && path !== '/api/keys') { logout(true); }
     throw err;
   }
   return data;
@@ -170,10 +173,16 @@ async function logout(expired = false) {
     fetch('/api/logout', { method: 'POST', headers: { Authorization: 'Bearer ' + token } }).catch(() => {});
   }
   Object.assign(S, { me: null, priv: null, myPub: null, myFp: '', active: null, lastId: 0, known: {} });
-  [S.users, S.bases, S.msgs, S.unread].forEach((m) => m.clear());
+  [S.users, S.bases, S.msgs, S.groups, S.queue, S.reading, S.drafts].forEach((m) => m.clear());
   S.seen.clear();
+  Object.assign(S, { reads:{}, revision:'', directory:'', ready:false, nextGroup:null });
+  $('group-dialog').close(); editing = null;
+  for (const id of ['group-title','contact-filter','file']) $(id).value = '';
+  for (const id of ['members','draft-summary','me-name','me-fp','peer-name','peer-fp']) $(id).replaceChildren();
+  closeConv();
   $('chat-view').classList.add('hidden');
   $('auth-view').classList.remove('hidden');
+  setMode('login');
   if (expired) authMsg('登录已过期，请重新登录');
 }
 
@@ -188,7 +197,8 @@ async function enterChat() {
   refreshBanners();
   // 请求持久化存储，降低安卓系统在空间不足时清掉 localStorage（连同私钥）的概率
   navigator.storage?.persist?.().catch(() => {});
-  await loadDirectory();
+  connection("正在同步");
+  $("create-group").disabled = true;
   pollLoop();
 }
 
@@ -204,7 +214,7 @@ function notifyIncoming(from) {
   if (!S.swReg || !('Notification' in window) || Notification.permission !== 'granted') return;
   if (!document.hidden) return; // 前台时只用未读红点
   S.swReg.showNotification('QCLB 加密聊天', {
-    body: `${from} 发来一条加密消息`,
+    body: isGroup(from) ? '收到一条加密群消息' : from + ' 发来一条加密消息',
     tag: 'qclb-' + from, renotify: true, icon: '/icon-192.png', badge: '/icon-192.png',
     data: { peer: from }, vibrate: [120, 60, 120],
   }).catch(() => {});
@@ -212,142 +222,273 @@ function notifyIncoming(from) {
 
 const saveKnown = () => localStorage.setItem(LS_KNOWN(S.me), JSON.stringify(S.known));
 
-async function loadDirectory() {
-  const r = await api('GET', '/api/users');
-  for (const u of r.users) {
-    if (u.username === S.me) continue;
+const isGroup = name => name?.startsWith('g:');
+const title = name => S.groups.get(name)?.title || name;
+const peers = name => isGroup(name) ? S.groups.get(name).members : [S.me, name];
+const label = m => m.text || m.attachment?.name || '附件';
+const matches = (value, query) => value.toLowerCase().includes(query.trim().toLowerCase());
+const current = token => token && S.token === token;
+function check(token) {
+  if (!current(token)) throw new Error('会话已结束');
+}
+function button(text, fn) {
+  const b = document.createElement('button');
+  b.type = 'button'; b.textContent = text; b.onclick = fn;
+  return b;
+}
+function connection(text, waiting = false) {
+  $('connection').textContent = text;
+  $('connection').classList.toggle('wait', waiting);
+}
+async function loadDirectory(token) {
+  const { users } = await api('GET', '/api/users');
+  for (const u of users) {
     const fp = await Q.fingerprint(u.pubKey);
-    const prev = S.users.get(u.username);
-    if (prev && prev.fp !== fp) S.bases.delete(u.username);
-    if (!S.known[u.username]) { S.known[u.username] = fp; saveKnown(); } // TOFU：首次见到即信任
+    check(token);
+    if (u.username === S.me && S.myFp !== fp) {
+      logout();
+      authMsg('本账号的密钥已更换，请重新登录');
+      throw new Error('密钥已更换');
+    }
+    if (S.users.get(u.username)?.fp !== fp) S.bases.delete(u.username);
+    if (!Object.hasOwn(S.known, u.username)) S.known[u.username] = fp;
     S.users.set(u.username, { ...u, fp, keyChanged: S.known[u.username] !== fp });
   }
-  renderContacts();
-  if (S.active) renderConvHead();
+  saveKnown();
 }
 
 function getBase(peer) {
   if (!S.bases.has(peer)) {
     const u = S.users.get(peer);
-    if (!u) return Promise.reject(new Error('未知联系人'));
+    if (!u) throw new Error('联系人尚未同步');
     const p = Q.derivePairBase(S.priv, u.pubKey);
-    p.catch(() => S.bases.delete(peer));
+    p.catch(() => { if (p === S.bases.get(peer)) S.bases.delete(peer); });
     S.bases.set(peer, p);
   }
   return S.bases.get(peer);
 }
 
-async function handleMessages(list, initial = false) {
-  let touched = false;
-  for (const m of list) {
-    if (S.seen.has(m.id)) continue;
-    S.seen.add(m.id);
-    S.lastId = Math.max(S.lastId, m.id);
-    const peer = m.from === S.me ? m.to : m.from;
-    if (!S.users.has(peer)) { try { await loadDirectory(); } catch { /* ignore */ } }
-    let text, bad = false;
-    try {
-      text = (await Q.decryptMessage(await getBase(peer), m)).t;
-    } catch {
-      text = '⚠ 无法解密（密钥不匹配或内容被篡改）'; bad = true;
+function checkedKeys(names) {
+  return Object.fromEntries(names.map(name => {
+    const u = S.users.get(name);
+    if (!u || (name !== S.me && u.keyChanged)) throw new Error('请先在单聊中核对 ' + name + ' 的指纹');
+    return [name, u.pubKey.x + '.' + u.pubKey.y];
+  }));
+}
+async function syncState(r, token, gen) {
+  if (r.directory !== S.directory) await loadDirectory(token);
+  const groups = new Map();
+  for (const g of r.groups) {
+    const prev = S.groups.get(g.group);
+    if (prev?.version === g.version && r.directory === S.directory) {
+      groups.set(g.group, prev);
+      continue;
     }
-    const item = { id: m.id, from: m.from, to: m.to, ts: m.ts, text, bad };
-    if (!S.msgs.has(peer)) S.msgs.set(peer, []);
-    S.msgs.get(peer).push(item);
-    if (peer === S.active) appendMessage(item, true);
-    else if (m.from !== S.me) S.unread.set(peer, (S.unread.get(peer) || 0) + 1);
-    if (m.from !== S.me && !initial) notifyIncoming(peer);
-    touched = true;
+    try {
+      const data = await Q.openGroup(await getBase(g.from), S.me, g);
+      if (typeof data.title !== 'string') throw new Error();
+      groups.set(g.group, { ...g, title: data.title });
+    } catch {
+      groups.set(g.group, { ...g, title: '群资料无法解密', invalid: true });
+    }
   }
-  if (touched) renderContacts();
+  if (!current(token) || gen !== S.pollGen) return;
+  for (const [name, previous] of S.groups) {
+    // Removal and re-entry may both have happened while offline.
+    const next = groups.get(name);
+    if (next && (next.joined?.[S.me] ?? 1) === (previous.joined?.[S.me] ?? 1)) continue;
+    if (S.active === name) closeConv();
+    S.msgs.delete(name); S.drafts.delete(name); S.queue.delete(name);
+    if (editing?.group === name) $('group-dialog').close();
+  }
+  S.groups = groups;
+  S.directory = r.directory;
+  S.reads = r.reads;
+  S.revision = r.revision;
+  if (S.active) {
+    renderConvHead();
+    for (const node of $('messages').querySelectorAll('[data-sent]')) {
+      node.textContent = receipt(sentMessages.get(node));
+    }
+  }
+  renderContacts();
+}
+
+function remember(name, m) {
+  if (S.seen.has(m.id)) return;
+  S.seen.add(m.id);
+  const list = S.msgs.get(name) || [];
+  S.msgs.set(name, list);
+  const outOfOrder = list.length && list.at(-1).id > m.id;
+  list.push(m);
+  if (outOfOrder) list.sort((a,b) => a.id - b.id);
+  if (name === S.active) {
+    if (outOfOrder) renderMessages();
+    else appendMessage(m, true);
+  }
+}
+
+async function receive(m, initial, token, gen) {
+  if (S.seen.has(m.id)) return;
+  const mine = m.from === S.me;
+  const name = m.group || (mine ? m.to : m.from);
+  const item = { id: m.id, from: m.from, ts: m.ts, clientId: m.clientId, version:m.version, recipients:m.recipients };
+  try {
+    const base = await getBase(m.group ? m.from : name);
+    const data = m.group ? await Q.openGroup(base, S.me, m) : await Q.decryptMessage(base, m);
+    if (typeof data.t !== 'string' || data.attachment?.id !== m.file ||
+        (data.attachment && typeof data.attachment.name !== 'string')) throw new Error();
+    item.text = data.t;
+    item.attachment = data.attachment;
+    item.quote = typeof data.quote === 'string' ? data.quote : '';
+  } catch {
+    item.text = '⚠ 无法解密（密钥不匹配或内容被篡改）'; item.bad = true;
+  }
+  if (!current(token) || gen !== S.pollGen || S.seen.has(m.id)) return;
+  remember(name, item);
+  if (mine && m.clientId) clearPending(name, m.clientId);
+  if (!mine && !initial) notifyIncoming(name);
 }
 
 async function pollLoop() {
+  const token = S.token;
   const gen = ++S.pollGen;
   S.pollAbort?.abort();
-  let lastDir = Date.now();
-  let initial = S.lastId === 0;
-  while (S.token && gen === S.pollGen) {
+  while (current(token) && gen === S.pollGen) {
     try {
-      const ctrl = new AbortController();
-      S.pollAbort = ctrl;
-      const r = await api('GET', `/api/messages?since=${S.lastId}&wait=${initial ? 0 : 25}`, null, ctrl.signal);
-      if (gen !== S.pollGen) break;
-      await handleMessages(r.messages, initial);
-      if (initial && r.messages.length < 200) initial = false; // 历史拉完后进入长轮询
-      if (Date.now() - lastDir > 60_000) { lastDir = Date.now(); await loadDirectory(); } // 定期刷新公钥目录
+      const ctrl = S.pollAbort = new AbortController();
+      const url = '/api/messages?since=' + S.lastId + '&revision=' +
+        encodeURIComponent(S.revision) + '&wait=' + (S.ready ? 25 : 0);
+      const r = await api('GET', url, null, ctrl.signal);
+      if (!current(token) || gen !== S.pollGen) break;
+      if (r.revision) await syncState(r, token, gen);
+      if (!current(token) || gen !== S.pollGen) break;
+      for (const m of r.messages) {
+        await receive(m, !S.ready, token, gen);
+        if (!current(token) || gen !== S.pollGen) return;
+        S.lastId = m.id; // Only advance after processing this ordered poll result.
+      }
+      if (r.messages.length < 200) S.ready = true;
+      connection(S.ready ? '已连接 · 端到端加密' : '同步历史消息…');
+      $('create-group').disabled = !S.directory;
+      if (r.messages.length) renderContacts();
+      if (S.ready && S.nextGroup && S.groups.has(S.nextGroup)) {
+        openConv(S.nextGroup); S.nextGroup = null;
+      }
+      markRead();
     } catch {
-      if (!S.token || gen !== S.pollGen) break;
-      await sleep(3000);
+      if (!current(token) || gen !== S.pollGen) break;
+      connection('连接中断 · 正在重连', true);
+      await sleep(2500);
     }
   }
 }
 
-function lastTs(name) {
-  const arr = S.msgs.get(name);
-  return arr && arr.length ? arr[arr.length - 1].ts : 0;
+function unread(name) {
+  const list = S.msgs.get(name) || [];
+  const last = S.reads[name]?.[S.me] || 0;
+  let count = 0;
+  for (let i = list.length - 1; i >= 0 && list[i].id > last; i--) {
+    if (list[i].from !== S.me) count++;
+  }
+  return count;
+}
+function nearBottom() {
+  const ol = $('messages');
+  return ol.scrollHeight - ol.scrollTop - ol.clientHeight < 65;
+}
+function markRead() {
+  const name = S.active;
+  if (!name || !S.ready || document.hidden || $('query').value || !nearBottom()) return;
+  const last = (S.msgs.get(name) || []).findLast(m => m.from !== S.me && !m.bad);
+  if (!last || last.id <= (S.reads[name]?.[S.me] || 0) || S.reading.has(name)) return;
+  const token = S.token;
+  S.reading.add(name);
+  api('POST', '/api/read', { id: last.id }).then(() => {
+    if (!current(token)) return;
+    const read = S.reads[name] ??= {};
+    read[S.me] = Math.max(last.id, read[S.me] || 0);
+    S.reading.delete(name); renderContacts(); markRead();
+  }).catch(() => { if (current(token)) S.reading.delete(name); });
+}
+const sentMessages = new WeakMap();
+function receipt(message) {
+  const group = S.groups.get(S.active);
+  const count = Object.entries(S.reads[S.active] || {}).filter(([name, last]) => {
+    if (name === S.me || last < message.id) return false;
+    return !group || (group.members.includes(name) && message.recipients?.includes(name) &&
+      message.version >= (group.joined?.[name] ?? 1));
+  }).length;
+  return count ? (isGroup(S.active) ? count + ' 人已读' : '已读') : '已发送';
 }
 
 function renderContacts() {
-  const filter = $('contact-filter').value.trim().toLowerCase();
   const ul = $('contacts');
-  ul.textContent = '';
-  const names = [...S.users.keys()]
-    .filter((n) => !filter || n.includes(filter))
-    .sort((a, b) => lastTs(b) - lastTs(a) || a.localeCompare(b));
-  if (!names.length) {
-    const li = document.createElement('li');
-    li.className = 'muted';
-    li.textContent = S.users.size ? '没有匹配的联系人' : '暂无其他用户';
-    ul.append(li);
-  }
+  ul.replaceChildren();
+  const last = n => S.msgs.get(n)?.at(-1);
+  const names = [...S.groups.keys(), ...S.users.keys()]
+    .filter(n => n !== S.me && matches(title(n), $('contact-filter').value))
+    .sort((a,b) => (last(b)?.id || 0) - (last(a)?.id || 0) || title(a).localeCompare(title(b)));
   for (const name of names) {
-    const u = S.users.get(name);
     const li = document.createElement('li');
-    if (name === S.active) li.classList.add('active');
-    const n = document.createElement('span'); n.className = 'name'; n.textContent = name;
-    li.append(n);
-    if (u.keyChanged) { const w = document.createElement('span'); w.className = 'warn-dot'; w.title = '公钥已变更'; w.textContent = '⚠'; li.append(w); }
-    const c = S.unread.get(name);
-    if (c) { const b = document.createElement('span'); b.className = 'badge'; b.textContent = c > 99 ? '99+' : c; li.append(b); }
-    li.addEventListener('click', () => openConv(name));
+    li.classList.toggle('active', name === S.active);
+    const n = document.createElement('span');
+    n.className = 'name'; n.textContent = (isGroup(name) ? '群 · ' : '') + title(name);
+    const preview = document.createElement('small');
+    const m = last(name);
+    preview.textContent = S.drafts.has(name) ? '草稿' : S.queue.get(name)?.length ? '有待发送的消息' :
+      m ? (m.from === S.me ? '我' : m.from) + ' · ' + label(m).slice(0,60) :
+      isGroup(name) ? S.groups.get(name).members.length + ' 位成员' : '发起加密会话';
+    n.append(preview); li.append(n);
+    if (S.users.get(name)?.keyChanged) li.append('⚠');
+    const count = unread(name);
+    if (count) {
+      const badge = document.createElement('span');
+      badge.className = 'badge'; badge.textContent = count > 99 ? '99+' : count;
+      li.append(badge);
+    }
+    li.tabIndex = 0; li.setAttribute('role','button');
+    li.onclick = () => openConv(name);
+    li.onkeydown = e => { if (e.key === 'Enter') openConv(name); };
     ul.append(li);
   }
+  if (!names.length) ul.textContent = $('contact-filter').value ? '没有匹配的会话' : '等待其他成员加入';
 }
 
 function renderConvHead() {
-  const u = S.users.get(S.active);
-  $('peer-name').textContent = S.active;
-  $('peer-fp').textContent = u ? u.fp : '';
-  const changed = !!(u && u.keyChanged);
-  $('key-warn').classList.toggle('hidden', !changed);
-  $('send-text').disabled = changed;
-  $('send-btn').disabled = changed;
-  $('send-text').placeholder = changed ? '对方公钥已变更，核对指纹并信任后才能发送' : '输入消息';
+  const name = S.active, g = S.groups.get(name);
+  $('peer-name').textContent = title(name);
+  $('peer-fp').textContent = g ? g.members.length + ' 位成员 · 群主 ' + g.from : '对方指纹 ' + S.users.get(name).fp;
+  $('group-edit').classList.toggle('hidden', !g);
+  const changed = peers(name).filter(n => n !== S.me && S.users.get(n)?.keyChanged);
+  const disabled = !!g?.invalid || !!changed.length;
+  $('key-warn').classList.toggle('hidden', !disabled);
+  $('btn-trust').classList.toggle('hidden', !!g);
+  $('key-warn').firstChild.textContent = g?.invalid ? '群资料无法验证，请联系群主更新。' :
+    g ? '请先在单聊核对以下成员的新指纹：' + changed.join('、') : '对方公钥已变更，请通过其他渠道核对指纹。';
+  for (const id of ['send-text','send-btn','attach']) $(id).disabled = disabled;
+  $('send-text').placeholder = disabled ? '核对密钥后才能发送' : '输入消息';
+  renderQueue();
 }
-
 function openConv(name, push = true) {
-  if (push && S.active !== name) history.pushState({ conv: name }, ''); // 安卓返回键回到联系人列表
+  if (push && S.active !== name) history.pushState({ conv: name }, '');
   S.active = name;
-  S.unread.delete(name);
   $('conv-empty').classList.add('hidden');
   $('conv-box').classList.remove('hidden');
   $('chat-view').classList.add('in-conv');
-  renderConvHead();
-  const ol = $('messages');
-  ol.textContent = '';
-  for (const m of S.msgs.get(name) || []) appendMessage(m, false);
-  ol.scrollTop = ol.scrollHeight;
-  renderContacts();
+  $('query').value = ''; $('query').classList.add('hidden');
+  renderConvHead(); renderDraft(); renderMessages();
+  renderContacts(); markRead();
   if (!$('send-text').disabled && !matchMedia('(pointer: coarse)').matches) $('send-text').focus();
 }
-
 function closeConv() {
   S.active = null;
   $('chat-view').classList.remove('in-conv');
   $('conv-box').classList.add('hidden');
   $('conv-empty').classList.remove('hidden');
-  renderContacts();
+  $('messages').replaceChildren(); $('queue').replaceChildren();
+  $('send-text').value = ''; $('query').value = '';
+  clearUrls(); renderContacts();
 }
 
 function autoGrow() {
@@ -355,48 +496,245 @@ function autoGrow() {
   ta.style.height = 'auto';
   ta.style.height = Math.min(ta.scrollHeight + 2, 140) + 'px';
 }
-
-function appendMessage(m, scroll) {
+function renderMessages() {
+  clearUrls();
   const ol = $('messages');
-  const nearBottom = ol.scrollHeight - ol.scrollTop - ol.clientHeight < 80;
+  ol.replaceChildren();
+  ol.classList.toggle('searching', !!$('query').value);
+  for (const m of S.msgs.get(S.active) || []) appendMessage(m, false);
+  ol.scrollTop = ol.scrollHeight;
+}
+function appendMessage(m, scroll) {
+  if (!matches(m.text + ' ' + (m.attachment?.name || ''), $('query').value)) return;
+  const ol = $('messages'), follow = nearBottom();
   const li = document.createElement('li');
-  if (m.from === S.me) li.classList.add('mine');
+  const mine = m.from === S.me;
+  if (mine) li.classList.add('mine');
   const b = document.createElement('div');
   b.className = 'bubble' + (m.bad ? ' bad' : '');
-  b.textContent = m.text;
+  if (m.quote) {
+    const q = document.createElement('blockquote'); q.textContent = m.quote; b.append(q);
+  }
+  b.append(m.text);
+  if (m.attachment) addAttachment(b, m);
   const meta = document.createElement('div');
   meta.className = 'meta';
-  meta.textContent = fmtTime(m.ts);
-  li.append(b, meta);
-  ol.append(li);
-  if (scroll && (nearBottom || m.from === S.me)) ol.scrollTop = ol.scrollHeight;
+  meta.append((!mine && isGroup(S.active) ? m.from + ' · ' : '') + fmtTime(m.ts) + ' ');
+  if (mine) {
+    const state = document.createElement('span'); state.dataset.sent = m.id;
+    sentMessages.set(state, m);
+    state.textContent = receipt(m); meta.append(state);
+  }
+  if (!m.bad) meta.append(button('回复', () => {
+    updateDraft({ quote: m.from + '：' + label(m).slice(0,160) });
+    $('send-text').focus();
+  }));
+  li.append(b, meta); ol.append(li);
+  if (scroll && (follow || mine)) ol.scrollTop = ol.scrollHeight;
 }
 
-async function onSend(ev) {
+const urls = new Set();
+function clearUrls() {
+  for (const url of urls) URL.revokeObjectURL(url);
+  urls.clear();
+}
+const fileContext = (from,id) => 'qclb/file/v1|' + from + '|' + id;
+function addAttachment(b, m) {
+  const a = m.attachment;
+  const preview = /^image\/(png|jpeg|gif|webp)$/.test(a.type);
+  const btn = button((preview ? '查看图片 · ' : '下载 · ') + a.name, async () => {
+    const token = S.token;
+    btn.disabled = true;
+    try {
+      const r = await fetch('/api/files?message=' + m.id, {
+        headers: { Authorization: 'Bearer ' + token }, cache:'no-store',
+      });
+      if (!r.ok) throw new Error();
+      const data = await Q.openBytes(a, await r.arrayBuffer(), fileContext(m.from,m.clientId));
+      if (!current(token) || !b.isConnected) return;
+      const url = URL.createObjectURL(new Blob([data], { type: preview ? a.type : 'application/octet-stream' }));
+      urls.add(url);
+      if (preview) {
+        const img = document.createElement('img');
+        img.alt = a.name; img.src = url;
+        const follow = nearBottom();
+        img.onload = () => { if (follow && b.isConnected) $('messages').scrollTop = $('messages').scrollHeight; };
+        b.insertBefore(img,btn);
+      }
+      const save = () => {
+        const link = document.createElement('a');
+        link.download = a.name; link.href = url; link.click();
+      };
+      btn.onclick = save; btn.textContent = '保存 · ' + a.name;
+      if (!preview) save();
+    } catch { if (current(token)) toast('附件不可用或未通过解密校验'); }
+    finally { btn.disabled = false; }
+  });
+  b.append(btn);
+}
+
+function updateDraft(patch) {
+  if (!S.active) return;
+  const draft = { ...S.drafts.get(S.active), ...patch };
+  if (draft.file || draft.text || draft.quote) S.drafts.set(S.active,draft);
+  else S.drafts.delete(S.active);
+  renderDraft();
+}
+function renderDraft() {
+  const d = S.drafts.get(S.active) || {};
+  if ($('send-text').value !== (d.text || '')) $('send-text').value = d.text || '';
+  autoGrow();
+  $('draft').classList.toggle('hidden', !d.quote && !d.file);
+  $('draft-summary').textContent = [d.quote, d.file?.name].filter(Boolean).join(' · ');
+}
+function clearPending(name,id) {
+  const queue = S.queue.get(name);
+  if (!queue) return;
+  clearTimeout(queue.find(job => job.id === id)?.retryTimer);
+  S.queue.set(name, queue.filter(job => job.id !== id));
+  if (S.active === name) renderQueue();
+  renderContacts();
+}
+function renderQueue() {
+  const el = $('queue');
+  el.replaceChildren();
+  for (const job of S.queue.get(S.active) || []) {
+    const line = document.createElement('div'); line.className = 'pending';
+    const info = document.createElement('span');
+    info.textContent = (job.error || '发送中') + ' · ' + (job.file?.name || job.text);
+    line.append(info);
+    if (job.error) {
+      info.className = 'failed';
+      line.append(button('重试', () => { job.retries = 0; transmit(job); }), button('放弃', () => clearPending(job.name,job.id)));
+    }
+    el.append(line);
+  }
+}
+async function upload(job) {
+  const { ct, ...meta } = await Q.sealBytes(await job.file.arrayBuffer(), fileContext(job.from, job.id));
+  check(job.token);
+  const res = await fetch('/api/files', {
+    method:'POST', body:ct, signal:AbortSignal.timeout(120000),
+    headers:{ Authorization:'Bearer ' + job.token, 'Content-Type':'application/octet-stream' },
+  });
+  if (!res.ok) throw Object.assign(new Error('附件上传失败 (' + res.status + ')'), { status: res.status });
+  const { id } = await res.json();
+  return { ...meta, id, name:job.file.name, type:job.file.type };
+}
+function onSend(ev) {
   ev.preventDefault();
-  const peer = S.active;
-  const ta = $('send-text');
-  const text = ta.value.replace(/\s+$/, '');
-  if (!peer || !text.trim()) return;
-  const u = S.users.get(peer);
-  if (!u || u.keyChanged) return toast('对方公钥已变更，请先核对指纹');
-  $('send-btn').disabled = true;
+  const name = S.active;
+  const draft = S.drafts.get(name) || {};
+  const text = $('send-text').value.trimEnd();
+  if (!name || $('send-btn').disabled || (!text.trim() && !draft.file)) return;
+  const group = S.groups.get(name);
+  const queue = S.queue.get(name) || [];
+  if (queue.length >= 8) return toast('请先处理待发送消息');
+  const job = { ...draft, text, name, token:S.token, from:S.me, id:crypto.randomUUID(),
+    version:group?.version, keys:checkedKeys(peers(name)) };
+  queue.push(job); S.queue.set(name,queue);
+  S.drafts.delete(name); renderDraft(); renderContacts();
+  transmit(job); $('send-text').focus();
+}
+async function transmit(job, refreshUpload = true) {
+  if (job.busy || !current(job.token) || !S.queue.get(job.name)?.includes(job)) return;
+  clearTimeout(job.retryTimer);
+  job.retryOnline = false; job.busy = true; job.error = ''; renderQueue();
+  const { name, from, text, token, id, keys, version } = job;
   try {
-    const enc = await Q.encryptMessage(await getBase(peer), S.me, peer, text);
-    await api('POST', '/api/messages', { to: peer, ...enc });
-    ta.value = ''; autoGrow(); // 消息会经由长轮询回到自己这里并显示
+    check(token);
+    const group = S.groups.get(name);
+    if (version !== group?.version || JSON.stringify(keys) !== JSON.stringify(checkedKeys(peers(name))))
+      throw new Error('会话已变更，请重新发送');
+    if (!job.body) {
+      if (job.file && !job.attachment) job.attachment = await upload(job);
+      check(token);
+      const details = { quote:job.quote, attachment:job.attachment };
+      const base = { clientId:id, keys, file:job.attachment?.id };
+      if (group) {
+        const meta = { group:name, version, from, clientId:id };
+        job.body = { ...base, ...meta, ...await Q.sealGroup(meta,group.members,getBase,{ ...details, t:text }) };
+      } else {
+        job.body = { ...base, to:name, ...await Q.encryptMessage(await getBase(name),from,name,text,details) };
+      }
+    }
+    check(token);
+    const result = await api('POST','/api/messages',job.body,AbortSignal.timeout(30000));
+    if (!current(token) || (group && (!S.groups.has(name) ||
+        S.groups.get(name).joined?.[from] > version))) return;
+    if (!Number.isSafeInteger(result.id)) throw new Error('未收到发送确认');
+    remember(name, { ...result, from, text, version, recipients:group?.members, quote:job.quote, attachment:job.attachment, clientId:id });
+    clearPending(name,id);
   } catch (e) {
-    toast('发送失败：' + e.message);
+    if (current(token) && refreshUpload && job.file && job.body && e.code === 'UPLOAD_EXPIRED') {
+      // Only rebuild after the server checked clientId and rejected the expired upload.
+      job.body = job.attachment = undefined;
+      job.busy = false;
+      return await transmit(job, false);
+    }
+    const transient = e instanceof TypeError || e.name === 'TimeoutError' ||
+      [408, 500, 502, 503, 504].includes(e.status);
+    job.retries ??= 0;
+    job.retryOnline = transient && job.retries < 3;
+    if (job.retryOnline && navigator.onLine && S.queue.get(name)?.includes(job)) {
+      const delay = 1000 * 2 ** job.retries++;
+      job.retryTimer = setTimeout(() => transmit(job), delay);
+    }
+    job.error = e.message || '发送失败';
+    if (current(token) && e.status === 409) pollLoop();
   } finally {
-    $('send-btn').disabled = false;
-    ta.focus();
+    job.busy = false;
+    if (current(token) && S.active === name) renderQueue();
   }
 }
 
+let editing;
+function groupDialog(g) {
+  editing = g;
+  const editable = !g || g.from === S.me;
+  $('group-heading').textContent = g ? '群成员' : '创建加密群聊';
+  $('group-title').value = g?.title || '';
+  $('group-title').disabled = !editable;
+  $('group-error').textContent = '';
+  $('group-save').hidden = !editable;
+  $('members').replaceChildren();
+  for (const name of S.users.keys()) {
+    if (!editable && !g.members.includes(name)) continue;
+    const label = document.createElement('label');
+    const box = document.createElement('input');
+    box.type = 'checkbox'; box.value = name;
+    box.checked = name === S.me || !!g?.members.includes(name);
+    box.disabled = !editable || name === S.me;
+    label.append(box, name, name === (g?.from || S.me) ? '（群主）' : '');
+    $('members').append(label);
+  }
+  $('group-dialog').showModal();
+}
+async function saveGroup(event) {
+  event.preventDefault();
+  const token = S.token;
+  const members = [...$('members').querySelectorAll(':checked')].map(el => el.value).sort();
+  const name = $('group-title').value.trim();
+  const group = editing?.group || 'g:' + crypto.randomUUID();
+  const meta = { from:S.me, group, members, version:(editing?.version || 0)+1 };
+  $('group-save').disabled = true;
+  try {
+    if (!name || members.length < 2 || members.length > 24) throw new Error('请输入群名并选择 2–24 位成员');
+    const keys = checkedKeys(members);
+    const sealed = await Q.sealGroup(meta,members,getBase,{ title:name });
+    check(token);
+    await api('PUT','/api/groups',{ ...meta, ...sealed, keys });
+    check(token);
+    $('group-dialog').close();
+    if (S.groups.get(group)?.version === meta.version) openConv(group);
+    else { S.nextGroup = group; pollLoop(); }
+  } catch (e) {
+    if (current(token)) $('group-error').textContent = e.message;
+  } finally { $('group-save').disabled = false; }
+}
 function onTrust() {
   const u = S.users.get(S.active);
-  if (!u) return;
-  if (!confirm(`确认已与 ${S.active} 线下核对新指纹：\n${u.fp}`)) return;
+  if (!u || !confirm('已线下核对 ' + S.active + ' 的新指纹？\n' + u.fp)) return;
   S.known[S.active] = u.fp; saveKnown();
   u.keyChanged = false;
   renderConvHead(); renderContacts();
@@ -447,14 +785,41 @@ async function init() {
   document.addEventListener('visibilitychange', () => {
     if (document.hidden || !S.token) return;
     pollLoop();
-    if (S.active) { S.unread.delete(S.active); renderContacts(); }
+    markRead();
   });
   // 软键盘弹出时保持消息列表贴底
   window.visualViewport?.addEventListener('resize', () => {
     const ol = $('messages');
     if (S.active) ol.scrollTop = ol.scrollHeight;
   });
-  $('send-text').addEventListener('input', autoGrow);
+  $('send-text').oninput = () => updateDraft({ text:$('send-text').value });
+  $('messages').onscroll = markRead;
+  $('create-group').onclick = () => groupDialog(null);
+  $('group-edit').onclick = () => groupDialog(S.groups.get(S.active));
+  $('group-cancel').onclick = () => $('group-dialog').close();
+  $('group-form').onsubmit = saveGroup;
+  $('find').onclick = () => {
+    $('query').value = '';
+    if (!$('query').classList.toggle('hidden')) $('query').focus();
+    renderMessages(); markRead();
+  };
+  $('query').oninput = () => { renderMessages(); markRead(); };
+  $('attach').onclick = () => $('file').click();
+  $('file').onchange = () => {
+    const file = $('file').files[0]; $('file').value = '';
+    if (!file) return;
+    if (file.size > 8 * 1024 * 1024) return toast('附件最大 8 MiB');
+    updateDraft({ file });
+  };
+  $('clear-draft').onclick = () => updateDraft({ file:null, quote:'' });
+  window.addEventListener('online', () => {
+    if (!S.me) return;
+    pollLoop();
+    for (const queue of S.queue.values()) {
+      for (const job of queue) if (job.retryOnline) transmit(job);
+    }
+  });
+  window.addEventListener('offline', () => connection('已离线 · 可稍后重试', true));
   $('contact-filter').addEventListener('input', renderContacts);
   $('send-form').addEventListener('submit', onSend);
   $('send-text').addEventListener('keydown', (e) => {
@@ -465,7 +830,7 @@ async function init() {
     try {
       S.swReg = await navigator.serviceWorker.register('/sw.js');
       navigator.serviceWorker.addEventListener('message', (e) => {
-        if (e.data?.type === 'open-peer' && e.data.peer && S.users.has(e.data.peer)) openConv(e.data.peer);
+        if (e.data?.type === 'open-peer' && e.data.peer && (S.users.has(e.data.peer) || S.groups.has(e.data.peer))) openConv(e.data.peer);
       });
     } catch { /* 非 HTTPS 时会失败，不影响聊天 */ }
   }

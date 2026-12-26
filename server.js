@@ -3,6 +3,7 @@
 // 服务器职责：账号认证、公钥目录、密文存储与转发（长轮询）、离线缓存。
 // 服务器永远拿不到：消息明文、用户私钥、用户原始口令（客户端只发送 PBKDF2 派生出的认证值）。
 
+import { isDeepStrictEqual } from 'node:util';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -21,7 +22,7 @@ const CFG = {
   trustProxy: process.env.QCLB_TRUST_PROXY === '1',     // 在 nginx 后面时设为 1，读取 X-Real-IP
   retentionDays: Number(process.env.QCLB_RETENTION_DAYS || 30),
   sessionTtlMs: Number(process.env.QCLB_SESSION_DAYS || 7) * 86400_000,
-  maxBody: 64 * 1024,
+  maxBody: 128 * 1024,
   maxCiphertextB64: 48 * 1024,
   longPollMaxSec: 30,
 };
@@ -31,23 +32,38 @@ const DB_FILE = path.join(CFG.dataDir, 'db.json');
 fs.mkdirSync(CFG.dataDir, { recursive: true });
 
 /** @type {{users:Object<string,any>, sessions:Object<string,any>, messages:any[], nextId:number}} */
-let db = { users: {}, sessions: {}, messages: [], nextId: 1 };
+let db = { groups: {}, reads: {}, users: {}, sessions: {}, messages: [], nextId: 1 };
 if (fs.existsSync(DB_FILE)) {
   db = { ...db, ...JSON.parse(fs.readFileSync(DB_FILE, 'utf8')) };
 }
 
 let saveTimer = null;
-function saveNow() {
-  clearTimeout(saveTimer); saveTimer = null;
+// Publish staged changes only after the atomic rename succeeds.
+function saveNow(next = db) {
   const tmp = DB_FILE + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(db));
+  fs.writeFileSync(tmp, JSON.stringify(next));
   fs.renameSync(tmp, DB_FILE); // 原子替换，防止写一半断电
+  db = next;
+  clearTimeout(saveTimer);
+  saveTimer = null;
 }
-function save() {
-  if (!saveTimer) saveTimer = setTimeout(saveNow, 200);
+function save(delay = 200) {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    try { saveNow(); }
+    catch (err) {
+      console.error('数据库保存失败，将重试', err);
+      save(Math.min(delay * 2, 30000));
+    }
+  }, delay);
 }
 for (const sig of ['SIGINT', 'SIGTERM']) {
-  process.on(sig, () => { try { if (saveTimer) saveNow(); } finally { process.exit(0); } });
+  process.on(sig, () => {
+    try { if (saveTimer) saveNow(); }
+    catch (err) { console.error('退出前保存失败', err); process.exit(1); }
+    process.exit(0);
+  });
 }
 
 // ---------------- 工具 ----------------
@@ -101,7 +117,7 @@ setInterval(() => {
 
 // ---------------- HTTP 基础 ----------------
 const SEC_HEADERS = {
-  'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
   'X-Frame-Options': 'DENY',
@@ -159,28 +175,132 @@ const publicUser = (u) => ({ username: u.username, pubKey: u.pubKey, keyUpdatedA
 /** @type {Set<{u:string, since:number, res:any, timer:any}>} */
 const waiters = new Set();
 
-function messagesFor(username, since, limit = 200) {
+function messagesFor(username, since, modern, limit = 200) {
   const out = [];
   // messages 按 id 递增，从尾部往前找到 since 之后的部分
   let i = db.messages.length - 1;
   while (i >= 0 && db.messages[i].id > since) i--;
   for (let j = i + 1; j < db.messages.length && out.length < limit; j++) {
     const m = db.messages[j];
-    if (m.to === username || m.from === username) out.push(m);
+    if ((modern || !m.group) && includesUser(m, username)) out.push(forUser(m, username));
   }
   return out;
 }
 
+function answer(w, force) {
+  const sync = w.rev !== null && w.rev !== revision(w.u);
+  const messages = messagesFor(w.u, w.since, w.rev !== null);
+  if (!force && !sync && !messages.length) return false;
+  clearTimeout(w.timer);
+  waiters.delete(w);
+  try { authUser(w.req); } catch { send(w.res, 401, { error: '登录已过期' }); return true; }
+  send(w.res, 200, { messages, ...(sync ? syncFor(w.u) : {}) });
+  return true;
+}
 function notify(usernames) {
-  for (const w of [...waiters]) {
-    if (!usernames.includes(w.u)) continue;
-    const msgs = messagesFor(w.u, w.since);
-    if (!msgs.length) continue;
-    clearTimeout(w.timer); waiters.delete(w);
-    send(w.res, 200, { messages: msgs });
+  const recipients = new Set(usernames);
+  for (const w of waiters) if (recipients.has(w.u)) answer(w, false);
+}
+function directoryChanged() {
+  directory = crypto.randomUUID();
+  for (const w of waiters) if (w.rev !== null) answer(w, false);
+}
+// v2 uses a separate sync cursor: receipts and membership updates never
+// advance the ciphertext cursor, even while a client is paging through history.
+const revisions = new Map();
+let directory = crypto.randomUUID();
+const revision = u => directory + ':' + (revisions.get(u) || 0);
+const participants = m => m.group ? m.boxes.map(b => b.to) : [m.from, m.to];
+const includesUser = (m, u) => m.group
+  ? db.groups[m.group]?.members.includes(u) &&
+    m.version >= (db.groups[m.group].joined?.[u] ?? 1) && m.boxes.some(b => b.to === u)
+  : m.from === u || m.to === u;
+const forUser = (m, u) => {
+  if (!m.group) return m;
+  const { boxes, ...rest } = m;
+  if (m.id && m.from === u) rest.recipients = participants(m);
+  return { ...rest, box: boxes.find(b => b.to === u) };
+};
+function syncFor(u) {
+  const groups = Object.values(db.groups).filter(g => g.members.includes(u)).map(g => forUser(g, u));
+  const reads = {};
+  for (const [thread, positions] of Object.entries(db.reads)) {
+    if (thread.startsWith('g:')) {
+      if (db.groups[thread]?.members.includes(u)) reads[thread] = positions;
+    } else {
+      const pair = thread.split(':');
+      if (pair.includes(u)) reads[pair.find(n => n !== u)] = positions;
+    }
+  }
+  return { revision: revision(u), directory, groups, reads };
+}
+function changed(users) {
+  for (const u of users) revisions.set(u, (revisions.get(u) || 0) + 1);
+  notify(users);
+}
+function validUser(name) {
+  return typeof name === 'string' && Object.hasOwn(db.users, name);
+}
+function checkKeys(keys, members) {
+  for (const name of members) {
+    const u = db.users[name];
+    if (keys?.[name] !== u.pubKey.x + '.' + u.pubKey.y)
+      throw new HttpError(409, '成员密钥已更新，请核对指纹后重新发送');
   }
 }
-
+function ciphertext(body, wrapped = false) {
+  const { salt, iv, ct } = body;
+  if (!isB64(iv, 12) || !isB64(ct) || ct.length > CFG.maxCiphertextB64 || b64len(ct) < 16 ||
+      (!wrapped && !isB64(salt, 16))) throw new HttpError(400, '密文格式错误或过大');
+  return wrapped ? { iv, ct } : { salt, iv, ct };
+}
+function groupCipher(body, members) {
+  const { boxes } = body;
+  if (!Array.isArray(boxes) || boxes.length !== members.length ||
+      members.some((name, i) => boxes[i]?.to !== name)) throw new HttpError(400, '成员密钥列表不完整');
+  checkKeys(body.keys, members);
+  return { ...ciphertext(body, true), boxes: boxes.map(box => ({ to: box.to, ...ciphertext(box) })) };
+}
+function groupId(id) {
+  return typeof id === 'string' && /^g:[a-f0-9-]{36}$/.test(id);
+}
+const filePattern = /^[a-f0-9-]{36}$/;
+const fileDir = path.join(CFG.dataDir, 'attachments');
+fs.mkdirSync(fileDir, { recursive: true });
+const uploads = new Map();
+const uploadTTL = 3600_000;
+const fileLimit = 8 * 1024 * 1024 + 16;
+const filePath = id => path.join(fileDir, id);
+const attachmentRoutes = {
+  'POST /api/files': async (req) => {
+    const { username } = authUser(req);
+    const length = Number(req.headers['content-length']);
+    if (!Number.isInteger(length) || length < 16 || length > fileLimit)
+      throw new HttpError(413, '附件最大 8 MiB');
+    if (limited('files:' + username, 30, 3600_000)) throw new HttpError(429, '上传过于频繁');
+    const id = crypto.randomUUID();
+    const handle = await fs.promises.open(filePath(id), 'wx');
+    let complete = false;
+    try {
+      await handle.writeFile(req);
+      authUser(req);
+      complete = true;
+    } finally {
+      await handle.close();
+      if (!complete) fs.rmSync(filePath(id), { force: true });
+    }
+    uploads.set(id, { username, at: Date.now() });
+    return { id };
+  },
+  'GET /api/files': async (req, res, url) => {
+    const { username } = authUser(req);
+    const m = db.messages.find(x => x.id === Number(url.searchParams.get('message')));
+    if (!m?.file || !includesUser(m, username) || !filePattern.test(m.file) || !fs.existsSync(filePath(m.file)))
+      throw new HttpError(404, '附件不存在或已过期');
+    res.writeHead(200, { ...SEC_HEADERS, 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store' });
+    fs.createReadStream(filePath(m.file)).on('error', () => res.destroy()).pipe(res);
+  },
+};
 // ---------------- 路由 ----------------
 const routes = {
   'GET /api/health': async () => ({ ok: true, time: Date.now() }),
@@ -201,7 +321,7 @@ const routes = {
     const salt = crypto.randomBytes(16).toString('base64');
     const now = Date.now();
     db.users[username] = { username, salt, hash: hashAuth(auth, salt), pubKey: pk, createdAt: now, keyUpdatedAt: now };
-    save();
+    save(); directoryChanged();
     return { ok: true, user: publicUser(db.users[username]) };
   },
 
@@ -228,6 +348,7 @@ const routes = {
   'POST /api/logout': async (req) => {
     const me = authUser(req);
     delete db.sessions[me.sessionKey]; save();
+    for (const w of waiters) if (w.req.headers.authorization === req.headers.authorization) answer(w, true);
     return { ok: true };
   },
 
@@ -250,38 +371,105 @@ const routes = {
     const pk = normalizePubJwk(pubKey);
     if (!pk) throw new HttpError(400, '公钥格式错误');
     u.pubKey = pk; u.keyUpdatedAt = Date.now();
-    save();
+    save(); directoryChanged();
     return { ok: true, user: publicUser(u) };
   },
 
-  // 发送密文
+  ...attachmentRoutes,
+
+  // 群主创建 / 更新成员。每次更新必须提交新版本和新的加密群名。
+  'PUT /api/groups': async (req) => {
+    const body = await readJson(req);
+    const { username } = authUser(req);
+    const { group, members, version } = body;
+    if (!groupId(group) || !Array.isArray(members) || members.length < 2 || members.length > 24 ||
+        !members.includes(username) || members.some((n,i) => !validUser(n) || (i && n <= members[i-1])))
+      throw new HttpError(400, '群成员须为 2–24 位不同用户');
+    const old = db.groups[group];
+    if (old && old.from !== username) throw new HttpError(403, '仅群主可以修改成员');
+    if (version !== (old?.version || 0) + 1) throw new HttpError(409, '群资料已更新，请重新打开');
+    if (limited('groups:' + username, 20, 60000)) throw new HttpError(429, '操作过于频繁');
+    // Older databases lack join versions. Their original boxes still gate access.
+    const joined = Object.fromEntries(members.map(name => [name,
+      old?.members.includes(name) ? old.joined?.[name] ?? 1 : version]));
+    const updated = { group, members, joined, version, from: username, ...groupCipher(body, members) };
+    const positions = { ...db.reads[group] };
+    for (const name of Object.keys(positions)) if (!members.includes(name)) delete positions[name];
+    const reads = { ...db.reads };
+    if (Object.keys(positions).length) reads[group] = positions;
+    else delete reads[group];
+    saveNow({ ...db, groups: { ...db.groups, [group]: updated }, reads });
+    changed(new Set([...members, ...(old?.members || [])]));
+    return { group, version };
+  },
+
+  'POST /api/read': async (req) => {
+    const { id } = await readJson(req);
+    const { username } = authUser(req);
+    const m = db.messages.find(x => x.id === id);
+    if (!m || m.from === username || !includesUser(m, username)) throw new HttpError(404, '消息不存在');
+    const thread = m.group || [m.from, m.to].sort().join(':');
+    const positions = db.reads[thread] ??= {};
+    if (id > (positions[username] || 0)) {
+      positions[username] = id;
+      save();
+      changed(m.group ? db.groups[m.group].members : [m.from,m.to]);
+    }
+    return { ok: true };
+  },
+
   'POST /api/messages': async (req) => {
-    const me = authUser(req);
-    if (limited('send:' + me.username, 120, 60_000)) throw new HttpError(429, '发送过于频繁');
-    const { to, salt, iv, ct } = await readJson(req);
-    if (typeof to !== 'string' || !db.users[to]) throw new HttpError(404, '收件人不存在');
-    if (!isB64(salt, 16) || !isB64(iv, 12)) throw new HttpError(400, 'salt/iv 格式错误');
-    if (!isB64(ct) || ct.length > CFG.maxCiphertextB64 || b64len(ct) < 16) throw new HttpError(400, '密文格式错误或过大');
-    const m = { id: db.nextId++, from: me.username, to, ts: Date.now(), salt, iv, ct };
+    const body = await readJson(req);
+    const { username: from } = authUser(req);
+    const { to, file, clientId, group, version } = body;
+    if (clientId !== undefined) {
+      if (typeof clientId !== 'string' || !filePattern.test(clientId)) throw new HttpError(400, '消息编号无效');
+      const old = db.messages.find(m => m.from === from && m.clientId === clientId);
+      if (old) {
+        if (old.ct !== body.ct || old.iv !== body.iv || old.salt !== body.salt ||
+            old.to !== to || old.group !== group || old.file !== file ||
+            old.version !== version || !isDeepStrictEqual(old.boxes, body.boxes))
+          throw new HttpError(409, '重复消息编号');
+        return { id: old.id, ts: old.ts };
+      }
+    }
+    if (limited('send:' + from, 120, 60000)) throw new HttpError(429, '发送过于频繁');
+    let payload;
+    if (group !== undefined) {
+      const g = groupId(group) && db.groups[group];
+      if (!g || !g.members.includes(from)) throw new HttpError(403, '不在该群中');
+      if (!clientId || version !== g.version) throw new HttpError(409, '群成员已更新，请重新发送');
+      payload = { group, version, ...groupCipher(body, g.members) };
+    } else {
+      if (!validUser(to) || to === from) throw new HttpError(404, '收件人不存在');
+      if (clientId || body.keys) checkKeys(body.keys, [from, to]);
+      payload = { to, ...ciphertext(body) };
+    }
+    if (file !== undefined) {
+      const upload = uploads.get(file);
+      if (upload?.username !== from || Date.now() - upload.at >= uploadTTL || !fs.existsSync(filePath(file))) {
+        const err = new HttpError(409, '附件已过期，请重新发送');
+        err.code = 'UPLOAD_EXPIRED';
+        throw err;
+      }
+    }
+    const m = { id: db.nextId++, from, ts: Date.now(), ...payload, clientId, file };
     db.messages.push(m);
-    save();
-    notify([to, me.username]);
+    try { saveNow(); } catch (err) { db.messages.pop(); db.nextId--; throw err; }
+    uploads.delete(file);
+    notify(participants(m));
     return { id: m.id, ts: m.ts };
   },
 
-  // 拉取密文（长轮询）：GET /api/messages?since=<id>&wait=<秒>
   'GET /api/messages': async (req, res, url) => {
-    const me = authUser(req);
-    const since = Math.max(0, parseInt(url.searchParams.get('since') || '0', 10) || 0);
-    const wait = Math.min(CFG.longPollMaxSec, Math.max(0, parseInt(url.searchParams.get('wait') || '0', 10) || 0));
-    const msgs = messagesFor(me.username, since);
-    if (msgs.length || !wait) return { messages: msgs };
-    // 挂起等待新消息
-    const w = { u: me.username, since, res, timer: null };
-    w.timer = setTimeout(() => { waiters.delete(w); send(res, 200, { messages: [] }); }, wait * 1000);
+    const { username: u } = authUser(req);
+    const since = Math.max(0, Number(url.searchParams.get('since')) || 0);
+    const wait = Math.min(CFG.longPollMaxSec, Math.max(0, Number(url.searchParams.get('wait')) || 0));
+    const w = { u, since, req, res, rev: url.searchParams.get('revision') };
+    if (answer(w, !wait)) return;
+    w.timer = setTimeout(() => answer(w, true), wait * 1000);
     waiters.add(w);
-    req.on('close', () => { clearTimeout(w.timer); waiters.delete(w); });
-    return undefined; // 已接管响应
+    res.on('close', () => { clearTimeout(w.timer); waiters.delete(w); });
   },
 };
 
@@ -328,7 +516,7 @@ const server = http.createServer(async (req, res) => {
     }
   } catch (e) {
     if (e instanceof HttpError) {
-      if (!res.headersSent) send(res, e.status, { error: e.message });
+      if (!res.headersSent) send(res, e.status, { error: e.message, code: e.code });
     } else {
       console.error(e);
       if (!res.headersSent) send(res, 500, { error: '服务器内部错误' });
@@ -341,16 +529,49 @@ function housekeeping() {
   const now = Date.now();
   let changed = false;
   for (const [k, s] of Object.entries(db.sessions)) if (s.exp < now) { delete db.sessions[k]; changed = true; }
+  const expired = new Set();
   if (CFG.retentionDays > 0) {
     const cutoff = now - CFG.retentionDays * 86400_000;
     const before = db.messages.length;
+    for (const m of db.messages) if (m.ts < cutoff && m.file) expired.add(m.file);
     db.messages = db.messages.filter((m) => m.ts >= cutoff);
     if (db.messages.length !== before) changed = true;
   }
-  if (changed) save();
+  const retained = new Set(db.messages.map(m => m.id));
+  for (const [thread, positions] of Object.entries(db.reads)) {
+    for (const [name, id] of Object.entries(positions)) {
+      if (!retained.has(id) || (thread.startsWith('g:') && !db.groups[thread]?.members.includes(name))) {
+        delete positions[name];
+        changed = true;
+      }
+    }
+    if (!Object.keys(positions).length) delete db.reads[thread];
+  }
+  if (changed) {
+    // Keep expired content inaccessible while persisting the deletion again.
+    try { saveNow(); }
+    catch (err) { save(); throw err; }
+  }
+  const linked = new Set(db.messages.map(m => m.file).filter(Boolean));
+  for (const id of fs.readdirSync(fileDir)) {
+    if (!filePattern.test(id) || linked.has(id)) continue;
+    try {
+      const at = uploads.get(id)?.at ?? fs.statSync(filePath(id)).mtimeMs;
+      if (expired.has(id) || at <= now - uploadTTL) {
+        fs.rmSync(filePath(id), { force: true });
+        uploads.delete(id);
+      }
+    } catch (err) {
+      console.error('附件清理失败', id, err);
+    }
+  }
 }
-housekeeping();
-setInterval(housekeeping, 3600_000).unref();
+function runHousekeeping() {
+  try { housekeeping(); }
+  catch (err) { console.error('定期清理失败', err); }
+}
+runHousekeeping();
+setInterval(runHousekeeping, 3600_000).unref();
 
 server.listen(CFG.port, CFG.host, () => {
   console.log(`[qclb-chat] listening on http://${CFG.host}:${CFG.port}  data=${CFG.dataDir}` +
