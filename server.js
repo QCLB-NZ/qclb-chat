@@ -14,15 +14,25 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 // ---------------- 配置（环境变量） ----------------
+function daysSetting(name, fallback, allowZero = false) {
+  const input = (process.env[name] ?? String(fallback)).trim();
+  if (allowZero && /^0+(?:\.0+)?$/.test(input)) return 0;
+  const days = Number(input), ms = days * 86400_000;
+  if (!/^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(input) ||
+      !Number.isFinite(ms) || ms < 1 || Date.now() + ms > 8.64e15)
+    throw new Error(name + ' 天数无效，请检查配置');
+  return days;
+}
 const CFG = {
   host: process.env.HOST || '127.0.0.1',
   port: Number(process.env.PORT || 8787),
   dataDir: path.resolve(process.env.QCLB_DATA_DIR || path.join(__dirname, 'data')),
+  requireDatabase: process.env.QCLB_REQUIRE_DB || '0',
   publicDir: path.join(__dirname, 'public'),
   invite: process.env.QCLB_INVITE || '',               // 非空则注册需要邀请码
   trustProxy: process.env.QCLB_TRUST_PROXY === '1',     // 在 nginx 后面时设为 1，读取 X-Real-IP
-  retentionDays: Number(process.env.QCLB_RETENTION_DAYS || 30),
-  sessionTtlMs: Number(process.env.QCLB_SESSION_DAYS || 7) * 86400_000,
+  retentionDays: daysSetting('QCLB_RETENTION_DAYS', 30, true),
+  sessionTtlMs: Math.floor(daysSetting('QCLB_SESSION_DAYS', 7) * 86400_000),
   maxBody: 128 * 1024,
   maxCiphertextB64: 48 * 1024,
   recallWindowMs: 2 * 60_000,
@@ -30,14 +40,35 @@ const CFG = {
   experimentalMls: process.env.QCLB_EXPERIMENTAL_MLS === '1',
 };
 
+if (!Number.isInteger(CFG.port) || CFG.port < 0 || CFG.port > 65535)
+  throw new Error('PORT 端口号无效，请检查配置');
+
 // ---------------- 存储 ----------------
 const DB_FILE = path.join(CFG.dataDir, 'db.json');
 const fileDir = path.join(CFG.dataDir, 'attachments');
 const progressDir = path.join(CFG.dataDir, 'upload-progress');
+const publicRoot = fs.existsSync(CFG.publicDir) ? fs.realpathSync(CFG.publicDir) : CFG.publicDir;
+function insidePublic(file) {
+  const relative = path.relative(publicRoot, file);
+  return !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep);
+}
+
+function checkDataPaths() {
+  if (!['0', '1'].includes(CFG.requireDatabase)) throw new Error('QCLB_REQUIRE_DB 只能为 0 或 1');
+  if (CFG.requireDatabase === '1' && !fs.existsSync(DB_FILE))
+    throw new Error('QCLB_REQUIRE_DB 要求已有 db.json，请先核对挂载点和 QCLB_DATA_DIR');
+  for (const file of [CFG.dataDir, DB_FILE, DB_FILE + '.tmp', fileDir, progressDir]) {
+    let parent = file;
+    while (!fs.existsSync(parent) && path.dirname(parent) !== parent) parent = path.dirname(parent);
+    if (insidePublic(file) || insidePublic(fs.realpathSync(parent)))
+      throw new Error('QCLB_DATA_DIR 及其数据文件必须位于 public 目录之外');
+  }
+}
 
 // A missing database must not turn an existing attachment store into orphans.
 // Check before creating subdirectories, resuming uploads or applying retention.
 function loadDatabase() {
+  checkDataPaths();
   const root = fs.existsSync(CFG.dataDir) ? fs.realpathSync(CFG.dataDir) : CFG.dataDir;
   const staging = name => /^\.incomplete-/.test(name);
   const parent = path.dirname(root);
@@ -86,7 +117,7 @@ let saveTimer = null;
 // Publish staged changes only after the atomic rename succeeds.
 function saveNow(next = db) {
   const tmp = DB_FILE + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(next));
+  fs.writeFileSync(tmp, JSON.stringify(next), { mode:0o600, flush:true });
   fs.renameSync(tmp, DB_FILE); // 原子替换，防止写一半断电
   db = next;
   clearTimeout(saveTimer);
@@ -223,12 +254,16 @@ function readJson(req) {
   });
 }
 
+function activeSession(session, now = Date.now()) {
+  return Number.isFinite(session?.exp) && session.exp > now && session.exp <= 8.64e15 && validUser(session.u);
+}
+
 function authUser(req) {
   const m = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization || '');
   if (!m) throw new HttpError(401, '未登录');
   const key = sha256hex(m[1]); // 数据库里只存 token 的哈希
   const s = db.sessions[key];
-  if (!s || s.exp <= Date.now() || !validUser(s.u)) {
+  if (!activeSession(s)) {
     if (s) { delete db.sessions[key]; save(); }
     throw new HttpError(401, '登录已过期');
   }
@@ -291,9 +326,10 @@ const revisions = new Map();
 let directory = crypto.randomUUID();
 const revision = u => directory + ':' + (revisions.get(u) || 0);
 const participants = m => m.group ? m.boxes.map(b => b.to) : [m.from, m.to];
+const currentMember = (m, u) => db.groups[m.group]?.members.includes(u) &&
+  m.version >= (db.groups[m.group].joined?.[u] ?? 1);
 const includesUser = (m, u) => m.group
-  ? db.groups[m.group]?.members.includes(u) &&
-    m.version >= (db.groups[m.group].joined?.[u] ?? 1) && m.boxes.some(b => b.to === u)
+  ? currentMember(m, u) && m.boxes.some(b => b.to === u)
   : m.from === u || m.to === u;
 const forUser = (m, u) => {
   if (!m.group) return m;
@@ -315,7 +351,7 @@ function syncFor(u) {
       if (pair.includes(u)) reads[pair.find(n => n !== u)] = positions;
     }
   }
-  return { revision: revision(u), directory, groups, reads, invitations:pendingInvites(u) };
+  return { revision: revision(u), directory, groups, reads, invitations:pendingInvites(u), historyBefore };
 }
 function changed(users) {
   for (const u of users) revisions.set(u, (revisions.get(u) || 0) + 1);
@@ -472,7 +508,7 @@ const attachmentRoutes = {
     }
     checkUpload(username, size, fileVersion);
     const id = crypto.randomUUID();
-    fs.writeFileSync(filePath(id), '', { flag:'wx' });
+    fs.writeFileSync(filePath(id), '', { flag:'wx', mode:0o600 });
     const u = { username, clientId, size, fileVersion, offset:0, at:Date.now() };
     try { checkpoint(id, u, 0); }
     catch (err) { fs.rmSync(filePath(id), { force:true }); throw err; }
@@ -522,7 +558,7 @@ const attachmentRoutes = {
     const length = Number(req.headers['content-length']);
     checkUpload(username, length);
     const id = crypto.randomUUID();
-    const handle = await fs.promises.open(filePath(id), 'wx');
+    const handle = await fs.promises.open(filePath(id), 'wx', 0o600);
     let complete = false;
     try {
       await handle.writeFile(req);
@@ -572,7 +608,7 @@ function activeLink(id) {
   const entry = deviceLinks.get(id);
   if (!entry) return;
   const session = db.sessions[entry.owner];
-  if (!session || session.exp <= Date.now() || entry.expiresAt <= Date.now()) {
+  if (!activeSession(session) || entry.expiresAt <= Date.now()) {
     removeLink(id);
     return;
   }
@@ -676,7 +712,7 @@ function closeAlert(lease) {
 }
 function liveAlert(lease) {
   const session = lease && db.sessions[lease.sessionKey];
-  if (session && session.u === lease.username && session.exp > Date.now() &&
+  if (activeSession(session) && session.u === lease.username &&
       lease.expiresAt > Date.now() && alertLeases.get(lease.key) === lease) return true;
   closeAlert(lease);
   return false;
@@ -972,7 +1008,7 @@ const sessionRoutes = {
     const now = Date.now();
     const sessions = [];
     for (const [key, s] of Object.entries(db.sessions)) {
-      if (s.u !== me.username || s.exp <= now) continue;
+      if (!activeSession(s, now) || s.u !== me.username) continue;
       sessions.push({ id: sessionHandle(key), current: key === me.sessionKey,
         device: s.device || '旧版客户端', createdAt: s.createdAt || null, expiresAt: s.exp });
     }
@@ -1279,23 +1315,27 @@ const MIME = {
   '.ico': 'image/x-icon', '.json': 'application/json; charset=utf-8', '.txt': 'text/plain; charset=utf-8',
   '.webmanifest': 'application/manifest+json; charset=utf-8',
 };
-function serveStatic(req, res, pathname) {
+async function serveStatic(req, res, pathname) {
   if (pathname === '/') pathname = '/index.html';
   let rel;
   try { rel = decodeURIComponent(pathname); } catch { return send(res, 400, { error: '路径错误' }); }
   const file = path.join(CFG.publicDir, path.normalize(rel));
   if (!file.startsWith(CFG.publicDir + path.sep)) return send(res, 403, { error: '禁止访问' });
-  fs.stat(file, (err, st) => {
-    if (err || !st.isFile()) return send(res, 404, { error: '未找到' });
-    res.writeHead(200, {
-      ...SEC_HEADERS,
-      'Content-Type': MIME[path.extname(file)] || 'application/octet-stream',
-      'Content-Length': st.size,
-      'Cache-Control': 'no-cache',
-    });
-    if (req.method === 'HEAD') return res.end();
-    fs.createReadStream(file).on('error', () => res.destroy()).pipe(res);
+  let target, stat;
+  try {
+    target = await fs.promises.realpath(file);
+    if (!insidePublic(target)) return send(res, 403, { error:'禁止访问' });
+    stat = await fs.promises.stat(target);
+  } catch { return send(res, 404, { error:'未找到' }); }
+  if (!stat.isFile()) return send(res, 404, { error:'未找到' });
+  res.writeHead(200, {
+    ...SEC_HEADERS,
+    'Content-Type': MIME[path.extname(file)] || 'application/octet-stream',
+    'Content-Length': stat.size,
+    'Cache-Control': 'no-cache',
   });
+  if (req.method === 'HEAD') return res.end();
+  fs.createReadStream(target).on('error', () => res.destroy()).pipe(res);
 }
 
 // ---------------- 服务器 ----------------
@@ -1311,7 +1351,7 @@ const server = http.createServer(async (req, res) => {
     } else if (url.pathname.startsWith('/api/')) {
       send(res, 404, { error: '接口不存在' });
     } else if (req.method === 'GET' || req.method === 'HEAD') {
-      serveStatic(req, res, url.pathname);
+      await serveStatic(req, res, url.pathname);
     } else {
       send(res, 405, { error: '方法不允许' });
     }
@@ -1326,32 +1366,53 @@ const server = http.createServer(async (req, res) => {
 });
 
 // 定期清理：过期会话、超过保留期的离线密文
+// This timestamp is a client hint only. The configured lifetime, never the
+// stored hint, controls deletion. Remember the boundary across policy changes.
+let historyBefore = Number.isSafeInteger(db.historyBefore) && db.historyBefore > 0 && db.historyBefore <= Date.now() &&
+  db.messages.every(m => m.ts >= db.historyBefore) ? db.historyBefore : 0;
 function housekeeping() {
   const now = Date.now();
-  let changed = false;
-  for (const [k, s] of Object.entries(db.sessions)) if (s.exp < now) { delete db.sessions[k]; changed = true; }
-  const expired = new Set();
+  let dirty = false;
+  for (const [k, s] of Object.entries(db.sessions)) {
+    if (activeSession(s, now)) continue;
+    delete db.sessions[k];
+    dirty = true;
+  }
+  const expired = new Set(), affected = new Set();
   if (CFG.retentionDays > 0) {
-    const cutoff = now - CFG.retentionDays * 86400_000;
+    const cutoff = Math.ceil(now - CFG.retentionDays * 86400_000);
     const before = db.messages.length;
-    for (const m of db.messages) if (m.ts < cutoff && m.file) expired.add(m.file);
-    db.messages = db.messages.filter((m) => m.ts >= cutoff);
-    if (db.messages.length !== before) changed = true;
+    db.messages = db.messages.filter(m => {
+      if (m.ts >= cutoff) return true;
+      if (m.file) expired.add(m.file);
+      for (const user of participants(m)) {
+        if (!m.group || currentMember(m, user)) affected.add(user);
+      }
+      return false;
+    });
+    historyBefore = Math.max(historyBefore, cutoff);
+    if (db.messages.length !== before) {
+      db.historyBefore = historyBefore;
+      dirty = true;
+    }
   }
   const retained = new Set(db.messages.map(m => m.recalledId ?? m.id));
   for (const [thread, positions] of Object.entries(db.reads)) {
     for (const [name, id] of Object.entries(positions)) {
       if (!retained.has(id) || (thread.startsWith('g:') && !db.groups[thread]?.members.includes(name))) {
         delete positions[name];
-        changed = true;
+        dirty = true;
+        for (const user of thread.startsWith('g:') ? db.groups[thread]?.members || [] : thread.split(':'))
+          affected.add(user);
       }
     }
     if (!Object.keys(positions).length) delete db.reads[thread];
   }
-  if (changed) {
+  if (dirty) {
     // Keep expired content inaccessible while persisting the deletion again.
     try { saveNow(); }
     catch (err) { save(); throw err; }
+    finally { if (affected.size) changed(affected); }
   }
   const linked = new Set(db.messages.map(m => m.file).filter(Boolean));
   for (const id of fs.readdirSync(fileDir)) {

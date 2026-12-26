@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -13,8 +15,8 @@ function temporary(t) {
   return root;
 }
 
-function refused(dir, reason, settings = {}) {
-  const result = spawnSync(process.execPath, ['server.js'], { encoding:'utf8', timeout:5000,
+function refused(dir, reason, settings = {}, cwd = process.cwd()) {
+  const result = spawnSync(process.execPath, ['server.js'], { cwd, encoding:'utf8', timeout:5000,
     env:{ HOST:'127.0.0.1', PORT:'0', QCLB_DATA_DIR:dir, ...settings } });
   assert.equal(result.status, 1, result.error?.message);
   assert.match(result.stderr, reason);
@@ -85,4 +87,81 @@ test('the original snapshot and unfinished restore directories cannot become liv
   refused(path.join(trial, 'data'), /恢复尚未完成/);
   assert.deepEqual(fs.readdirSync(incomplete), ['db.json']);
   assert.deepEqual(fs.readdirSync(trial), [path.basename(incomplete)]);
+});
+
+test('an existing deployment can require a database even on an empty or unmounted volume', t => {
+  const root = temporary(t);
+  const dir = path.join(root, 'unmounted');
+  refused(dir, /QCLB_REQUIRE_DB/, { QCLB_REQUIRE_DB:'1' });
+  refused(dir, /QCLB_REQUIRE_DB/, { QCLB_REQUIRE_DB:'yes' });
+  assert.ok(!fs.existsSync(dir));
+  fs.mkdirSync(dir);
+  refused(dir, /QCLB_REQUIRE_DB/, { QCLB_REQUIRE_DB:'1' });
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
+
+function webFixture(t) {
+  const root = temporary(t);
+  for (const name of ['package.json', 'server.js']) fs.copyFileSync(name, path.join(root, name));
+  const web = path.join(root, 'public');
+  fs.mkdirSync(web);
+  return { root, web };
+}
+
+test('data paths inside the public web root are refused before writes, including directory links', t => {
+  const { root, web } = webFixture(t);
+  refused(path.join(web, 'missing', 'data'), /public 目录之外/, {}, root);
+  if (process.platform !== 'win32') {
+    const dir = path.join(root, 'private');
+    fs.mkdirSync(dir);
+    fs.symlinkSync(web, path.join(dir, 'attachments'));
+    refused(dir, /public 目录之外/, {}, root);
+    refused(path.join(dir, 'attachments', 'subfolder'), /public 目录之外/, {}, root);
+  }
+  assert.deepEqual(fs.readdirSync(web), []);
+});
+
+test('static files stay within the web directory', { skip:process.platform === 'win32' }, async t => {
+  const { root, web } = webFixture(t);
+  const dir = path.join(root, 'private');
+  fs.writeFileSync(path.join(web, 'index.html'), 'ok');
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, 'personal'), 'private-test-value');
+  fs.symlinkSync(dir, path.join(web, 'external'));
+  const service = spawn(process.execPath, ['server.js'], { cwd:root,
+    env:{ HOST:'127.0.0.1', PORT:'0', QCLB_DATA_DIR:dir } });
+  const exit = once(service, 'exit');
+  try {
+    const lines = createInterface({ input:service.stdout });
+    const [line] = await once(lines, 'line', { signal:AbortSignal.timeout(5000) });
+    const base = line.match(/http:\/\/127\.0\.0\.1:\d+/)[0];
+    assert.equal(await (await fetch(base)).text(), 'ok');
+    for (const method of ['GET', 'HEAD']) {
+      const response = await fetch(base + '/external/personal', { method });
+      assert.equal(response.status, 403);
+      assert.doesNotMatch(await response.text(), /private-test-value/);
+    }
+  } finally {
+    service.kill();
+    await exit;
+  }
+});
+
+test('invalid time limits and port fail before startup can touch stored messages', t => {
+  const dir = temporary(t);
+  const db = path.join(dir, 'db.json');
+  const bytes = JSON.stringify({ users:{ alice:{}, bob:{} }, sessions:{},
+    messages:[{ id:1, from:'alice', to:'bob', ts:1 }], nextId:2 });
+  fs.writeFileSync(db, bytes);
+  for (const [name, inputs] of [
+    ['QCLB_RETENTION_DAYS', ['-1', ' ', 'null', 'Infinity', '1e-1000', '0x10']],
+    ['QCLB_SESSION_DAYS', ['0', 'private-test-value', '1e300', '-7', '', '1e-12']],
+    ['PORT', ['65536', 'NaN', '1.2']],
+  ]) {
+    for (const input of inputs) {
+      refused(dir, new RegExp(name), { [name]:input });
+      assert.deepEqual(fs.readdirSync(dir), ['db.json']);
+      assert.equal(fs.readFileSync(db, 'utf8'), bytes);
+    }
+  }
 });
