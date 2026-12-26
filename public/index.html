@@ -75,6 +75,9 @@
         <path fill="#142e67" d="M0 733q119 61 148 88l113 39 92 40H0Zm700-28-141 113-36 11-64 51-83 20h324Z"/>
         <g fill="#142e67"><use href="#pines" transform="translate(529 740) scale(1.65)"/><use href="#pines" transform="translate(613 591) scale(2.8)"/><use href="#pines" transform="translate(472 808) scale(1.05)"/><use href="#pines" transform="translate(0 663) scale(2.3)"/><use href="#pines" transform="translate(99 745) scale(1.55)"/></g>
       </symbol>
+      <symbol id="reply-symbol" viewBox="0 0 24 24"><path d="m10 5-7 6 7 6v-4c5 0 8 1 11 6 0-8-3-11-11-11Z"/></symbol>
+      <symbol id="react-symbol" viewBox="0 0 24 24"><path d="M20.5 12a8.5 8.5 0 1 1-9-8.5M18 2v6m-3-3h6M9 10v.5m5-.5v.5M8 14a4 4 0 0 0 7 0"/></symbol>
+      <symbol id="undo-symbol" viewBox="0 0 24 24"><path d="M4 4v6h6M4 10a8 8 0 1 1 1 7"/></symbol>
     </defs>
   </svg>
 
@@ -134,21 +137,17 @@
   <!-- 聊天 -->
   <section id="chat-view" class="chat hidden">
     <aside class="sidebar">
-      <header class="me">
-        <button id="account-open" title="账号与设备" aria-haspopup="dialog">
-          <span id="me-avatar" class="avatar" aria-hidden="true"></span>
-          <span class="account-label"><strong id="me-name"></strong><span id="connection" role="status">正在同步</span></span>
-          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m7 5 5 5-5 5"/></svg>
+      <header class="inbox-head">
+        <div class="wordmark"><svg aria-hidden="true"><use href="#mark"/></svg>QCLB</div>
+        <button id="create-group" type="button" aria-haspopup="dialog" title="创建群聊">
+          <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 20v-2c0-3 3-5 7-5s7 2 7 5v2M20 5v6m-3-3h6"/><circle cx="10" cy="7" r="4"/></svg>建群
         </button>
-        <button id="create-group">＋ 建群</button>
       </header>
-      <div id="backup-warn" class="banner warn hidden">密钥备份尚未验证<button id="btn-backup-now" type="button">管理备份</button></div>
-      <div id="notify-tip" class="banner hidden">开启通知，切到后台时也能提醒新消息<button id="btn-notify" type="button">开启</button></div>
-      <div id="install-tip" class="banner hidden">添加到主屏幕，像 App 一样全屏使用<button id="btn-install" type="button">安装</button></div>
       <button type="button" id="invites-open" aria-haspopup="dialog" hidden>群邀请</button>
       <label class="contact-search">
         <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="m12 12 5 5"/></svg>
         <input id="contact-filter" type="search" aria-keyshortcuts="Control+k Meta+k" title="搜索联系人或群聊（Ctrl / ⌘ + K）" placeholder="搜索联系人或群聊" aria-label="搜索联系人或群聊">
+        <kbd>Ctrl K</kbd>
       </label>
       <div class="thread-filters" role="group" aria-label="会话筛选">
         <button type="button" data-filter="all" aria-pressed="true">全部</button>
@@ -157,12 +156,21 @@
       </div>
       <div id="contacts-empty" role="status"></div>
       <ul id="contacts" class="contacts" aria-label="会话"></ul>
+      <div id="backup-warn" class="banner warn hidden">密钥备份尚未验证<button id="btn-backup-now" type="button">管理备份</button></div>
+      <footer class="me">
+        <button id="account-open" title="账号与设备" aria-haspopup="dialog">
+          <span id="me-avatar" class="avatar" aria-hidden="true"></span>
+          <span class="account-label"><strong id="me-name"></strong><span id="connection" role="status">正在同步</span></span>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m7 5 5 5-5 5"/></svg>
+        </button>
+      </footer>
     </aside>
     <main class="conv">
       <div id="conv-empty" class="empty">
-        <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M13 7h22a8 8 0 0 1 8 8v15a8 8 0 0 1-8 8H22l-10 6v-6a8 8 0 0 1-7-8V15a8 8 0 0 1 8-8Z"/><rect x="17" y="21" width="14" height="10" rx="2"/><path d="M20 21v-3a4 4 0 0 1 8 0v3"/></svg>
-        <strong>QCLB 加密聊天</strong>
-        <span>选择联系人或创建群聊</span>
+        <svg class="lake" aria-hidden="true"><use href="#landscape"/></svg>
+        <strong>开启一段加密对话</strong>
+        <span>选择左侧的联系人，或与朋友创建群聊。</span>
+        <button id="start-chat" type="button">查找联系人</button>
       </div>
       <div id="conv-box" class="conv-box hidden">
         <header class="conv-head">
@@ -170,7 +178,11 @@
             <button id="btn-back" class="back" type="button" aria-label="返回会话列表">
               <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m12 3-7 7 7 7"/></svg>
             </button>
-            <strong id="peer-name"></strong>
+            <span class="portrait" id="peer-avatar" aria-hidden="true"></span>
+            <div class="peer-info">
+              <strong id="peer-name"></strong>
+              <div class="fp"><svg class="glyph" viewBox="0 0 24 24" aria-label="端到端加密" role="img"><path d="M12 2 3.5 5v6c0 5 3.5 9 8.5 11 5-2 8.5-6 8.5-11V5Z"/><path d="m8 12 3 3 5-6"/></svg><code id="peer-fp"></code></div>
+            </div>
             <button id="verify" type="button" class="hidden">核验</button>
             <button id="group-edit" class="hidden">群成员</button>
             <button id="find" aria-label="搜索消息" title="搜索消息（Ctrl / ⌘ + F）" aria-keyshortcuts="Control+f Meta+f" aria-controls="message-search" aria-expanded="false">
@@ -180,7 +192,6 @@
               <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="4" cy="10" r=".8"/><circle cx="10" cy="10" r=".8"/><circle cx="16" cy="10" r=".8"/></svg>
             </button>
           </div>
-          <div class="fp"><code id="peer-fp"></code></div>
         </header>
         <div id="key-warn" class="key-warn hidden">
           ⚠ 对方的公钥已变更！可能是对方换了设备，也可能是服务器在冒充。请通过电话/当面核对上方的新指纹后再继续。
@@ -204,17 +215,27 @@
         <div id="queue"></div>
         <div id="draft-state" role="status"></div>
         <div id="draft" class="hidden"><span id="draft-summary"></span><button id="clear-draft">取消</button></div>
-        <form id="send-form" class="send">
-          <button type="button" id="attach" aria-label="添加图片或文件" title="加密附件，最大 8 MiB">＋</button>
-          <input type="file" id="file" hidden>
-          <button type="button" id="voice" title="录制语音，最长 60 秒" aria-label="录制语音" hidden>
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
-              <rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M9 22h6"/>
-            </svg>
-          </button>
-          <textarea id="send-text" rows="1" maxlength="8000" enterkeyhint="send" placeholder="输入消息"></textarea>
-          <button id="send-btn" class="primary" type="submit">发送</button>
-        </form>
+        <div class="composer">
+          <div id="emoji-panel" role="group" aria-label="选择表情" hidden></div>
+          <form id="send-form" class="send">
+            <button type="button" id="attach" aria-label="添加图片或文件" title="加密附件，最大 8 MiB">
+              <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="m20 11-9 9a5.7 5.7 0 0 1-8-8l9-9a4.2 4.2 0 0 1 6 6l-9 9a2.1 2.1 0 0 1-3-3l8.5-8.5"/></svg>
+            </button>
+            <input type="file" id="file" hidden>
+            <button type="button" id="voice" title="录制语音，最长 60 秒" aria-label="录制语音" hidden>
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                <rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M9 22h6"/>
+              </svg>
+            </button>
+            <textarea aria-label="输入消息" id="send-text" rows="1" maxlength="8000" enterkeyhint="send" placeholder="输入消息"></textarea>
+            <button type="button" id="emoji-toggle" aria-label="插入表情" title="插入表情" aria-expanded="false" aria-controls="emoji-panel">
+              <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9 10v.3m6-.3v.3M8 14a4.7 4.7 0 0 0 8 0"/></svg>
+            </button>
+            <button id="send-btn" class="primary" type="submit" title="发送（Enter）" aria-label="发送">
+              <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="m21 3-7 18-3.7-7.3L3 10Z"/><path d="M10.3 13.7 21 3"/></svg>
+            </button>
+          </form>
+        </div>
       </div>
     </main>
   </section>
@@ -223,6 +244,10 @@
     <div class="dialog-head">
       <h2 id="account-title">账号与设备</h2>
       <button id="account-close">关闭</button>
+    </div>
+    <div class="account-options">
+      <div id="notify-tip" class="banner hidden">开启通知，切到后台时也能提醒新消息<button id="btn-notify" type="button">开启</button></div>
+      <div id="install-tip" class="banner hidden">添加到主屏幕，像 App 一样全屏使用<button id="btn-install" type="button">安装</button></div>
     </div>
     <p>我的公钥指纹</p>
     <code id="me-fp"></code>
