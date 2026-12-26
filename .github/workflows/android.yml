@@ -37,7 +37,8 @@ jobs:
       - name: Verify package and bundled frontend
         run: |
           apk=android/app/build/outputs/apk/debug/app-debug.apk
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"
+          python3 android/test_apk_info.py
+          python3 android/apk_info.py "$apk" --kind debug
           python3 android/check-assets.py "$apk"
           cp "$apk" qclb-chat-debug.apk
           sha256sum qclb-chat-debug.apk > qclb-chat-debug.apk.sha256
