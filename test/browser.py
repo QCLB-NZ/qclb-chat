@@ -10,6 +10,11 @@ import traceback
 from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
 from browser_recovery import test_recovery
+from browser_voice import test_voice
+from browser_timeline import test_timeline, test_search
+from browser_invites import test_invites
+from browser_moderation import test_moderation
+from browser_upload import test_upload
 
 root = Path(__file__).resolve().parents[1]
 password = 'example-test-only'
@@ -25,6 +30,68 @@ def send(page, text):
     expect(page.locator('#send-text')).to_have_value(text)
     page.click('#send-btn')
     expect(page.locator('.mine .bubble').last).to_contain_text(text)
+
+
+def react(page, emoji):
+    page.locator('.meta').last.get_by_text('回应', exact=True).click()
+    page.locator('#reaction-options').get_by_text(emoji, exact=True).click()
+    expect(page.locator('#reaction-dialog')).not_to_be_visible()
+
+
+def test_leave(owner, bob, carol):
+    contact(owner, 'Secret team')
+    contact(carol, 'Secret team')
+    if bob.locator('#btn-back').is_visible():
+        bob.click('#btn-back')
+    contact(bob, 'Secret team')
+    owner.click('#group-edit')
+    expect(owner.locator('#group-leave')).not_to_be_visible()
+    for member in (bob, carol):
+        expect(member.locator('#peer-name')).to_have_text('Secret team')
+        member.click('#group-edit')
+        expect(member.locator('#group-save')).not_to_be_visible()
+        member.once('dialog', lambda d: d.accept())
+        member.click('#group-leave')
+        expect(member.locator('#contacts')).not_to_contain_text('Secret team')
+        expect(member.locator('#messages')).to_be_empty()
+        if member is bob:
+            expect(owner.locator('#group-dialog')).not_to_be_visible()
+            expect(owner.locator('#peer-fp')).to_contain_text('2 位')
+            expect(carol.locator('#peer-fp')).to_contain_text('2 位')
+            send(owner, 'after voluntary leave')
+            expect(carol.locator('.bubble').last).to_have_text('after voluntary leave')
+    expect(owner.locator('#peer-fp')).to_contain_text('1 位')
+    expect(owner.locator('#peer-name')).to_have_text('Secret team')
+    expect(owner.locator('#send-btn')).to_be_disabled()
+    owner.click('#group-edit')
+    owner.check('#members input[value=bob]')
+    owner.click('#group-save')
+    contact(bob, 'Secret team')
+    expect(bob.locator('.bubble')).to_have_count(0)
+    send(bob, 'back again')
+    expect(owner.locator('.bubble').last).to_have_text('back again')
+    print('two member departures, owner-only group and fresh invitation OK', flush=True)
+
+
+def check_shell(page):
+    # Exercise the installed worker before checking the full cache, including lazy QR imports.
+    urls = page.evaluate('''async () => {
+        await Promise.all(['/api/config', '/sw.js', '/style.css?preview=1'].map(async path => {
+            const res = await fetch(path);
+            if (!res.ok) throw new Error('shell fixture unavailable');
+            await res.text();
+        }));
+        const versions = (await caches.keys()).filter(k => k.startsWith('qclb-shell-'));
+        if (versions.length !== 1) throw new Error('expected a single active shell');
+        const cache = await caches.open(versions[0]);
+        return (await cache.keys()).map(r => r.url.slice(location.origin.length));
+    }''')
+    public = root / 'public'
+    expected = {'/', '/index.html', '/style.css', '/manifest.webmanifest'}
+    expected.update('/' + f.relative_to(public).as_posix() for f in public.rglob('*.js')
+                    if f != public / 'sw.js')
+    expected.update(i['src'] for i in json.loads((public / 'manifest.webmanifest').read_text())['icons'])
+    assert set(urls) == expected, 'incomplete shell or non-static response in cache'
 
 
 def run(browser, url, data):
@@ -66,6 +133,11 @@ def run(browser, url, data):
     expect(b.locator('.badge')).to_have_text('1')
     contact(b, 'alice')
     expect(b.locator('.bubble')).to_have_text('private text')
+    b.set_viewport_size({'width':320, 'height':580})
+    assert b.evaluate('document.body.scrollWidth <= innerWidth')
+    for control in ['#peer-name','#verify','#find','#conversation-settings','#send-btn']:
+        expect(b.locator(control)).to_be_in_viewport()
+    b.set_viewport_size({'width':390, 'height':760})
     expect(a.locator('[data-sent]')).to_have_text('已读')
     a.click('#verify')
     b.click('#verify')
@@ -82,12 +154,28 @@ def run(browser, url, data):
     a.keyboard.press('Escape')
     b.click('#verify-close')
     print('QR mobile/desktop and self-code rejection OK', flush=True)
-    b.click('.meta button')
+    b.fill('#send-text', 'unsent draft')
+    with b.expect_request(lambda r: r.method == 'POST' and r.url == url + '/api/messages') as posted:
+        react(b, '👍')
+    assert all(needle not in posted.value.post_data for needle in ['👍', 'reaction', 'unsent draft'])
+    expect(a.locator('.reactions button')).to_have_text('👍 1')
+    expect(a.locator('.bubble')).to_have_count(1)
+    expect(a.locator('.badge')).to_have_count(0)
+    expect(b.locator('#send-text')).to_have_value('unsent draft')
+    react(b, '🎉')
+    expect(a.locator('.reactions button')).to_have_text('🎉 1')
+    react(b, '🎉')
+    expect(a.locator('.reactions button')).to_have_count(0)
+    expect(b.locator('.reactions button')).to_have_count(0)
+    print('encrypted reactions, replacement, removal and draft preservation OK', flush=True)
+    b.locator('.meta').last.get_by_text('回复').click()
     send(b, 'reply 🙂')
     expect(a.locator('blockquote')).to_contain_text('private text')
     a.click('#find')
     a.fill('#query', 'reply')
-    expect(a.locator('.bubble')).to_have_count(1)
+    expect(a.locator('#search-hits button')).to_have_count(1)
+    expect(a.locator('#search-hits mark')).to_have_text('reply')
+    expect(a.locator('#messages')).to_be_hidden()
     a.click('#find')
     # Stay online throughout. Retrying must reuse the identical encrypted request.
     attempts = []
@@ -104,6 +192,31 @@ def run(browser, url, data):
     assert len(attempts) == 2 and attempts[0] == attempts[1]
     a.unroute('**/api/messages', temporary_outage)
     expect(a.locator('[data-sent]').last).to_have_text('已读')
+    send(a, 'temporary message')
+    expect(b.locator('.bubble').last).to_have_text('temporary message')
+    b.locator('.meta').last.get_by_text('回复').click()
+    expect(b.locator('#draft-summary')).to_contain_text('temporary message')
+    b.context.set_offline(True)
+    a.once('dialog', lambda dialog: dialog.accept())
+    a.locator('[data-recall]').last.click()
+    expect(a.locator('.recalled')).to_contain_text('我撤回')
+    expect(a.locator('#messages')).not_to_contain_text('temporary message')
+    b.context.set_offline(False)
+    expect(b.locator('.recalled')).to_contain_text('alice撤回')
+    expect(b.locator('#draft')).not_to_be_visible()
+    expect(b.locator('#messages')).not_to_contain_text('temporary message')
+    print('direct recall, reconnect and draft quote cleanup OK', flush=True)
+    test_timeline(a, b, send)
+    test_search(a, b, send)
+    for page in (a, b):
+        page.click('#conversation-settings')
+        page.check('#pref-pin')
+        page.check('#pref-mute')
+        page.check('#pref-private')
+        page.click('#conversation-close')
+        assert page.evaluate('document.body.scrollWidth <= innerWidth')
+    expect(a.locator('#contacts li').first).to_contain_text('已隐藏预览')
+    expect(a.locator('#contacts')).not_to_contain_text('online retry')
     b.click('#btn-back')
     b.wait_for_selector('#contacts', state='visible')
     a.context.set_offline(True)
@@ -114,21 +227,54 @@ def run(browser, url, data):
 
     expect(a.locator('.pending')).to_have_count(0)
     expect(b.locator('.badge')).to_have_text('1')
+    expect(b.locator('.muted-count')).to_have_text('1')
+    expect(b.locator('#contacts')).not_to_contain_text('retry after offline')
     print('direct, mobile, drafts, read, quote, search, retry OK',flush=True)
+    # The unread count represents conversations. Hidden previews stay private in all filters.
+    b.click('[data-filter=unread]')
+    expect(b.locator('#unread-total')).to_have_text('1')
+    expect(b.locator('#contacts li')).to_have_count(1)
+    expect(b.locator('[data-thread=alice]')).to_contain_text('已隐藏预览')
+    expect(b.locator('[data-thread=alice] time')).to_have_count(1)
+    b.fill('#contact-filter', 'no_match')
+    expect(b.locator('#contacts-empty')).to_contain_text('没有匹配')
+    b.keyboard.press('Escape')
+    b.keyboard.press('ArrowDown')
+    expect(b.locator('[data-thread=alice]')).to_be_focused()
+    b.keyboard.press('Enter')
+    expect(b.locator('#peer-name')).to_have_text('alice')
+    expect(b.locator('#contacts-empty')).to_have_text('暂无未读消息')
+    b.fill('#send-text', 'filter draft')
+    b.keyboard.press('Control+k')
+    expect(b.locator('#contact-filter')).to_be_focused()
+    expect(b.locator('[data-filter=all]')).to_have_attribute('aria-pressed', 'true')
+    b.fill('#contact-filter', 'ALICE')
+    b.keyboard.press('Enter')
+    expect(b.locator('#send-text')).to_have_value('filter draft')
+    b.fill('#send-text', '')
+    b.click('#btn-back')
+    b.fill('#contact-filter', '')
+    b.click('[data-filter=groups]')
+    expect(b.locator('#contacts-empty')).to_have_text('还没有群聊')
     a.click('#create-group')
     a.fill('#group-title','Secret team')
     a.check('#members input[value=bob]')
     a.click('#group-save')
     expect(a.locator('#peer-name')).to_have_text('Secret team')
     send(a, 'before joining')
+    expect(a.locator('#contacts li').first).to_contain_text('bob')
+    expect(a.locator('#contacts li').first).to_contain_text('置顶')
+    expect(b.locator('#contacts li')).to_have_count(1)
+    expect(b.locator('#contacts [data-thread=alice]')).to_have_count(0)
+    b.click('[data-filter=all]')
     contact(b, 'Secret team')
     expect(b.locator('.bubble')).to_have_text('before joining')
-    a.click('#group-edit')
-    a.check('#members input[value=carol]')
-    a.click('#group-save')
-    expect(a.locator('#peer-fp')).to_contain_text('3 位')
-    contact(c,'Secret team')
+    print('unread filters, live group updates, mobile keyboard navigation and privacy OK', flush=True)
+    test_invites(a, b, c)
     expect(c.locator('.bubble')).to_have_count(0)
+    a.locator('.meta').first.get_by_text('回应').click()
+    expect(a.locator('#toast')).to_contain_text('新成员无法查看')
+    expect(a.locator('#reaction-dialog')).not_to_be_visible()
     a.context.set_offline(True)
     a.set_input_files('#file', {'name':'secret-photo.png','mimeType':'image/png','buffer':png})
     a.fill('#send-text', 'new group message')
@@ -145,6 +291,15 @@ def run(browser, url, data):
     assert b.evaluate('document.body.scrollWidth <= innerWidth')
     send(c,'reply to group')
     expect(b.locator('.bubble').last).to_have_text('reply to group')
+    expect(a.locator('.bubble').last).to_have_text('reply to group')
+    react(a, '👍')
+    react(b, '👍')
+    expect(c.locator('.reactions button')).to_have_text('👍 2')
+    c.locator('.reactions button').click()
+    expect(c.locator('#reaction-people')).to_contain_text('alice')
+    expect(c.locator('#reaction-people')).to_contain_text('bob')
+    c.click('#reaction-close')
+    assert b.evaluate('document.body.scrollWidth <= innerWidth')
     # Simulate a restart between encrypted upload and message commit.
     expired = []
     def expire_once(route):
@@ -160,9 +315,24 @@ def run(browser, url, data):
     with c.expect_download() as download:
         c.get_by_text('下载 · secret-doc.txt').click()
     assert download.value.path().read_bytes() == b'file content test'*16000
+    c.click('#find')
+    c.fill('#query', 'DOC.TXT')
+    expect(c.locator('#search-hits mark')).to_have_text('doc.txt')
+    c.click('#search-hits button')
+    expect(c.locator('#messages .located')).to_contain_text('保存 · secret-doc.txt')
     assert len(expired) == 1
     b.unroute('**/api/messages', expire_once)
     print('group, new member, encrypted image and file OK',flush=True)
+    test_voice(a, b, url)
+    a.once('dialog', lambda dialog: dialog.accept())
+    a.locator('[data-recall]').last.click()
+    for page in (a, b, c):
+        expect(page.locator('.recalled')).to_have_count(1)
+        expect(page.locator('#messages')).not_to_contain_text('voice caption')
+        expect(page.locator('.bubble audio')).to_have_count(0)
+    print('group recall and audio disposal OK', flush=True)
+    test_upload(b, c)
+    test_moderation(a, b, c)
     a.click('#group-edit')
     a.uncheck('#members input[value=bob]')
     a.click('#group-save')
@@ -177,11 +347,31 @@ def run(browser, url, data):
     expect(a.locator('#peer-fp')).to_contain_text('3 位')
     contact(b, 'Secret team')
     expect(b.locator('.bubble')).to_have_count(0)
+    b.click('#group-edit')
+    expect(b.locator('#members button')).to_have_count(0)
+    expect(b.locator('#group-policy')).to_be_empty()
+    b.click('#group-cancel')
     send(a, 'after rejoin')
     expect(b.locator('.bubble')).to_have_text('after rejoin')
     expect(a.locator('[data-sent]').last).to_have_text('2 人已读')
     expect(a.locator('[data-sent]').first).to_have_text('已发送')
+    assert a.evaluate("localStorage.getItem('qclb.drafts.v1.alice')") is None
+    a.click('#account-open')
+    a.click('#storage-open')
+    a.once('dialog', lambda dialog: dialog.accept())
+    a.click('#draft-toggle')
+    a.click('#storage-close')
+    a.fill('#send-text', 'group draft before key change')
+    expect(a.locator('#draft-state')).to_contain_text('已加密保存')
+    contact(a, 'carol')
+    a.set_input_files('#file', {'name':'draft-file.txt', 'mimeType':'text/plain', 'buffer':b'private file'})
+    a.fill('#send-text', 'saved locally only')
+    a.click('#account-open')
     a.click('#btn-logout')
+    expect(a.locator('#auth-view')).to_be_visible()
+    raw_drafts = a.evaluate("localStorage.getItem('qclb.drafts.v1.alice')")
+    assert len(json.loads(raw_drafts)['rows']) == 2
+    assert all(value not in raw_drafts for value in ('saved locally only', 'group draft', 'draft-file.txt'))
     # Simulate a previously pinned key differing from the current directory.
     a.evaluate("""() => {
         const known = JSON.parse(localStorage['qclb.known.alice']);
@@ -193,6 +383,23 @@ def run(browser, url, data):
     a.click('#auth-submit')
     contact(a,'Secret team')
     expect(a.locator('.bubble').last).to_have_text('after rejoin')
+    expect(a.locator('.reactions button')).to_have_text('👍 2')
+    expect(a.locator('#contacts li').first).to_contain_text('已隐藏预览')
+    expect(a.locator('#contacts li').first).to_contain_text('静音')
+    expect(a.locator('#send-text')).to_have_value('')
+    contact(a, 'carol')
+    expect(a.locator('#send-text')).to_have_value('saved locally only')
+    expect(a.locator('#draft')).to_be_hidden()
+    a.fill('#send-text', '')
+    assert a.evaluate("JSON.parse(localStorage['qclb.drafts.v1.alice']).rows.length") == 0
+    a.click('#account-open')
+    a.click('#storage-open')
+    a.once('dialog', lambda dialog: dialog.accept())
+    a.click('#draft-toggle')
+    a.click('#storage-close')
+    assert a.evaluate("localStorage.getItem('qclb.drafts.v1.alice')") is None
+    contact(a, 'Secret team')
+    print('opt-in encrypted draft restore, key binding and clear OK', flush=True)
     expect(a.locator('[data-sent]').first).to_have_text('已发送')
     expect(a.locator('.badge')).to_have_count(0)
     expect(a.locator('#send-btn')).to_be_disabled()
@@ -215,17 +422,15 @@ def run(browser, url, data):
     contact(a, 'Secret team')
     expect(a.locator('#send-btn')).to_be_enabled()
     print('QR explicit key confirmation OK')
-    assert a.evaluate('''async () => {
-        const versions = (await caches.keys()).filter(k => k.startsWith('qclb-shell-'));
-        if (versions.length !== 1) return false;
-        const cache = await caches.open(versions[0]);
-        const urls = (await cache.keys()).map(r => new URL(r.url).pathname);
-        return ['/app.js','/verify.js','/devices.js','/backup.js','/device-link.js','/vendor/jsQR.js','/vendor/qrcode.js'].every(u => urls.includes(u)) && !urls.some(u => u.startsWith('/api/'));
-    }''')
+    check_shell(a)
     assert a.evaluate("localStorage.getItem('qclb.cache.v1.alice')") is None
+    a.click('#account-open')
+    a.click('#storage-open')
     a.once('dialog', lambda dialog: dialog.accept())
     a.click('#cache-toggle')
+    a.click('#storage-close')
     with a.expect_download() as backup:
+        a.click('#account-open')
         a.click('#btn-export')
     original = backup.value.path().read_bytes()
     for _ in range(60):
@@ -234,6 +439,7 @@ def run(browser, url, data):
             break
         a.wait_for_timeout(100)
     assert raw and 'private text' not in raw and 'after rejoin' not in raw
+    a.click('#account-open')
     a.click('#btn-logout')
     a.context.set_offline(True)
     a.reload(wait_until='domcontentloaded')
@@ -263,9 +469,12 @@ def run(browser, url, data):
     expect(a.locator('#connection')).to_contain_text('已连接')
     contact(a, 'bob')
     expect(a.locator('.bubble').first).to_contain_text('private text')
+    a.click('#account-open')
+    a.click('#storage-open')
     for _ in range(2):
         a.once('dialog', lambda dialog: dialog.accept())
         a.click('#cache-toggle')
+    a.click('#storage-close')
     assert a.evaluate("localStorage.getItem('qclb.cache.v1.alice')") is None
     print('offline cache, clear, backup validation and restore OK')
     # Independent cookie/storage contexts for two devices of the same user.
@@ -276,6 +485,7 @@ def run(browser, url, data):
     mobile.on('pageerror', lambda e: errors.append(str(e)))
     mobile.goto(url)
     # Transfer to the empty device through the actual one-time QR, without changing keys.
+    a.click('#account-open')
     a.click('#devices-open')
     a.click('#link-open')
     a.fill('#link-password', 'wrong-password')
@@ -307,10 +517,16 @@ def run(browser, url, data):
     expect(mobile.locator('.bubble').last).to_have_text('after rejoin')
     mobile.click('#btn-back')
     contact(mobile, 'bob')
+    mobile.click('#conversation-settings')
+    expect(mobile.locator('#pref-private')).not_to_be_checked()
+    mobile.click('#conversation-close')
     expect(mobile.locator('.bubble').first).to_have_text('private text')
+    expect(mobile.locator('.recalled')).to_contain_text('我撤回')
+    expect(mobile.locator('#messages')).not_to_contain_text('temporary message')
     send(mobile, 'from my second login')
     contact(a, 'bob')
     expect(a.locator('.mine .bubble').last).to_have_text('from my second login')
+    a.click('#account-open')
     a.click('#devices-open')
     expect(a.locator('.device-current')).to_have_count(1)
     a.locator('#devices-list li').filter(has_text='Android').get_by_role('button', name='退出').click()
@@ -329,12 +545,17 @@ def run(browser, url, data):
     send(a, 'still signed in')
     second.close()
     print('two sessions, own messages and remote sign-out OK')
+    test_leave(a, b, c)
     assert not errors, errors
     for f in Path(data).rglob('*'):
         if f.is_file():
             raw = f.read_bytes()
-            for needle in [b'private text', b'Secret team', b'after removal', b'secret-doc', b'file content test', png]:
+            for needle in [b'private text', b'Secret team', b'after removal', b'secret-doc', b'file content test',
+                           b'voice caption', b'preserved while muted', b'unsent draft', b'literal [.*]', png]:
                 assert needle not in raw
+            # Check the short UTF-8 emoji in JSON. Four bytes can occur by chance in large binary uploads.
+            if f.name == 'db.json':
+                assert all(symbol.encode() not in raw for symbol in ('👍', '🎉', '表情回应'))
     print('removal, re-login, encrypted storage OK')
 
 
@@ -346,7 +567,10 @@ with tempfile.TemporaryDirectory() as data, sync_playwright() as pw:
         assert match, 'Local test server failed to start'
         # CI installs the matching Playwright browser. Use system Chromium only for local runs.
         binary = os.getenv('QCLB_TEST_CHROMIUM') or (None if os.getenv('CI') else shutil.which('chromium'))
-        browser = pw.chromium.launch(executable_path=binary)
+        # Use the full headless browser on both paths. The standalone headless shell
+        # does not have the same permission and fake capture behavior.
+        browser = pw.chromium.launch(executable_path=binary, channel=None if binary else 'chromium',
+                                     args=['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'])
         print(f'Chromium {browser.version}', flush=True)
         try:
             url = match[1].decode()

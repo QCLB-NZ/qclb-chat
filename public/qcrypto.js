@@ -181,24 +181,58 @@ export async function openGroup(base, me, m) {
   return JSON.parse(td.decode(bytes));
 }
 
+// Verify each departure against the exact remaining roster, then reconstruct
+// the original owner-authored title context. A departure cannot add or rename members.
+export async function openGroupProfile(getBase, me, g) {
+  const leaves = g.leaves ?? [];
+  if (!Array.isArray(leaves) || !Array.isArray(g.members) || g.members.length + leaves.length > 24 ||
+      !g.members.includes(me) || !g.members.includes(g.from)) throw new Error('群成员不匹配');
+  let members = g.members;
+  let version = g.version;
+  for (let i = leaves.length - 1; i >= 0; i--) {
+    const event = leaves[i];
+    if (event.version !== version || version <= 1 || members.includes(event.from)) throw new Error('退群版本不匹配');
+    const data = await openGroup(await getBase(event.from), me, {
+      group:g.group, version, members, from:event.from, box:event.box, iv:event.iv, ct:event.ct,
+    });
+    if (data.action !== 'leave') throw new Error('退群通知不匹配');
+    members = [...members, event.from].sort();
+    version--;
+  }
+  const profile = await openGroup(await getBase(g.from), me, {
+    group:g.group, version, members, from:g.from, box:g.box, iv:g.iv, ct:g.ct,
+  });
+  const admins = profile.admins === undefined ? [] : profile.admins;
+  if (!Array.isArray(admins) || admins.some((name, i) => !members.includes(name) ||
+      name === g.from || (i && name <= admins[i - 1]))) throw new Error('管理员资料无效');
+  const active = admins.filter(name => g.members.includes(name));
+  if (JSON.stringify(active) !== JSON.stringify(g.admins ?? [])) throw new Error('管理员名单与群主资料不符');
+  return { ...profile, admins:active };
+}
+
 // Local snapshots use their own HKDF context, distinct from chat messages.
-async function snapshotKey(identity, username, salt) {
+async function snapshotKey(identity, context, salt) {
   const base = await derivePairBase(identity.privateKey, identity.pubJwk);
-  const info = te.encode('qclb/local-cache/v1|' + username);
+  const info = te.encode(context);
   return { key: await msgKey(base, salt, info), info };
 }
-export async function sealSnapshot(identity, username, rows) {
+async function sealLocal(identity, context, rows) {
   const salt = randomBytes(16), iv = randomBytes(12);
-  const { key, info } = await snapshotKey(identity, username, salt);
+  const { key, info } = await snapshotKey(identity, context, salt);
   const ct = await subtle.encrypt({ name:'AES-GCM', iv, additionalData:info }, key,
     te.encode(JSON.stringify(rows)));
   return JSON.stringify({ v:1, salt:b64enc(salt), iv:b64enc(iv), ct:b64enc(ct) });
 }
-export async function openSnapshot(identity, username, raw) {
+async function openLocal(identity, context, raw) {
   const box = JSON.parse(raw);
   if (box.v !== 1) throw new Error('缓存版本不兼容');
-  const { key, info } = await snapshotKey(identity, username, b64dec(box.salt));
+  const { key, info } = await snapshotKey(identity, context, b64dec(box.salt));
   const data = await subtle.decrypt({ name:'AES-GCM', iv:b64dec(box.iv), additionalData:info },
     key, b64dec(box.ct));
   return JSON.parse(td.decode(data));
 }
+
+export const sealSnapshot = (id, user, rows) => sealLocal(id, 'qclb/local-cache/v1|' + user, rows);
+export const openSnapshot = (id, user, raw) => openLocal(id, 'qclb/local-cache/v1|' + user, raw);
+export const sealDraft = (id, user, peer, row) => sealLocal(id, 'qclb/local-draft/v1|' + user + '|' + peer, row);
+export const openDraft = (id, user, peer, raw) => openLocal(id, 'qclb/local-draft/v1|' + user + '|' + peer, raw);
