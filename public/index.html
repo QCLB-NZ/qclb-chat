@@ -118,6 +118,12 @@
     <p>我的公钥指纹</p>
     <code id="me-fp"></code>
     <p class="muted">换设备或清除浏览器数据前，请导出密钥备份并验证文件可用。</p>
+    <section id="alerts" hidden>
+      <h3>Android 后台提醒</h3>
+      <p id="alerts-state" role="status"></p>
+      <p class="muted">最长 6 小时。通知只显示有新动态，表情回应也可能触发。常驻连接会消耗电量，系统可能提前停止。</p>
+      <button id="alerts-toggle" type="button">开启后台提醒</button>
+    </section>
     <div class="me-actions">
       <button id="btn-export" type="button">导出密钥备份</button>
       <button id="backup-open" type="button">验证备份</button>

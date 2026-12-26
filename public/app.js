@@ -3,6 +3,7 @@
 import { identityCode, drawCode, readCode } from './verify.js';
 import { parseLink, unpackLink } from './device-link.js';
 import { initDevices } from './devices.js';
+import { androidAlerts } from './android-alerts.js';
 import { androidDocuments } from './android-documents.js';
 import { initVoice } from './voice.js';
 import { uploadChunks } from './upload.js';
@@ -15,6 +16,7 @@ import * as Q from './qcrypto.js';
 const $ = (id) => document.getElementById(id);
 const androidShell = /\bQCLBAndroid\/1\b/.test(navigator.userAgent);
 const documents = androidShell ? androidDocuments(window) : null;
+let reminders;
 const LS_ID = (u) => `qclb.identity.${u}`;   // 口令封装后的私钥
 const LS_KNOWN = (u) => `qclb.known.${u}`;   // TOFU：已信任的联系人公钥指纹
 const LS_BACKUP = (u) => `qclb.backup.${u}`; // 最近实际验证过的备份指纹
@@ -430,6 +432,7 @@ function toggleDrafts() {
   } catch { toast('浏览器存储不可用'); }
 }
 async function logout(expired = false) {
+  reminders?.stop();
   documents?.cancel();
   S.preferences.clear();
   for (const jobs of S.queue.values()) {
@@ -760,6 +763,7 @@ function updateConversationSettings() {
   try {
     const current = readPreferences(localStorage.getItem(preferenceKey(S.me)));
     S.preferences = savePreference(current, S.me, S.active, pref);
+    reminders?.update();
     renderContacts();
     if (pref.muted || pref.private) {
       S.swReg?.getNotifications?.({ tag:'qclb-' + S.active }).then(items => {
@@ -1448,6 +1452,13 @@ async function init() {
     $('auth-submit').disabled = true;
     return;
   }
+  if (androidShell) reminders = androidAlerts({
+    page:window, panel:$('alerts'), toggle:$('alerts-toggle'), status:$('alerts-state'),
+    preferences:() => S.preferences, signedIn:() => !!(S.token && S.me),
+    issue:() => api('POST', '/api/alerts', null, AbortSignal.timeout(15000)),
+    revoke:ticket => fetch('/api/alerts', { method:'DELETE', headers:{ Authorization:'Bearer ' + ticket },
+      signal:AbortSignal.timeout(10000), cache:'no-store' }).catch(() => {}),
+  });
   closeBackup = initBackupCheck({
     session:() => ({ token:S.token, username:S.me, fp:S.myFp }),
     verified:fp => {
