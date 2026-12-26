@@ -1,12 +1,13 @@
 {
   "name": "qclb-chat",
   "version": "0.1.0",
-  "description": "QCLB 端到端加密聊天 —— 服务器只存密文（M1 原型）",
+  "description": "QCLB 自建端到端加密单聊、群聊与附件服务",
   "type": "module",
   "private": true,
   "engines": { "node": ">=18" },
   "scripts": {
     "start": "node server.js",
-    "test": "node --test test/client.mjs test/android-documents.mjs test/android-alerts.mjs && node test/e2e.mjs"
+    "backup": "node tools/backup.mjs",
+    "test": "node --test test/backup.mjs test/client.mjs test/android-documents.mjs test/android-alerts.mjs && node test/e2e.mjs"
   }
 }

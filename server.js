@@ -3,6 +3,7 @@
 // 服务器职责：账号认证、公钥目录、密文存储与转发（长轮询）、离线缓存。
 // 服务器永远拿不到：消息明文、用户私钥、用户原始口令（客户端只发送 PBKDF2 派生出的认证值）。
 
+import { parentPort, workerData } from 'node:worker_threads';
 import { isDeepStrictEqual } from 'node:util';
 import http from 'node:http';
 import fs from 'node:fs';
@@ -1092,12 +1093,20 @@ function pruneInvitations() {
   try { expireInvites(); }
   catch (err) { console.error('过期群邀请清理失败', err); }
 }
-pruneInvitations();
-setInterval(pruneInvitations, 60_000).unref();
-runHousekeeping();
-setInterval(runHousekeeping, 3600_000).unref();
+if (parentPort && workerData?.checkUpgrade) {
+  // Only tools/backup.mjs launches this worker, on its verified scratch copy.
+  expireInvites();
+  housekeeping();
+  saveNow();
+  parentPort.postMessage('checked');
+} else {
+  pruneInvitations();
+  setInterval(pruneInvitations, 60_000).unref();
+  runHousekeeping();
+  setInterval(runHousekeeping, 3600_000).unref();
 
-server.listen(CFG.port, CFG.host, () => {
-  console.log(`[qclb-chat] listening on http://${CFG.host}:${server.address().port}  data=${CFG.dataDir}` +
-    (CFG.invite ? '  (注册需要邀请码)' : ''));
-});
+  server.listen(CFG.port, CFG.host, () => {
+    console.log(`[qclb-chat] listening on http://${CFG.host}:${server.address().port}  data=${CFG.dataDir}` +
+      (CFG.invite ? '  (注册需要邀请码)' : ''));
+  });
+}
