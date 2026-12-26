@@ -214,8 +214,13 @@ public class MainActivity extends Activity {
         finishPicker(accepted ? uri : null);
     }
 
-    // Returning null delegates API fetches to WebView. Instrumentation supplies an offline fixture.
+    DocumentWriter.Target documentTarget(Uri uri) {
+        if (!DocumentsContract.isDocumentUri(this, uri)) return null;
+        return () -> getContentResolver().openOutputStream(uri, "wt");
+    }
+
     AlertFeed alertFeed(String ticket) { return new AlertFeed(ticket); }
+    // Returning null delegates API fetches to WebView. Instrumentation supplies an offline fixture.
     WebResourceResponse apiResponse(WebResourceRequest request) { return null; }
 
     private static WebResourceResponse unavailable() {

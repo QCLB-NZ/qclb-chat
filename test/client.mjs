@@ -4,6 +4,7 @@ import { applyReaction, canReact, counts, makeReaction } from '../public/reactio
 import { draftKey, localDrafts } from '../public/drafts.js';
 import { generateIdentity, sealDraft, openDraft, openSnapshot } from '../public/qcrypto.js';
 import { uploadChunks } from '../public/upload.js';
+import { browserNotices } from '../public/notifications.js';
 import { preferenceKey, readPreferences, savePreference, notificationText } from '../public/preferences.js';
 
 test('per-account notification preferences hide sender names or suppress the notification', () => {
@@ -129,4 +130,83 @@ test('a resumed file sends only the remaining bytes and verifies each acknowledg
   await assert.rejects(uploadChunks({ ...options, request:async () => state }), /分片进度/);
   await assert.rejects(uploadChunks({ ...options, request:async () => ({ ...state, busy:true }) }),
     err => err.code === 'UPLOAD_BUSY');
+});
+
+function notificationTab(reg, client) {
+  const opened = [];
+  const queue = browserNotices({
+    registration:() => reg, visible:() => false, identifyWindow:async () => client,
+    open:name => { opened.push(name); return true; },
+  });
+  function click(route, source = reg.active) {
+    let result;
+    queue.receive({ source, data:{ type:'qclb-open-notice', route },
+      ports:[{ postMessage:ok => { result = ok; } }] });
+    return result;
+  }
+  return { ...queue, opened, click };
+}
+function notificationRegistration() {
+  const items = new Map();
+  return {
+    items, active:{},
+    async getNotifications({ tag }) { return [...items.values()].filter(n => n.tag === tag); },
+    async showNotification(_, info) {
+      const { tag } = info;
+      const item = { ...info, close() { if (items.get(tag) === this) items.delete(tag); } };
+      items.set(tag, item);
+    },
+  };
+}
+
+test('notification routes are tab-local, single-use and replaced by the newest unread message', async () => {
+  const reg = notificationRegistration();
+  const first = notificationTab(reg, 'tab1'), second = notificationTab(reg, 'tab2');
+  await first.show('bob', 1, 'hidden', true);
+  await second.show('bob', 1, 'hidden', true);
+  const [one, two] = reg.items.values();
+  assert.notEqual(one.tag, two.tag);
+  assert.equal(JSON.stringify(one).includes('bob'), false);
+  await first.show('bob', 3, 'hidden', true);
+  const latest = reg.items.get(one.tag);
+  assert.notEqual(one.data.route, latest.data.route);
+  assert.equal(first.click(one.data.route), false);
+  assert.equal(first.click(latest.data.route, {}), undefined);
+  assert.equal(second.click(latest.data.route), false);
+  first.recall('bob', 1);
+  first.sync({ bob:{ alice:2 } }, 'alice', new Map());
+  assert.equal(first.click(latest.data.route), true);
+  assert.equal(first.click(latest.data.route), false);
+  assert.deepEqual(first.opened, ['bob']);
+  assert.deepEqual(second.opened, []);
+  second.clear();
+  await Promise.resolve();
+  assert.equal(reg.items.size, 0);
+  assert.equal(second.click(two.data.route), false);
+});
+
+test('late OS notifications are closed on logout without touching a different login', async () => {
+  const reg = notificationRegistration();
+  const tab = notificationTab(reg, 'shared-window');
+  let release, started;
+  const waiting = new Promise(resolve => { started = resolve; });
+  const paused = new Promise(resolve => { release = resolve; });
+  const show = reg.showNotification;
+  let old;
+  reg.showNotification = async (title, info) => {
+    if (!old) { old = info; started(); await paused; }
+    return show(title, info);
+  };
+  const pending = tab.show('bob', 10, 'bob', false);
+  await waiting;
+  tab.clear();
+  await tab.show('bob', 11, 'hidden', true);
+  release();
+  await pending;
+  assert.equal(reg.items.size, 1);
+  assert.equal(tab.click(old.data.route), false);
+  assert.equal([...reg.items.values()][0].body, 'hidden');
+  tab.sync({}, 'carol', new Map([['bob', { muted:true }]]));
+  await Promise.resolve();
+  assert.equal(reg.items.size, 0);
 });

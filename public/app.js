@@ -17,6 +17,7 @@ import { initVoice } from './voice.js';
 import { uploadChunks } from './upload.js';
 import { attachmentLimit, regularLimit, uploadParts, validParts } from './file-parts.js';
 import { fileTransfers, fileSize } from './file-transfer.js';
+import { browserNotices } from './notifications.js';
 import { preferenceKey, readPreferences, savePreference, notificationText } from './preferences.js';
 import { draftKey, localDrafts } from './drafts.js';
 import { reactionText, emojis, canReact, makeReaction, applyReaction, counts } from './reactions.js';
@@ -459,6 +460,7 @@ function toggleDrafts() {
 }
 async function logout(expired = false) {
   liveChat.reset();
+  notices.clear();
   reminders?.stop();
   documents?.cancel();
   S.preferences.clear();
@@ -526,17 +528,20 @@ function refreshBanners() {
   $('install-tip').classList.toggle('hidden', !S.installPrompt);
 }
 
-// 新消息系统通知：只显示发送者，不显示明文（锁屏可见）
-function notifyIncoming(from) {
-  const body = notificationText(from, S.preferences.get(from));
-  if (!body) return;
-  if (!S.swReg || !('Notification' in window) || Notification.permission !== 'granted') return;
-  if (!document.hidden) return; // 前台时只用未读红点
-  S.swReg.showNotification('QCLB 加密聊天', {
-    body,
-    tag: 'qclb-' + from, renotify: true, icon: '/icon-192.png', badge: '/icon-192.png',
-    data: { peer: from }, vibrate: [120, 60, 120],
-  }).catch(() => {});
+const notices = browserNotices({
+  registration:() => S.swReg,
+  visible:() => !document.hidden,
+  open(name) {
+    if (!S.me || !S.token || !(S.users.has(name) || S.groups.has(name))) return false;
+    openConv(name);
+    return true;
+  },
+});
+function notifyIncoming(from, id) {
+  if (!('Notification' in window) || Notification.permission !== 'granted' ||
+      (S.reads[from]?.[S.me] || 0) >= id) return;
+  const pref = S.preferences.get(from);
+  notices.show(from, id, notificationText(from, pref), pref?.private);
 }
 
 const saveKnown = () => localStorage.setItem(LS_KNOWN(S.me), JSON.stringify(S.known));
@@ -643,6 +648,7 @@ async function syncState(r, token, gen) {
     }
     if (next && (next.joined?.[S.me] ?? 1) === (previous.joined?.[S.me] ?? 1)) continue;
     if (S.active === name) closeConv();
+    notices.dismiss(name);
     for (const job of S.queue.get(name) || []) abandon(job);
     S.msgs.delete(name); S.drafts.delete(name); S.queue.delete(name);
     draftStore.forget(name);
@@ -670,6 +676,7 @@ async function syncState(r, token, gen) {
   }
   S.directory = r.directory;
   S.reads = r.reads;
+  notices.sync(S.reads, S.me, S.preferences);
   timeline.refresh();
   S.revision = r.revision;
   if (S.active) {
@@ -729,7 +736,7 @@ async function receive(m, initial, token, gen) {
   if (!current(token) || gen !== S.pollGen || S.seen.has(m.id)) return;
   remember(name, item);
   if (mine && m.clientId) clearPending(name, m.clientId);
-  if (!mine && !initial && !item.reaction) notifyIncoming(name);
+  if (!mine && !initial && !item.reaction && !item.bad) notifyIncoming(name, item.id);
 }
 
 async function pollLoop() {
@@ -796,6 +803,7 @@ function markRead() {
     if (!current(token)) return;
     const read = S.reads[name] ??= {};
     read[S.me] = Math.max(last.id, read[S.me] || 0);
+    notices.dismiss(name, read[S.me]);
     S.reading.delete(name); renderContacts(); timeline.refresh(); markRead();
   }).catch(() => { if (current(token)) S.reading.delete(name); });
 }
@@ -825,11 +833,7 @@ function updateConversationSettings() {
     S.preferences = savePreference(current, S.me, S.active, pref);
     reminders?.update();
     renderContacts();
-    if (pref.muted || pref.private) {
-      S.swReg?.getNotifications?.({ tag:'qclb-' + S.active }).then(items => {
-        for (const item of items) item.close();
-      }).catch(() => {});
-    }
+    notices.sync(S.reads, S.me, S.preferences);
   } catch {
     loadConversationSettings();
     toast('会话设置未保存，请检查本机空间');
@@ -989,6 +993,7 @@ function drawReactions(row, m) {
 }
 function applyRecall(name, event) {
   const { recalledId:id, from, ts, clientId } = event;
+  notices.recall(name, id);
   const list = S.msgs.get(name);
   const index = list?.findIndex(m => m.id === id) ?? -1;
   if (index >= 0 && list[index].recalled) return;
@@ -1128,8 +1133,8 @@ function appendMessage(m, scroll) {
   else if (scroll) timeline.refresh();
 }
 
-const transfers = fileTransfers({ token:() => S.token, expired:() => logout(true), toast, android:androidShell });
-const maxFileSize = () => androidShell ? regularLimit : attachmentLimit(S.config);
+const transfers = fileTransfers({ token:() => S.token, expired:() => logout(true), toast, documents });
+const maxFileSize = () => attachmentLimit(S.config);
 const urls = new Map();
 function releaseMedia(root, id) {
   transfers.clear(id);
@@ -1643,6 +1648,8 @@ async function init() {
   window.addEventListener('storage', event => {
     if (!S.me || event.key !== preferenceKey(S.me)) return;
     S.preferences = readPreferences(event.newValue);
+    notices.sync(S.reads, S.me, S.preferences);
+    reminders?.update();
     renderContacts();
     if ($('conversation-dialog').open) loadConversationSettings();
   });
@@ -1713,7 +1720,7 @@ async function init() {
       for (const job of queue) if (job.retryOnline) transmit(job);
     }
   });
-  window.addEventListener('pagehide', () => transfers.clear());
+  window.addEventListener('pagehide', () => { transfers.clear(); notices.clear(); });
   window.addEventListener('offline', () => connection('已离线 · 可稍后重试', true));
   $('send-form').addEventListener('submit', onSend);
   $('send-text').addEventListener('keydown', (e) => {
@@ -1730,9 +1737,8 @@ async function init() {
   if (!androidShell && 'serviceWorker' in navigator) {
     try {
       S.swReg = await navigator.serviceWorker.register('/sw.js');
-      navigator.serviceWorker.addEventListener('message', (e) => {
-        if (e.data?.type === 'open-peer' && e.data.peer && (S.users.has(e.data.peer) || S.groups.has(e.data.peer))) openConv(e.data.peer);
-      });
+      navigator.serviceWorker.addEventListener('message', notices.receive);
+      if (S.me) refreshBanners();
     } catch { /* 非 HTTPS 时会失败，不影响聊天 */ }
   }
 }

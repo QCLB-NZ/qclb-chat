@@ -4,7 +4,7 @@ export const fileSize = bytes => (bytes / 1048576).toFixed(1) + ' MiB';
 
 // Limit this tab to one large download or one recently verified blob. Release
 // either on a conversation change, recall, logout or a new download.
-export function fileTransfers({ token, expired, toast, android }) {
+export function fileTransfers({ token, expired, toast, documents }) {
   let current;
   function clear(message) {
     if (current && (message === undefined || current.id === message)) current.reset();
@@ -39,10 +39,6 @@ export function fileTransfers({ token, expired, toast, android }) {
       meter.hidden = true;
     }
     idle();
-    if (android) {
-      button.hidden = true;
-      describe('请用新版网页下载');
-    }
     async function begin() {
       if (current?.busy) return toast('请先完成或取消当前下载');
       clear();
@@ -75,8 +71,29 @@ export function fileTransfers({ token, expired, toast, android }) {
             { signal, headers:{ Authorization:'Bearer ' + session }, cache:'no-store' }),
         });
         if (!valid()) return reset();
-        task.busy = false;
         meter.hidden = true;
+        if (documents) {
+          task.saving = true;
+          button.textContent = '取消保存';
+          describe('请选择保存位置');
+          const saved = await documents.save(blob, a.name, valid, {
+            signal:ctrl.signal,
+            progress(done, total) {
+              if (!valid()) return;
+              meter.hidden = false;
+              meter.value = done;
+              describe('已写入 ' + Math.floor(done * 100 / total) + '%');
+            },
+          });
+          if (!valid()) return reset();
+          reset();
+          if (saved) {
+            describe('文件已保存');
+            button.textContent = '重新下载';
+          }
+          return;
+        }
+        task.busy = false;
         url = URL.createObjectURL(blob);
         describe('校验完成');
         button.textContent = '重新保存';
@@ -94,7 +111,8 @@ export function fileTransfers({ token, expired, toast, android }) {
         reset();
         if (error.status === 401) return expired();
         button.textContent = '重新下载';
-        status.textContent = error.status === 404 ? '附件已过期或无权访问' :
+        status.textContent = task.saving ? '保存未完成，请检查目标位置' :
+          error.status === 404 ? '附件已过期或无权访问' :
           error.name === 'OperationError' ? '分块校验失败，已停止下载' : '下载未完成，请重试';
       }
     }

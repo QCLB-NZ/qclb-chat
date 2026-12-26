@@ -19,6 +19,9 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
 
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.util.Scanner;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -34,6 +37,26 @@ public final class WebViewSmoke extends Instrumentation {
         final ArrayBlockingQueue<String> tags = new ArrayBlockingQueue<>(4);
         final CountDownLatch released = new CountDownLatch(1);
         volatile int polls;
+        private static final Uri DESTINATION = Uri.parse("content://fixture.documents/document/large");
+        volatile boolean saveFile;
+        volatile int savedBytes;
+        volatile boolean closed;
+
+        @Override DocumentWriter.Target documentTarget(Uri uri) {
+            if (!DESTINATION.equals(uri)) return null;
+            return () -> new OutputStream() {
+                @Override public void write(int b) throws IOException { throw new IOException(); }
+                @Override public void write(byte[] data, int offset, int length) throws IOException {
+                    if (closed || length > 48 * 1024) throw new IOException();
+                    int start = savedBytes;
+                    for (int i = 0; i < length; i++) {
+                        if (data[offset + i] != (byte) ((start + i) % 251)) throw new IOException();
+                    }
+                    savedBytes += length;
+                }
+                @Override public void close() { closed = true; }
+            };
+        }
 
         @Override AlertFeed alertFeed(String ticket) {
             return new AlertFeed(ticket) {
@@ -56,7 +79,10 @@ public final class WebViewSmoke extends Instrumentation {
         @Override public void startActivityForResult(Intent intent, int request) {
             if (request != DocumentSaver.CREATE_DOCUMENT) throw new AssertionError("Unexpected activity");
             destinations.add(intent);
-            findViewById(android.R.id.content).post(() -> onActivityResult(request, RESULT_CANCELED, null));
+            findViewById(android.R.id.content).post(() -> {
+                if (saveFile) onActivityResult(request, RESULT_OK, new Intent().setData(DESTINATION));
+                else onActivityResult(request, RESULT_CANCELED, null);
+            });
         }
     }
 
@@ -133,7 +159,27 @@ public final class WebViewSmoke extends Instrumentation {
         js("document.getElementById('account-close').click()");
     }
 
-    private void exercise() throws InterruptedException {
+    private void testLargeFile() throws InterruptedException, IOException {
+        try (Scanner script = new Scanner(getContext().getAssets().open("large-file.js"), "UTF-8")) {
+            js(script.useDelimiter("\\A").next());
+        }
+        expect("!!window.fixtureFailed || !!document.querySelector('[data-thread=bob]')", "large file poll");
+        check(!"true".equals(js("!!window.fixtureFailed")), "large file setup");
+        js("document.querySelector('[data-thread=bob]').click()");
+        expect("!!document.querySelector('.file-transfer button')", "encrypted file received");
+        screen.saveFile = true;
+        js("document.querySelector('.file-transfer button').click()");
+        Intent save = screen.destinations.poll(20, TimeUnit.SECONDS);
+        check(save != null && Intent.ACTION_CREATE_DOCUMENT.equals(save.getAction())
+                && "application/octet-stream".equals(save.getType())
+                && "verified.bin".equals(save.getStringExtra(Intent.EXTRA_TITLE)), "large file chooser");
+        expect("document.querySelector('.file-transfer').textContent.includes('文件已保存')", "large file save");
+        check(screen.closed && screen.savedBytes == 8 * 1024 * 1024 + 123, "large file contents");
+        js("document.getElementById('btn-back').click()");
+        expect("!document.getElementById('chat-view').classList.contains('in-conv')", "back to inbox");
+    }
+
+    private void exercise() throws InterruptedException, IOException {
         Intent intent = new Intent(getTargetContext(), MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         screen = (OfflineActivity) startActivitySync(intent);
         runOnMainSync(() -> view = (WebView) ((ViewGroup) screen.findViewById(android.R.id.content)).getChildAt(0));
@@ -153,7 +199,7 @@ public final class WebViewSmoke extends Instrumentation {
                 + "window.fetch = async (path, init) => {"
                 + "if (path === '/api/alerts') return new Response(JSON.stringify({ticket:'a1.'+'n'.repeat(43),"
                 + "tagKey:'KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio='}));"
-                + "if (path === '/api/register') pubKey = JSON.parse(init.body).pubKey;"
+                + "if (path === '/api/register') pubKey = window.fixturePublicKey = JSON.parse(init.body).pubKey;"
                 + "if (path.startsWith('/api/messages')) return new Promise(() => {});"
                 + "return new Response(JSON.stringify({user:{pubKey},token:'local-fixture'})); };"
                 + "document.getElementById('f-username').value = 'androidtest';"
@@ -173,6 +219,7 @@ public final class WebViewSmoke extends Instrumentation {
             waitForIdleSync();
         }
         testAlerts();
+        testLargeFile();
         Audio mixed = new Audio(true), single = new Audio(false);
         runOnMainSync(() -> {
             view.getWebChromeClient().onPermissionRequest(mixed);
