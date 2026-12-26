@@ -11,6 +11,7 @@ import * as Q from '../public/qcrypto.js';
 import { testUploads } from './uploads.mjs';
 import { testAlerts, alertClient } from './alerts.mjs';
 import { testModeration } from './moderation.mjs';
+import { testInvites } from './invites.mjs';
 import { testLeave } from './leave.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -338,6 +339,7 @@ try {
   await testAlerts({ api, check, alice, bob, carol, keys, dir, readDb:() => fs.readFileSync(dbFile, 'utf8') });
   await testModeration({ api, check, alice, bob, carol, keys, dir, sync, tmp,
     restart:async () => { await stop(); await start(); } });
+  const inviteRevoked = await testInvites({ api, check, alice, bob, carol, keys, dir, sync, tmp, dbFile, start, stop });
   const alerts = alertClient(api);
 
   console.log('\n[会话] 多端登录、持久化和远程退出');
@@ -462,6 +464,7 @@ try {
   check('换钥需要正确口令', r.status === 401);
   r = await api('PUT', '/api/keys', { auth: bob.auth, pubKey: newId.pubJwk }, bob.token);
   check('身份换钥后停止当前设备的提醒授权', (await alerts.poll(beforeKey)).status === 401);
+  check('现有成员换钥后取消未处理邀请', await inviteRevoked());
   check('bob 换钥成功', r.status === 200);
   check('换钥后清理当前设备签发的旧码',
     !(await relay('/status', { id:bobLink.request.id }, bob.token)).data.active);
