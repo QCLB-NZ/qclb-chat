@@ -1,0 +1,193 @@
+package com.qclb.chat;
+
+import android.app.Activity;
+import android.app.Instrumentation;
+import android.app.Notification;
+import android.app.NotificationManager;
+import android.service.notification.StatusBarNotification;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import org.json.JSONException;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.SystemClock;
+import android.view.ViewGroup;
+import android.webkit.PermissionRequest;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebView;
+
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.TimeUnit;
+
+/** Exercise the real packaged modules and native callbacks without credentials or a live server. */
+public final class WebViewSmoke extends Instrumentation {
+    private OfflineActivity screen;
+    private WebView view;
+
+    public static final class OfflineActivity extends MainActivity {
+        final ArrayBlockingQueue<Intent> destinations = new ArrayBlockingQueue<>(4);
+
+        final ArrayBlockingQueue<String> tags = new ArrayBlockingQueue<>(4);
+        final CountDownLatch released = new CountDownLatch(1);
+        volatile int polls;
+
+        @Override AlertFeed alertFeed(String ticket) {
+            return new AlertFeed(ticket) {
+                @Override List<String> poll() throws JSONException {
+                    int id = ++polls;
+                    try {
+                        String tag = tags.take();
+                        return parse("{\"events\":[{\"id\":" + id + ",\"tag\":\"" + tag + "\"}]}");
+                    } catch (InterruptedException done) { return java.util.Collections.emptyList(); }
+                }
+                @Override void revoke() { released.countDown(); }
+            };
+        }
+
+        @Override WebResourceResponse apiResponse(WebResourceRequest request) {
+            return new WebResourceResponse("application/json", "UTF-8",
+                    new ByteArrayInputStream("{}".getBytes(StandardCharsets.UTF_8)));
+        }
+
+        @Override public void startActivityForResult(Intent intent, int request) {
+            if (request != DocumentSaver.CREATE_DOCUMENT) throw new AssertionError("Unexpected activity");
+            destinations.add(intent);
+            findViewById(android.R.id.content).post(() -> onActivityResult(request, RESULT_CANCELED, null));
+        }
+    }
+
+    @Override public Activity newActivity(ClassLoader loader, String name, Intent intent) {
+        if (!MainActivity.class.getName().equals(name)) throw new AssertionError("Unexpected launch");
+        return new OfflineActivity();
+    }
+
+    @Override public void onCreate(Bundle args) {
+        super.onCreate(args);
+        start();
+    }
+
+    private static void check(boolean ok, String stage) {
+        if (!ok) throw new AssertionError(stage);
+    }
+
+    private String js(String expression) throws InterruptedException {
+        ArrayBlockingQueue<String> result = new ArrayBlockingQueue<>(1);
+        runOnMainSync(() -> view.evaluateJavascript(expression, v -> result.offer(v == null ? "" : v)));
+        return result.poll(5, TimeUnit.SECONDS);
+    }
+
+    private void expect(String expression, String stage) throws InterruptedException {
+        long limit = SystemClock.elapsedRealtime() + 30000;
+        while (SystemClock.elapsedRealtime() < limit) {
+            if ("true".equals(js(expression))) return;
+            SystemClock.sleep(150);
+        }
+        throw new AssertionError(stage);
+    }
+
+    private static final class Audio extends PermissionRequest {
+        final boolean extra;
+        boolean granted;
+        boolean denied;
+        Audio(boolean extra) { this.extra = extra; }
+        @Override public Uri getOrigin() { return Uri.parse(ShellPolicy.ORIGIN); }
+        @Override public String[] getResources() {
+            return extra ? new String[]{RESOURCE_AUDIO_CAPTURE, RESOURCE_VIDEO_CAPTURE}
+                    : new String[]{RESOURCE_AUDIO_CAPTURE};
+        }
+        @Override public void grant(String[] resources) {
+            granted = resources.length == 1 && RESOURCE_AUDIO_CAPTURE.equals(resources[0]);
+        }
+        @Override public void deny() { denied = true; }
+    }
+
+    private Notification event() {
+        for (StatusBarNotification notice : screen.getSystemService(NotificationManager.class).getActiveNotifications()) {
+            if ("qclb-activity".equals(notice.getNotification().getChannelId())) return notice.getNotification();
+        }
+        return null;
+    }
+
+    private void testAlerts() throws InterruptedException {
+        js("document.getElementById('account-open').click();document.getElementById('alerts-toggle').click()");
+        expect("document.getElementById('alerts-state').textContent.includes('已开启')", "notification start");
+        runOnMainSync(() -> AlertService.visible(screen, false));
+        screen.tags.add("BqYgTsq5a8c72-DGoLG5pIuE5nkDCOeO-UUYdI-patE");
+        long limit = SystemClock.elapsedRealtime() + 6000;
+        while (screen.polls < 2 && SystemClock.elapsedRealtime() < limit) SystemClock.sleep(80);
+        waitForIdleSync();
+        check(screen.polls >= 2 && event() == null, "mute tag");
+        screen.tags.add("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        limit = SystemClock.elapsedRealtime() + 6000;
+        while (event() == null && SystemClock.elapsedRealtime() < limit) SystemClock.sleep(80);
+        Notification alert = event();
+        check(alert != null && "有新的加密动态".contentEquals(alert.extras.getCharSequence(Notification.EXTRA_TEXT)),
+                "private notification");
+        runOnMainSync(() -> AlertService.visible(screen, true));
+        js("document.getElementById('alerts-toggle').click()");
+        check(screen.released.await(5, TimeUnit.SECONDS), "notification stop");
+        js("document.getElementById('account-close').click()");
+    }
+
+    private void exercise() throws InterruptedException {
+        Intent intent = new Intent(getTargetContext(), MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        screen = (OfflineActivity) startActivitySync(intent);
+        runOnMainSync(() -> view = (WebView) ((ViewGroup) screen.findViewById(android.R.id.content)).getChildAt(0));
+        expect("document.readyState === 'complete' && !!document.querySelector('#verify-photo')?.hidden"
+                + " && navigator.userAgent.includes('QCLBAndroid/') && !!crypto.subtle", "bundled startup");
+        expect("(() => { document.querySelector('#tab-register').click();"
+                + "return !document.querySelector('#f-password2').closest('.reg-only').classList.contains('hidden');"
+                + "})()", "registration view");
+        // The only account in this test exists in this WebView, until the emulator is discarded.
+        js("(() => { localStorage.clear(); let pubKey;"
+                + "localStorage['qclb.preferences.v1.androidtest'] = JSON.stringify([{name:'bob', muted:true}]);"
+                + "window.fetch = async (path, init) => {"
+                + "if (path === '/api/alerts') return new Response(JSON.stringify({ticket:'a1.'+'n'.repeat(43),"
+                + "tagKey:'KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio='}));"
+                + "if (path === '/api/register') pubKey = JSON.parse(init.body).pubKey;"
+                + "if (path.startsWith('/api/messages')) return new Promise(() => {});"
+                + "return new Response(JSON.stringify({user:{pubKey},token:'local-fixture'})); };"
+                + "document.getElementById('f-username').value = 'androidtest';"
+                + "for (const id of ['f-password','f-password2']) document.getElementById(id).value = 'emulator-only';"
+                + "document.getElementById('auth-submit').click(); return true; })()");
+        expect("document.querySelector('#me-name').textContent === 'androidtest'", "local WebCrypto login");
+        // Opening the system save dialog twice verifies that cancellation releases the port.
+        for (int i = 0; i < 2; i++) {
+            js("document.getElementById('account-open').click();document.getElementById('btn-export').click()");
+            Intent save = screen.destinations.poll(8, TimeUnit.SECONDS);
+            check(save != null && Intent.ACTION_CREATE_DOCUMENT.equals(save.getAction())
+                    && "application/json".equals(save.getType())
+                    && "qclb-key-androidtest.json".equals(save.getStringExtra(Intent.EXTRA_TITLE)), "backup chooser " + i);
+            expect("!document.querySelector('#account-dialog').open", "closed account dialog");
+            waitForIdleSync();
+        }
+        testAlerts();
+        Audio mixed = new Audio(true), single = new Audio(false);
+        runOnMainSync(() -> {
+            view.getWebChromeClient().onPermissionRequest(mixed);
+            view.getWebChromeClient().onPermissionRequest(single);
+        });
+        check(mixed.denied && !mixed.granted && single.granted && !single.denied, "audio permission");
+        js("document.getElementById('account-open').click();document.getElementById('btn-logout').click()");
+        expect("!document.querySelector('#auth-view').classList.contains('hidden')", "logout");
+    }
+
+    @Override public void onStart() {
+        Bundle report = new Bundle();
+        int result = Activity.RESULT_CANCELED;
+        try {
+            exercise();
+            report.putString("qclb", "OK");
+            result = Activity.RESULT_OK;
+        } catch (Throwable failure) {
+            report.putString("qclb", failure instanceof AssertionError ? failure.getMessage() : failure.getClass().getName());
+        } finally {
+            if (screen != null) runOnMainSync(screen::finish);
+            finish(result, report);
+        }
+    }
+}

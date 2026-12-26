@@ -1,0 +1,51 @@
+name: Android APK
+
+on:
+  pull_request:
+    paths:
+      - 'android/**'
+      - 'public/**'
+      - '.github/workflows/android.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  assemble:
+    name: Build and verify debug APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+          cache-read-only: true
+      - name: Test and assemble
+        run: gradle -p android --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
+      - name: Verify package and bundled frontend
+        run: |
+          apk=android/app/build/outputs/apk/debug/app-debug.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"
+          python3 android/check-assets.py "$apk"
+          cp "$apk" qclb-chat-debug.apk
+          sha256sum qclb-chat-debug.apk > qclb-chat-debug.apk.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qclb-chat-debug
+          path: |
+            qclb-chat-debug.apk
+            qclb-chat-debug.apk.sha256
+          if-no-files-found: error
+          retention-days: 7
