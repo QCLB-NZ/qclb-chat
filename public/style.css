@@ -180,6 +180,16 @@ form#auth-form button { width: 100%; padding: 8px; margin-top: 4px; }
 dialog { border:none; border-radius:16px; padding:20px; width:min(420px,94vw); color:inherit; }
 dialog::backdrop { background:#12264366; }
 dialog h2 { margin-top:0; font-size:19px; }
+#invites-open { margin:8px 14px 0; padding:8px 12px; text-align:left; background:#edf4ff; color:#195abf; border:none; border-radius:10px; }
+#invites-list { list-style:none; padding:0; margin:0; max-height:54dvh; overflow:auto; }
+#invites-list li { border-top:1px solid #d8dee4; padding:12px 0; overflow-wrap:anywhere; }
+#invites-list p { margin:4px 0; }
+#invites-list small { color:#5b6d84; }
+#invites-list li div { display:flex; gap:8px; margin-top:10px; }
+#invites-error:empty { display:none; }
+#invites-error { color:#a34427; }
+#group-invite-tip { font-size:13px; }
+#members .invite-action { color:#175dc3; }
 #members { overflow:auto; max-height:42dvh; }
 #members [data-member] { display:flex; gap:5px; align-items:center; padding:5px 0; border-bottom:1px solid #eaeef2; }
 #members label { display:flex; align-items:center; flex:1; gap:7px; min-width:0; padding:8px 0; overflow-wrap:anywhere; }

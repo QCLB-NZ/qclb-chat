@@ -11,6 +11,7 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
 from browser_recovery import test_recovery
 from browser_voice import test_voice
+from browser_invites import test_invites
 from browser_moderation import test_moderation
 from browser_upload import test_upload
 
@@ -264,11 +265,7 @@ def run(browser, url, data):
     contact(b, 'Secret team')
     expect(b.locator('.bubble')).to_have_text('before joining')
     print('unread filters, live group updates, mobile keyboard navigation and privacy OK', flush=True)
-    a.click('#group-edit')
-    a.check('#members input[value=carol]')
-    a.click('#group-save')
-    expect(a.locator('#peer-fp')).to_contain_text('3 位')
-    contact(c,'Secret team')
+    test_invites(a, b, c)
     expect(c.locator('.bubble')).to_have_count(0)
     a.locator('.meta').first.get_by_text('回应').click()
     expect(a.locator('#toast')).to_contain_text('新成员无法查看')

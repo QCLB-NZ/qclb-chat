@@ -1,10 +1,10 @@
 // Membership and roles are staged for the owner's next encrypted profile.
 // Mutes apply separately to the current, already published roster.
-export function groupMembers({ list, group, names, me, enabled, onMute }) {
+export function groupMembers({ list, group, names, me, enabled, onMute, onInvite }) {
   const owner = group?.from || me;
   const editor = me === owner;
   const controls = [];
-  let live = group;
+  let live = group, pending;
   list.replaceChildren();
   for (const name of names) {
     const member = !group ? name === me : group.members.includes(name);
@@ -26,7 +26,14 @@ export function groupMembers({ list, group, names, me, enabled, onMute }) {
     muted.className = 'muted-member';
     row.append(label, muted);
 
-    let role, mute;
+    let role, mute, invite;
+    if (onInvite && !member) {
+      invite = document.createElement('button');
+      invite.type = 'button';
+      invite.className = 'invite-action';
+      invite.onclick = () => onInvite(name);
+      row.append(invite);
+    }
     if (enabled && editor && name !== owner) {
       role = document.createElement('button');
       role.type = 'button';
@@ -53,6 +60,11 @@ export function groupMembers({ list, group, names, me, enabled, onMute }) {
     }
     function selected() { return box.checked && role?.getAttribute('aria-pressed') === 'true'; }
     function refresh() {
+      if (invite) {
+        invite.hidden = box.checked;
+        invite.disabled = !!pending || live.members.length >= 24;
+        invite.textContent = pending?.to === name ? '已邀请' : '邀请';
+      }
       const silenced = !!live?.muted?.includes(name);
       if (role) {
         role.hidden = !box.checked;
@@ -73,6 +85,10 @@ export function groupMembers({ list, group, names, me, enabled, onMute }) {
   return {
     members:() => controls.filter(c => c.box.checked).map(c => c.name).sort(),
     admins:() => controls.filter(c => c.selected()).map(c => c.name).sort(),
+    invitations(item) {
+      pending = item;
+      for (const entry of controls) entry.refresh();
+    },
     sync(next) {
       live = next;
       for (const item of controls) item.refresh();

@@ -2,6 +2,8 @@
 // 渲染一律使用 textContent，不使用 innerHTML，防止 XSS 窃取内存中的私钥。
 import { identityCode, drawCode, readCode } from './verify.js';
 import { parseLink, unpackLink } from './device-link.js';
+import { createInvitation } from './invitations.js';
+import { initGroupInbox } from './group-inbox.js';
 import { groupMembers } from './group-members.js';
 import { initContacts } from './contacts.js';
 import { initDevices } from './devices.js';
@@ -18,7 +20,7 @@ import * as Q from './qcrypto.js';
 const $ = (id) => document.getElementById(id);
 const androidShell = /\bQCLBAndroid\/1\b/.test(navigator.userAgent);
 const documents = androidShell ? androidDocuments(window) : null;
-let reminders;
+let reminders, inbox;
 const LS_ID = (u) => `qclb.identity.${u}`;   // 口令封装后的私钥
 const LS_KNOWN = (u) => `qclb.known.${u}`;   // TOFU：已信任的联系人公钥指纹
 const LS_BACKUP = (u) => `qclb.backup.${u}`; // 最近实际验证过的备份指纹
@@ -452,6 +454,7 @@ async function logout(expired = false) {
   const token = S.token;
   S.pollGen++; S.pollAbort?.abort();
   S.token = null;
+  inbox.sync([]);
   if (token && !expired) {
     fetch('/api/logout', { method: 'POST', headers: { Authorization: 'Bearer ' + token } }).catch(() => {});
   }
@@ -618,6 +621,8 @@ async function syncState(r, token, gen) {
     if (editing?.group === name) $('group-dialog').close();
   }
   S.groups = groups;
+  inbox.sync(r.invitations || []);
+  if (editing && $('group-dialog').open) memberControls?.invitations(inbox.outgoing(editing.group));
   if (!S.revision) {
     const stored = await draftStore.restore();
     if (!current(token) || gen !== S.pollGen) return;
@@ -1312,6 +1317,33 @@ async function setGroupMute(group, member, muted) {
   }
   if (current(token)) pollLoop();
 }
+let sendingInvite = false;
+async function inviteMember(name) {
+  const g = editing, token = S.token;
+  if (sendingInvite || !g || g.from !== S.me || g.invalid) return;
+  if ($('group-title').value.trim() !== g.title ||
+      JSON.stringify(memberControls.members()) !== JSON.stringify(g.members) ||
+      JSON.stringify(memberControls.admins()) !== JSON.stringify(g.admins || [])) {
+    $('group-error').textContent = '请先保存或取消当前群资料改动，再邀请成员。';
+    return;
+  }
+  if (!confirm('邀请 ' + name + ' 加入「' + g.title + '」？对方可查看群名，接受后才能加入。')) return;
+  sendingInvite = true;
+  $('group-error').textContent = '正在发送加密邀请…';
+  try {
+    const keys = checkedKeys([...g.members, name]);
+    const proposal = await createInvitation(g, name, getBase, keys);
+    check(token);
+    await api('POST', '/api/groups/invites', proposal, AbortSignal.timeout(15000));
+    if (!current(token)) return;
+    if (editing === g) $('group-error').textContent = '已邀请 ' + name + '，可在会话列表的「群邀请」中撤回。';
+  } catch (err) {
+    if (current(token) && editing === g) $('group-error').textContent = err.message;
+  } finally {
+    sendingInvite = false;
+    if (current(token)) pollLoop();
+  }
+}
 function groupDialog(g) {
   editing = g;
   const editable = !g || g.from === S.me;
@@ -1326,8 +1358,11 @@ function groupDialog(g) {
     '管理员可以禁言普通成员。任免需保存，禁言和解禁立即生效。' :
     enabled && g?.admins?.includes(S.me) && !g.invalid ? '你是管理员，可立即禁言或解禁普通成员。' : '';
   if (g?.invalid && editable) $('group-policy').textContent = '群资料无法验证，请重新确认群名、成员及管理员。';
+  const invite = S.config.groupInvites && g && !g.invalid && editable;
+  $('group-invite-tip').hidden = !invite;
   memberControls = groupMembers({ list:$('members'), group:g, names:S.users.keys(), me:S.me,
-    enabled, onMute:setGroupMute });
+    enabled, onMute:setGroupMute, onInvite:invite ? inviteMember : null });
+  if (invite) memberControls.invitations(inbox.outgoing(g.group));
   $('group-dialog').showModal();
 }
 async function leaveGroup() {
@@ -1471,6 +1506,13 @@ async function init() {
     $('auth-submit').disabled = true;
     return;
   }
+  inbox = initGroupInbox({ api, title, checkedKeys, getBase, account:() => ({ token:S.token, me:S.me }),
+    refresh(group) {
+      if (group && S.groups.has(group)) openConv(group);
+      else if (group) S.nextGroup = group;
+      pollLoop();
+    },
+  });
   if (androidShell) reminders = androidAlerts({
     page:window, panel:$('alerts'), toggle:$('alerts-toggle'), status:$('alerts-state'),
     preferences:() => S.preferences, signedIn:() => !!(S.token && S.me),
