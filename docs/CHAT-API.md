@@ -37,6 +37,25 @@
 - POST /api/read 传入 {id}，成功返回 {ok:true}。只能标记自己能访问的他人消息，位置只前进。reads 按对方用户名或群 ID 索引，再按读者索引。已读代表读到该位置，不证明逐条解密。
 - 群消息只返回自己的 box。发送方还收到原始 recipients。统计时排除自己、未收件人、已退出成员、joined 版本晚于消息版本者。退出后清除对应群回执。
 
+## 需确认的群邀请
+
+`GET /api/config` 的 `groupInvites` 为 true 时支持。已有群主直接添加成员的流程仍可用。每个群同时只能有一个待确认邀请，有效期 24 小时。
+
+1. 群主用下一群版本和新增一名受邀者后的有序名单封装群资料，保留原群名和管理员。另用群主和受邀人的单聊通道加密说明，正文标记为 `qclb/group-invitation/v1`，附加的 `invite` 内含 id、group、version、size 和 title。实现见 `public/invitations.js`。
+2. `POST /api/groups/invites` 提交 `{group, id, version, to, note, keys, iv, ct, boxes}`。id 为随机 UUID，note 是单聊封装的加密说明，keys 和 boxes 须覆盖新名单。返回 `{id, expiresAt}`。原样重试保留原到期时间。
+3. 增量同步中携带的 `invitations` 只返回与本人有关的待处理邀请。双方收到 group、id、from、to、version 和 expiresAt，受邀者另收到 note。受邀者接受前无法通过该邀请获取完整成员名单、群的密钥封装、历史消息或回执。
+4. `POST /api/groups/invites/resolve` 提交 `{group, id, action}`。受邀者使用 `accept` 或 `decline`，群主可用 `cancel`。接受时再次核对群主、群版本和全体成员公钥，保留最新禁言设置。写盘成功后，新群资料和入群版本生效，旧邀请同时消失。多设备并发仅一次成功。
+5. 群资料更新、成员退出、相关账号换钥时取消待处理邀请。失效、过期或无权访问返回 404。过期记录立即停止展示和接受，启动时及每分钟清理。服务端可见邀请双方、群标识、到期时间、候选名单和密文大小。
+
+## 管理员和禁言
+
+`GET /api/config` 的 `groupModeration` 为 true 时支持以下功能。
+
+- 群主在 `PUT /api/groups` 顶层和加密的群资料里均提交 `admins`。使用相同的、按账号升序排列的去重数组，只允许普通成员。退出时移除对应角色，客户端按退群记录过滤群主原始名单后再核对当前名单。旧群默认空数组。已有管理员的群拒绝省略此字段的旧版编辑，避免无意撤权。
+- `PUT /api/groups/mute` 提交 `{group, version, moderationVersion, member, muted}`。群主和管理员可对普通成员设置布尔值，不能禁言群主、管理员或非成员。管理员不能更改群名、增删成员或任命其他管理员。成功返回最新 `moderationVersion`。成员或管控版本过期返回 409，须同步后重新选择。
+- 群同步记录包含管理员数组 `admins`、禁言成员数组 `muted` 和独立的 `moderationVersion`，旧记录分别默认为空、空和 0。禁言变化不改变收件人或密钥上下文。禁言持续到解除、被禁言成员离开或被提升为管理员。管理员退出本身不会解除对其他人的禁言。
+- 服务端拒绝被禁言成员新发的群消息，返回 HTTP 403 和 `GROUP_MUTED`。文字、附件和加密回应统一处理，读取、回执、主动退出、限时撤回和已成功消息的原样重试不受影响。服务器可见管理员和禁言状态，禁言仅是服务端执行的发言规则。
+
 ## 群和消息
 
 - PUT /api/groups 提交 group（g: 加 UUID）、version（从 1 逐次递增）、按用户名升序去重的 members（含群主）、keys、iv、ct、boxes。仅创建者能修改。返回 group 和 version。joined 由服务端维护，记录各成员本次加入版本。
