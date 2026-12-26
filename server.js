@@ -279,14 +279,84 @@ fs.mkdirSync(fileDir, { recursive: true });
 const uploads = new Map();
 const uploadTTL = 3600_000;
 const fileLimit = 8 * 1024 * 1024 + 16;
+const chunkSize = 512 * 1024;
 const filePath = id => path.join(fileDir, id);
+function uploadError(code, message) {
+  return Object.assign(new HttpError(409, message), { code });
+}
+function checkUpload(username, size) {
+  if (!Number.isSafeInteger(size) || size < 16 || size > fileLimit)
+    throw new HttpError(413, '附件最大 8 MiB');
+  if (limited('files:' + username, 30, uploadTTL)) throw new HttpError(429, '上传过于频繁');
+}
+const progress = (id, u) => ({ id, offset:u.offset, size:u.size, chunkSize, busy:!!u.busy });
+function activeUpload(req, url) {
+  const { username } = authUser(req);
+  const id = url.searchParams.get('id'), u = uploads.get(id);
+  if (!u?.clientId || u.username !== username || Date.now() - u.at >= uploadTTL)
+    throw uploadError('UPLOAD_EXPIRED', '附件不可用，请重新上传');
+  if (u.busy) throw uploadError('UPLOAD_BUSY', '附件正在写入');
+  return { id, u };
+}
 const attachmentRoutes = {
+  // A repeated start after a lost response returns the committed byte offset.
+  // The client keeps the original ciphertext for this clientId across retries.
+  'POST /api/files/upload': async req => {
+    const { clientId, size } = await readJson(req);
+    const { username } = authUser(req);
+    if (typeof clientId !== 'string' || !filePattern.test(clientId)) throw new HttpError(400, '消息编号无效');
+    for (const [id, u] of uploads) {
+      if (u.clientId !== clientId || u.username !== username || Date.now() - u.at >= uploadTTL) continue;
+      if (!fs.existsSync(filePath(id))) { uploads.delete(id); continue; }
+      if (size !== u.size) throw new HttpError(409, '附件大小已变化');
+      return progress(id, u);
+    }
+    checkUpload(username, size);
+    const id = crypto.randomUUID();
+    fs.writeFileSync(filePath(id), '', { flag:'wx' });
+    const u = { username, clientId, size, offset:0, at:Date.now() };
+    uploads.set(id, u);
+    return progress(id, u);
+  },
+  'PUT /api/files/upload': async (req, res, url) => {
+    const { id, u } = activeUpload(req, url);
+    if (url.searchParams.get('offset') !== String(u.offset) || u.offset === u.size)
+      throw uploadError('UPLOAD_OFFSET', '请重新确认上传进度');
+    const length = Math.min(chunkSize, u.size - u.offset);
+    if (Number(req.headers['content-length']) !== length) throw new HttpError(400, '分片大小不正确');
+    u.busy = true;
+    try {
+      const handle = await fs.promises.open(filePath(id), 'r+');
+      let written = 0;
+      try {
+        for await (const part of req) {
+          if (written + part.length > length) throw new HttpError(400, '分片过长');
+          let pos = 0;
+          while (pos < part.length) {
+            const { bytesWritten } = await handle.write(part, pos, part.length - pos, u.offset + written);
+            if (!bytesWritten) throw new HttpError(500, '附件写入失败');
+            pos += bytesWritten;
+            written += bytesWritten;
+          }
+        }
+      } finally { await handle.close(); }
+      // A partial or interrupted write is overwritten from the last committed offset.
+      if (written !== length) throw new HttpError(400, '分片不完整');
+      authUser(req);
+      u.offset += written;
+    } finally { u.busy = false; }
+    return progress(id, u);
+  },
+  'DELETE /api/files/upload': async (req, res, url) => {
+    const { id } = activeUpload(req, url);
+    fs.rmSync(filePath(id), { force:true });
+    uploads.delete(id);
+    return { ok:true };
+  },
   'POST /api/files': async (req) => {
     const { username } = authUser(req);
     const length = Number(req.headers['content-length']);
-    if (!Number.isInteger(length) || length < 16 || length > fileLimit)
-      throw new HttpError(413, '附件最大 8 MiB');
-    if (limited('files:' + username, 30, 3600_000)) throw new HttpError(429, '上传过于频繁');
+    checkUpload(username, length);
     const id = crypto.randomUUID();
     const handle = await fs.promises.open(filePath(id), 'wx');
     let complete = false;
@@ -443,7 +513,7 @@ const sessionRoutes = {
 const routes = {
   'GET /api/health': async () => ({ ok: true, time: Date.now() }),
 
-  'GET /api/config': async () => ({ inviteRequired: !!CFG.invite, retentionDays: CFG.retentionDays }),
+  'GET /api/config': async () => ({ inviteRequired: !!CFG.invite, retentionDays: CFG.retentionDays, chunkSize }),
 
   'POST /api/register': async (req) => {
     const ip = clientIp(req);
@@ -626,10 +696,11 @@ const routes = {
     if (file !== undefined) {
       const upload = uploads.get(file);
       if (upload?.username !== from || Date.now() - upload.at >= uploadTTL || !fs.existsSync(filePath(file))) {
-        const err = new HttpError(409, '附件已过期，请重新发送');
-        err.code = 'UPLOAD_EXPIRED';
-        throw err;
+        throw uploadError('UPLOAD_EXPIRED', '附件已过期，请重新发送');
       }
+      if (upload.clientId && (upload.clientId !== clientId || upload.busy || upload.offset !== upload.size ||
+          fs.statSync(filePath(file)).size !== upload.size))
+        throw uploadError('UPLOAD_INCOMPLETE', '请完成当前消息的附件上传');
     }
     const m = { id: db.nextId++, from, ts: Date.now(), ...payload, clientId, file };
     db.messages.push(m);
@@ -735,7 +806,7 @@ function housekeeping() {
   }
   const linked = new Set(db.messages.map(m => m.file).filter(Boolean));
   for (const id of fs.readdirSync(fileDir)) {
-    if (!filePattern.test(id) || linked.has(id)) continue;
+    if (!filePattern.test(id) || linked.has(id) || uploads.get(id)?.busy) continue;
     try {
       const at = uploads.get(id)?.at ?? fs.statSync(filePath(id)).mtimeMs;
       if (expired.has(id) || at <= now - uploadTTL) {

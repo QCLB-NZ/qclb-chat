@@ -51,6 +51,17 @@
 
 ## 附件
 
+### 断点续传
+
+GET /api/config 返回 `chunkSize` 表示支持分片上传，当前每片 512 KiB。先在本机一次性加密完整文件，传输时仅切分密文字节。服务器重启会清除未绑定上传状态，客户端可用同一份密文重新初始化。
+
+1. POST /api/files/upload 传 `{clientId, size}`，size 为总密文字节数，范围 16 到 8388624。首次申请和恢复均返回 `{id,offset,size,chunkSize,busy}`。同一账号与 clientId 在一小时有效期内复用上传。新建与普通上传共享频率限制。
+2. PUT /api/files/upload?id=上传编号&offset=已确认字节数 发送二进制密文。长度为剩余字节和 chunkSize 的较小值。成功返回更新后的进度。仅完整写入的分片推进 offset。连接中断或响应丢失时，重复第一步查询进度，继续使用原密文，避免混合不同的加密结果。
+3. `UPLOAD_BUSY` 表示当前片正在写入，`UPLOAD_OFFSET` 表示进度已变化，`UPLOAD_EXPIRED` 表示任务不可用。以上均为 HTTP 409。只有全部上传完成且 clientId 一致才可绑定消息，否则返回 409 和 `UPLOAD_INCOMPLETE`。
+4. 原账号可用 DELETE /api/files/upload?id=上传编号 放弃未绑定上传。已绑定的附件走消息访问、撤回和保留期清理流程。
+
+### 普通上传与下载
+
 1. POST /api/files 上传二进制密文，Content-Length 为 16 至 8388624 字节。成功返回 {id}。超限返回 413。
 2. 将 id 放入消息的 file 字段，文件元数据放在加密正文。仅原上传者可绑定一次。未绑定上传一小时失效，重启也会失效。收到 409 且 code 为 UPLOAD_EXPIRED 可重新加密上传一次。网络超时先按原请求重试，避免重复提交。
 3. GET /api/files?message=消息编号 下载密文。无权、过期或缺失均返回 404。成员重新加入后只可拉取本次入群起的内容，已下载副本无法撤销。

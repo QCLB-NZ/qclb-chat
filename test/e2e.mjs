@@ -8,6 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prepareLink, parseLink, unpackLink } from '../public/device-link.js';
 import * as Q from '../public/qcrypto.js';
+import { testUploads } from './uploads.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qclb-test-'));
@@ -329,6 +330,7 @@ try {
   await stop();
   await start();
   check('撤回和重启不回退之前已读的位置', (await sync(alice)).reads.bob.bob === directId);
+  await testUploads({ api, check, alice, bob, keys, base:BASE, pair:aBase, receiver:bBase, attachmentPath });
 
   console.log('\n[会话] 多端登录、持久化和远程退出');
   async function signIn(client) {
