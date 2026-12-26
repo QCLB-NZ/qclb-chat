@@ -29,6 +29,7 @@ import java.util.Map;
 public final class MainActivity extends Activity {
     private static final int PICK_FILE = 501;
     private ValueCallback<Uri[]> picker;
+    private DocumentSaver saver;
     private WebView web;
     private static final String CSP = "default-src 'none'; script-src 'self'; style-src 'self'; "
             + "img-src 'self' data: blob:; media-src blob:; connect-src 'self'; worker-src 'none'; "
@@ -39,6 +40,7 @@ public final class MainActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         web = new WebView(this);
+        saver = new DocumentSaver(this, web);
         WebSettings settings = web.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
@@ -71,6 +73,14 @@ public final class MainActivity extends Activity {
             }
         });
         web.setWebViewClient(new WebViewClient() {
+            @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap icon) {
+                saver.disconnect();
+            }
+
+            @Override public void onPageFinished(WebView view, String url) {
+                if (ShellPolicy.HOME.equals(url)) saver.connect();
+            }
+
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 return true; // Never navigate the application window to a remote document.
             }
@@ -117,6 +127,10 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == DocumentSaver.CREATE_DOCUMENT) {
+            saver.selected(result, data);
+            return;
+        }
         if (request != PICK_FILE || picker == null) return;
         Uri uri = result == RESULT_OK && data != null && data.getClipData() == null ? data.getData() : null;
         boolean accepted = false;
@@ -151,6 +165,7 @@ public final class MainActivity extends Activity {
     @Override protected void onResume() { super.onResume(); web.onResume(); }
     @Override protected void onDestroy() {
         finishPicker(null);
+        saver.disconnect();
         web.stopLoading();
         web.destroy();
         web = null;

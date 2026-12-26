@@ -3,6 +3,7 @@
 import { identityCode, drawCode, readCode } from './verify.js';
 import { parseLink, unpackLink } from './device-link.js';
 import { initDevices } from './devices.js';
+import { androidDocuments } from './android-documents.js';
 import { initVoice } from './voice.js';
 import { uploadChunks } from './upload.js';
 import { preferenceKey, readPreferences, savePreference, notificationText } from './preferences.js';
@@ -13,6 +14,7 @@ import * as Q from './qcrypto.js';
 
 const $ = (id) => document.getElementById(id);
 const androidShell = /\bQCLBAndroid\/1\b/.test(navigator.userAgent);
+const documents = androidShell ? androidDocuments(window) : null;
 const LS_ID = (u) => `qclb.identity.${u}`;   // 口令封装后的私钥
 const LS_KNOWN = (u) => `qclb.known.${u}`;   // TOFU：已信任的联系人公钥指纹
 const LS_BACKUP = (u) => `qclb.backup.${u}`; // 最近实际验证过的备份指纹
@@ -428,6 +430,7 @@ function toggleDrafts() {
   } catch { toast('浏览器存储不可用'); }
 }
 async function logout(expired = false) {
+  documents?.cancel();
   S.preferences.clear();
   for (const jobs of S.queue.values()) {
     for (const job of jobs) { clearTimeout(job.retryTimer); job.uploadAbort?.abort(); }
@@ -1074,7 +1077,8 @@ function addAttachment(b, m) {
       if (!r.ok) throw new Error();
       const data = await Q.openBytes(a, await r.arrayBuffer(), fileContext(m.from,m.clientId));
       if (!current(token) || !b.isConnected) return;
-      const url = URL.createObjectURL(new Blob([data], { type: preview || audio ? a.type : 'application/octet-stream' }));
+      const blob = new Blob([data], { type: preview || audio ? a.type : 'application/octet-stream' });
+      const url = URL.createObjectURL(blob);
       urls.set(m.id, url);
       if (preview) {
         const img = document.createElement('img');
@@ -1091,6 +1095,7 @@ function addAttachment(b, m) {
         b.insertBefore(player, btn);
       }
       const save = () => {
+        if (documents) return saveDocument(blob, a.name, () => current(token) && b.isConnected && !m.recalled);
         const link = document.createElement('a');
         link.download = a.name; link.href = url; link.click();
       };
@@ -1408,6 +1413,15 @@ function trustCurrentPeer() {
   renderConvHead(); renderContacts();
 }
 
+async function saveDocument(blob, name, valid, backup = false) {
+  try {
+    if (await documents.save(blob, name, valid) && valid())
+      toast(backup ? '已保存，请点「验证备份」核对文件和口令。' : '文件已保存');
+  } catch (error) {
+    if (valid()) toast(error.message);
+  }
+}
+
 function onExport() {
   let raw;
   try {
@@ -1416,7 +1430,10 @@ function onExport() {
       throw new Error();
     raw = JSON.stringify(blob);
   } catch { return toast('本机密钥缺失或已变更，无法导出当前身份'); }
-  const url = URL.createObjectURL(new Blob([raw], { type: 'application/json' }));
+  const blob = new Blob([raw], { type: 'application/json' });
+  const token = S.token;
+  if (documents) return saveDocument(blob, `qclb-key-${S.me}.json`, () => current(token), true);
+  const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url; a.download = `qclb-key-${S.me}.json`;
   document.body.append(a); a.click(); a.remove();
