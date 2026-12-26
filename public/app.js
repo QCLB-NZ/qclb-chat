@@ -572,7 +572,9 @@ async function syncState(r, token, gen) {
   const groups = new Map();
   for (const g of r.groups) {
     const prev = S.groups.get(g.group);
-    if (prev?.version === g.version && r.directory === S.directory) {
+    if (prev?.version === g.version && r.directory === S.directory &&
+        prev.moderationVersion === g.moderationVersion &&
+        JSON.stringify(prev.admins) === JSON.stringify(g.admins)) {
       groups.set(g.group, prev);
       continue;
     }

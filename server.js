@@ -286,6 +286,16 @@ function groupCipher(body, members) {
 function groupId(id) {
   return typeof id === 'string' && /^g:[a-f0-9-]{36}$/.test(id);
 }
+// Admins are appointed in an owner-authored group profile. Muting is a
+// separate server-side posting rule and never changes message recipients.
+function groupPolicy(old, owner, members, admins) {
+  if (!Array.isArray(admins) || admins.length >= members.length ||
+      admins.some((name,i) => !members.includes(name) || name === owner || (i && name <= admins[i-1])))
+    throw new HttpError(400, '管理员须是不同的普通群成员，并按账号排序');
+  const muted = (old?.muted || []).filter(name => members.includes(name) && !admins.includes(name));
+  return { admins, muted, moderationVersion:old?.moderationVersion || 0 };
+}
+
 const filePattern = /^[a-f0-9-]{36}$/;
 const fileDir = path.join(CFG.dataDir, 'attachments');
 fs.mkdirSync(fileDir, { recursive: true });
@@ -612,7 +622,7 @@ const sessionRoutes = {
 const routes = {
   'GET /api/health': async () => ({ ok: true, time: Date.now() }),
 
-  'GET /api/config': async () => ({ inviteRequired: !!CFG.invite, retentionDays: CFG.retentionDays, chunkSize, groupLeave:true }),
+  'GET /api/config': async () => ({ inviteRequired: !!CFG.invite, retentionDays: CFG.retentionDays, chunkSize, groupLeave:true, groupModeration:true }),
 
   'POST /api/register': async (req) => {
     const ip = clientIp(req);
@@ -706,11 +716,14 @@ const routes = {
     const old = db.groups[group];
     if (old && old.from !== username) throw new HttpError(403, '仅群主可以修改成员');
     if (version !== (old?.version || 0) + 1) throw new HttpError(409, '群资料已更新，请重新打开');
+    if (body.admins === undefined && old?.admins?.length)
+      throw new HttpError(409, '请使用支持管理员的客户端编辑此群');
+    const policy = groupPolicy(old, username, members, body.admins === undefined ? [] : body.admins);
     if (limited('groups:' + username, 20, 60000)) throw new HttpError(429, '操作过于频繁');
     // Older databases lack join versions. Their original boxes still gate access.
     const joined = Object.fromEntries(members.map(name => [name,
       old?.members.includes(name) ? old.joined?.[name] ?? 1 : version]));
-    const updated = { group, members, joined, version, from: username, ...groupCipher(body, members) };
+    const updated = { group, members, joined, version, from:username, ...policy, ...groupCipher(body, members) };
     const positions = { ...db.reads[group] };
     for (const name of Object.keys(positions)) if (!members.includes(name)) delete positions[name];
     const reads = { ...db.reads };
@@ -719,6 +732,29 @@ const routes = {
     saveNow({ ...db, groups: { ...db.groups, [group]: updated }, reads });
     changed(new Set([...members, ...(old?.members || [])]));
     return { group, version };
+  },
+
+  'PUT /api/groups/mute': async req => {
+    const { group, version, moderationVersion, member, muted } = await readJson(req);
+    const { username } = authUser(req);
+    const old = groupId(group) && db.groups[group];
+    if (!old || !old.members.includes(username)) throw new HttpError(404, '群聊不存在');
+    if (old.from !== username && !old.admins?.includes(username))
+      throw new HttpError(403, '仅群主和管理员可以操作');
+    if (version !== old.version || moderationVersion !== (old.moderationVersion || 0))
+      throw new HttpError(409, '群权限已变化，请刷新后重试');
+    if (typeof muted !== 'boolean' || !old.members.includes(member)) throw new HttpError(400, '无效的群成员或操作');
+    if (member === old.from || old.admins?.includes(member))
+      throw new HttpError(403, '只能对普通成员设置禁言');
+    if (limited('mute:' + username, 60, 60000)) throw new HttpError(429, '操作过于频繁');
+    const list = new Set(old.muted);
+    if (muted === list.has(member)) return { moderationVersion };
+    if (muted) list.add(member);
+    else list.delete(member);
+    const updated = { ...old, muted:[...list].sort(), moderationVersion:moderationVersion + 1 };
+    saveNow({ ...db, groups:{ ...db.groups, [group]:updated } });
+    changed(old.members);
+    return { moderationVersion:updated.moderationVersion };
   },
 
   'POST /api/groups/leave': async req => {
@@ -737,7 +773,8 @@ const routes = {
     const leaves = (old.leaves || []).map(entry => ({ ...entry, boxes:withoutUser(entry.boxes) }));
     leaves.push(leave);
     const joined = Object.fromEntries(members.map(name => [name, old.joined?.[name] ?? 1]));
-    const updated = { ...old, version, members, joined, boxes:withoutUser(old.boxes), leaves };
+    const policy = groupPolicy(old, old.from, members, (old.admins || []).filter(name => name !== username));
+    const updated = { ...old, version, members, joined, ...policy, boxes:withoutUser(old.boxes), leaves };
     const positions = { ...db.reads[group] };
     delete positions[username];
     const reads = { ...db.reads };
@@ -814,6 +851,7 @@ const routes = {
     if (group !== undefined) {
       const g = groupId(group) && db.groups[group];
       if (!g || !g.members.includes(from)) throw new HttpError(403, '不在该群中');
+      if (g.muted?.includes(from)) throw Object.assign(new HttpError(403, '你已被本群禁言'), { code:'GROUP_MUTED' });
       if (!clientId || version !== g.version) throw new HttpError(409, '群成员已更新，请重新发送');
       if (g.members.length < 2) throw new HttpError(409, '请先添加群成员');
       payload = { group, version, ...groupCipher(body, g.members) };

@@ -10,6 +10,7 @@ import { prepareLink, parseLink, unpackLink } from '../public/device-link.js';
 import * as Q from '../public/qcrypto.js';
 import { testUploads } from './uploads.mjs';
 import { testAlerts, alertClient } from './alerts.mjs';
+import { testModeration } from './moderation.mjs';
 import { testLeave } from './leave.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -335,6 +336,8 @@ try {
   await testUploads({ api, check, alice, bob, keys, base:BASE, pair:aBase, receiver:bBase, attachmentPath });
   await testLeave({ api, check, alice, bob, carol, keys, dir, sync });
   await testAlerts({ api, check, alice, bob, carol, keys, dir, readDb:() => fs.readFileSync(dbFile, 'utf8') });
+  await testModeration({ api, check, alice, bob, carol, keys, dir, sync, tmp,
+    restart:async () => { await stop(); await start(); } });
   const alerts = alertClient(api);
 
   console.log('\n[会话] 多端登录、持久化和远程退出');
