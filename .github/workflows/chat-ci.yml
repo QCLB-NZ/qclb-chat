@@ -79,3 +79,5 @@ jobs:
         run: python -u test/browser_large.py
       - name: Check notification routing across two accounts in the same browser
         run: python -u test/browser_notifications.py
+      - name: Check retention across online sessions and the encrypted offline cache
+        run: python -u test/browser_retention.py

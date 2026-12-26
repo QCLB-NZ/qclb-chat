@@ -1,0 +1,151 @@
+"""Synchronize a real retention sweep into two active browser sessions."""
+import base64
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+from playwright.sync_api import expect, sync_playwright
+
+root = Path(__file__).resolve().parents[1]
+password = 'retention-test-only'
+png = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
+
+
+def run(browser, base, data, tick):
+    errors = []
+
+    def register(name):
+        page = browser.new_page()
+        page.set_default_timeout(12000)
+        page.on('pageerror', lambda err: errors.append(err.name))
+        page.goto(base)
+        page.evaluate('navigator.serviceWorker.ready')
+        page.click('#tab-register')
+        page.fill('#f-username', name)
+        page.fill('#f-password', password)
+        page.fill('#f-password2', password)
+        page.click('#auth-submit')
+        expect(page.locator('#connection')).to_contain_text('已连接')
+        return page
+
+    a, b = register('alice'), register('bob')
+
+    def send(text, image=None):
+        if image:
+            a.set_input_files('#file', {'name':image, 'mimeType':'image/png', 'buffer':png})
+        a.fill('#send-text', text)
+        a.click('#send-btn')
+        expect(a.locator('.mine .bubble').last).to_contain_text(text)
+        expect(a.locator('#queue')).to_be_empty()
+
+    b.click('#account-open')
+    b.click('#storage-open')
+    b.once('dialog', lambda d: d.accept())
+    b.click('#cache-toggle')
+    b.click('#storage-close')
+    a.click('#create-group')
+    a.fill('#group-title', 'Archive')
+    a.check('#members input[value=bob]')
+    a.click('#group-save')
+    expect(a.locator('#peer-name')).to_have_text('Archive')
+    send('expired group')
+    group = b.locator('[data-thread^="g:"]')
+    expect(group).to_contain_text('expired group')
+    a.click('[data-thread=bob]')
+    b.click('[data-thread=alice]')
+    send('expired direct')
+    send('expired image', 'old.png')
+    b.get_by_text('查看图片 · old.png').click()
+    expect(b.locator('.bubble img')).to_have_js_property('naturalWidth', 1)
+    old_url = b.locator('.bubble img').get_attribute('src')
+
+    def can_preview(url):
+        return b.evaluate('''url => new Promise(resolve => {
+            const preview = new Image();
+            preview.onload = () => resolve(true);
+            preview.onerror = () => resolve(false);
+            preview.src = url;
+        })''', url)
+
+    assert can_preview(old_url)
+    half_day = 43200000
+    tick('advance', half_day)
+    send('surviving image', 'new.png')
+    b.get_by_text('查看图片 · new.png').click()
+    images = b.locator('.bubble img')
+    expect(images).to_have_count(2)
+    expect(images.last).to_have_js_property('naturalWidth', 1)
+    new_url = images.last.get_attribute('src')
+    b.locator('.meta').first.get_by_text('回复').click()
+    b.fill('#send-text', 'keep this draft')
+    expect(b.locator('#draft-summary')).to_contain_text('expired direct')
+    b.click('#find')
+    b.fill('#query', 'expired')
+    expect(b.locator('#search-hits mark')).to_have_count(2)
+    a.locator('.meta').first.get_by_text('回应').click()
+    expect(a.locator('#reaction-dialog')).to_be_visible()
+    key = 'qclb.cache.v1.bob'
+    b.wait_for_function('k => !!localStorage.getItem(k)', arg=key)
+    old_cache = b.evaluate('key => localStorage.getItem(key)', key)
+    tick('sweep', half_day)
+    assert len(json.loads((data / 'db.json').read_text())['messages']) == 4
+    tick('sweep', 1)
+    expect(a.locator('#reaction-dialog')).to_be_hidden()
+    expect(a.locator('#messages')).not_to_contain_text('expired')
+    expect(group).not_to_contain_text('expired group')
+    expect(b.locator('#search-count')).to_have_text('0')
+    expect(b.locator('#search-hits')).not_to_contain_text('expired')
+    b.click('#search-close')
+    expect(b.locator('#draft')).to_be_hidden()
+    expect(b.locator('#send-text')).to_have_value('keep this draft')
+    expect(b.locator('#messages')).not_to_contain_text('expired')
+    expect(b.locator('.bubble')).to_have_count(1)
+    expect(images).to_have_attribute('src', new_url)
+    expect(images).to_have_js_property('naturalWidth', 1)
+    assert can_preview(new_url) and not can_preview(old_url)
+    assert len(list((data / 'attachments').iterdir())) == 1
+    b.wait_for_function('([k, old]) => !!localStorage[k] && localStorage[k] !== old', arg=[key, old_cache])
+    b.click('#account-open')
+    b.click('#btn-logout')
+    b.context.set_offline(True)
+    b.reload(wait_until='domcontentloaded')
+    b.fill('#f-username', 'bob')
+    b.fill('#f-password', password)
+    b.click('#offline-read')
+    expect(b.locator('#offline-list')).to_contain_text('surviving image')
+    expect(b.locator('#offline-list')).not_to_contain_text('expired')
+    assert not errors, errors
+    print('Retention sync, group preview, search, draft, media release and offline cache OK', flush=True)
+
+
+def main():
+    expect.set_options(timeout=12000)
+    with tempfile.TemporaryDirectory() as directory, sync_playwright() as pw:
+        env = dict(os.environ, HOST='127.0.0.1', PORT='0', QCLB_DATA_DIR=directory, QCLB_INVITE='',
+                   QCLB_REQUIRE_DB='0', QCLB_RETENTION_DAYS='1', QCLB_SESSION_DAYS='7', QCLB_EXPERIMENTAL_MLS='0')
+        service = subprocess.Popen(['node', '--import', './test/retention-clock.mjs', 'server.js'],
+                                   env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=root)
+        try:
+            match = re.search(rb'listening on (http://127\.0\.0\.1:\d+) ', service.stdout.readline())
+
+            def tick(action, ms):
+                service.stdin.write(f'{action} {ms}\n'.encode())
+                service.stdin.flush()
+                assert service.stdout.readline().startswith(b'clock ')
+
+            binary = os.getenv('QCLB_TEST_CHROMIUM') or (None if os.getenv('CI') else shutil.which('chromium'))
+            browser = pw.chromium.launch(executable_path=binary, channel=None if binary else 'chromium')
+            try:
+                run(browser, match[1].decode(), Path(directory), tick)
+            finally:
+                browser.close()
+        finally:
+            service.terminate()
+            service.wait()
+
+
+if __name__ == '__main__':
+    main()
