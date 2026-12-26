@@ -5,6 +5,7 @@ import { parseLink, unpackLink } from './device-link.js';
 import { createInvitation } from './invitations.js';
 import { initGroupInbox } from './group-inbox.js';
 import { groupMembers } from './group-members.js';
+import { initLiveChat } from './live-chat.js';
 import { initMessageSearch } from './message-search.js';
 import { initTimeline } from './timeline.js';
 import { initContacts } from './contacts.js';
@@ -14,6 +15,9 @@ import { androidAlerts } from './android-alerts.js';
 import { androidDocuments } from './android-documents.js';
 import { initVoice } from './voice.js';
 import { uploadChunks } from './upload.js';
+import { attachmentLimit, regularLimit, uploadParts, validParts } from './file-parts.js';
+import { fileTransfers, fileSize } from './file-transfer.js';
+import { browserNotices } from './notifications.js';
 import { preferenceKey, readPreferences, savePreference, notificationText } from './preferences.js';
 import { draftKey, localDrafts } from './drafts.js';
 import { reactionText, emojis, canReact, makeReaction, applyReaction, counts } from './reactions.js';
@@ -455,6 +459,8 @@ function toggleDrafts() {
   } catch { toast('浏览器存储不可用'); }
 }
 async function logout(expired = false) {
+  liveChat.reset();
+  notices.clear();
   reminders?.stop();
   documents?.cancel();
   S.preferences.clear();
@@ -522,17 +528,20 @@ function refreshBanners() {
   $('install-tip').classList.toggle('hidden', !S.installPrompt);
 }
 
-// 新消息系统通知：只显示发送者，不显示明文（锁屏可见）
-function notifyIncoming(from) {
-  const body = notificationText(from, S.preferences.get(from));
-  if (!body) return;
-  if (!S.swReg || !('Notification' in window) || Notification.permission !== 'granted') return;
-  if (!document.hidden) return; // 前台时只用未读红点
-  S.swReg.showNotification('QCLB 加密聊天', {
-    body,
-    tag: 'qclb-' + from, renotify: true, icon: '/icon-192.png', badge: '/icon-192.png',
-    data: { peer: from }, vibrate: [120, 60, 120],
-  }).catch(() => {});
+const notices = browserNotices({
+  registration:() => S.swReg,
+  visible:() => !document.hidden,
+  open(name) {
+    if (!S.me || !S.token || !(S.users.has(name) || S.groups.has(name))) return false;
+    openConv(name);
+    return true;
+  },
+});
+function notifyIncoming(from, id) {
+  if (!('Notification' in window) || Notification.permission !== 'granted' ||
+      (S.reads[from]?.[S.me] || 0) >= id) return;
+  const pref = S.preferences.get(from);
+  notices.show(from, id, notificationText(from, pref), pref?.private);
 }
 
 const saveKnown = () => localStorage.setItem(LS_KNOWN(S.me), JSON.stringify(S.known));
@@ -589,6 +598,16 @@ function checkedKeys(names) {
     return [name, u.pubKey.x + '.' + u.pubKey.y];
   }));
 }
+const liveChat = initLiveChat({
+  session:() => ({ enabled:S.config.experimentalMls === true, ready:S.ready, active:S.active,
+    token:S.token, me:S.me, myFp:S.myFp }),
+  fingerprint:peer => {
+    const member = S.users.get(peer);
+    return member && !member.keyChanged && member.fp === S.known[peer] ? member.fp : null;
+  },
+  getBase, checkedKeys, api, toast,
+});
+
 async function syncState(r, token, gen) {
   if (r.directory !== S.directory) await loadDirectory(token);
   const groups = new Map();
@@ -629,6 +648,7 @@ async function syncState(r, token, gen) {
     }
     if (next && (next.joined?.[S.me] ?? 1) === (previous.joined?.[S.me] ?? 1)) continue;
     if (S.active === name) closeConv();
+    notices.dismiss(name);
     for (const job of S.queue.get(name) || []) abandon(job);
     S.msgs.delete(name); S.drafts.delete(name); S.queue.delete(name);
     draftStore.forget(name);
@@ -656,6 +676,7 @@ async function syncState(r, token, gen) {
   }
   S.directory = r.directory;
   S.reads = r.reads;
+  notices.sync(S.reads, S.me, S.preferences);
   timeline.refresh();
   S.revision = r.revision;
   if (S.active) {
@@ -702,7 +723,9 @@ async function receive(m, initial, token, gen) {
     const base = await getBase(m.group ? m.from : name);
     const data = m.group ? await Q.openGroup(base, S.me, m) : await Q.decryptMessage(base, m);
     if (typeof data.t !== 'string' || data.attachment?.id !== m.file ||
-        (data.attachment && typeof data.attachment.name !== 'string')) throw new Error();
+        (data.attachment && typeof data.attachment.name !== 'string') ||
+        data.attachment?.v !== m.fileVersion ||
+        (m.fileVersion !== undefined && !validParts(data.attachment))) throw new Error();
     item.text = data.t;
     item.attachment = data.attachment;
     item.quote = typeof data.quote === 'string' ? data.quote : '';
@@ -713,7 +736,7 @@ async function receive(m, initial, token, gen) {
   if (!current(token) || gen !== S.pollGen || S.seen.has(m.id)) return;
   remember(name, item);
   if (mine && m.clientId) clearPending(name, m.clientId);
-  if (!mine && !initial && !item.reaction) notifyIncoming(name);
+  if (!mine && !initial && !item.reaction && !item.bad) notifyIncoming(name, item.id);
 }
 
 async function pollLoop() {
@@ -724,7 +747,7 @@ async function pollLoop() {
     try {
       const ctrl = S.pollAbort = new AbortController();
       const url = '/api/messages?since=' + S.lastId + '&revision=' +
-        encodeURIComponent(S.revision) + '&recalls=1&wait=' + (S.ready ? 25 : 0);
+        encodeURIComponent(S.revision) + liveChat.query() + '&recalls=1&wait=' + (S.ready ? 25 : 0);
       const r = await api('GET', url, null, ctrl.signal);
       if (!current(token) || gen !== S.pollGen) break;
       S.recallWindowMs = r.recallWindowMs || 0;
@@ -737,6 +760,8 @@ async function pollLoop() {
         S.lastId = m.id; // Only advance after processing this ordered poll result.
       }
       if (!S.ready && r.messages.length < 200) { S.ready = true; scheduleCache(); }
+      await liveChat.sync(r.live);
+      if (!current(token) || gen !== S.pollGen) break;
       connection(S.ready ? '已连接 · 端到端加密' : '同步历史消息…');
       $('create-group').disabled = !S.directory;
       if (r.messages.length) renderContacts();
@@ -778,6 +803,7 @@ function markRead() {
     if (!current(token)) return;
     const read = S.reads[name] ??= {};
     read[S.me] = Math.max(last.id, read[S.me] || 0);
+    notices.dismiss(name, read[S.me]);
     S.reading.delete(name); renderContacts(); timeline.refresh(); markRead();
   }).catch(() => { if (current(token)) S.reading.delete(name); });
 }
@@ -807,11 +833,7 @@ function updateConversationSettings() {
     S.preferences = savePreference(current, S.me, S.active, pref);
     reminders?.update();
     renderContacts();
-    if (pref.muted || pref.private) {
-      S.swReg?.getNotifications?.({ tag:'qclb-' + S.active }).then(items => {
-        for (const item of items) item.close();
-      }).catch(() => {});
-    }
+    notices.sync(S.reads, S.me, S.preferences);
   } catch {
     loadConversationSettings();
     toast('会话设置未保存，请检查本机空间');
@@ -971,6 +993,7 @@ function drawReactions(row, m) {
 }
 function applyRecall(name, event) {
   const { recalledId:id, from, ts, clientId } = event;
+  notices.recall(name, id);
   const list = S.msgs.get(name);
   const index = list?.findIndex(m => m.id === id) ?? -1;
   if (index >= 0 && list[index].recalled) return;
@@ -1110,8 +1133,11 @@ function appendMessage(m, scroll) {
   else if (scroll) timeline.refresh();
 }
 
+const transfers = fileTransfers({ token:() => S.token, expired:() => logout(true), toast, documents });
+const maxFileSize = () => attachmentLimit(S.config);
 const urls = new Map();
 function releaseMedia(root, id) {
+  transfers.clear(id);
   for (const player of root.querySelectorAll('audio')) {
     player.pause(); player.removeAttribute('src'); player.load();
   }
@@ -1128,6 +1154,7 @@ function clearUrls() {
 const fileContext = (from,id) => 'qclb/file/v1|' + from + '|' + id;
 function addAttachment(b, m) {
   const a = m.attachment;
+  if (a.v === 2) return transfers.add(b, m);
   const preview = /^image\/(png|jpeg|gif|webp)$/.test(a.type);
   const audio = /^audio\/(webm|mp4|ogg|mpeg|wav)$/.test(a.type);
   const btn = button((preview ? '查看图片 · ' : audio ? '解密收听 · ' : '下载 · ') + a.name, async () => {
@@ -1186,7 +1213,8 @@ function renderDraft() {
   if ($('send-text').value !== (d.text || '')) $('send-text').value = d.text || '';
   autoGrow();
   $('draft').classList.toggle('hidden', !d.quote && !d.file);
-  $('draft-summary').textContent = [d.quote, d.file?.name].filter(Boolean).join(' · ');
+  const largeSize = d.file?.size > regularLimit ? fileSize(d.file.size) : '';
+  $('draft-summary').textContent = [d.quote, largeSize, d.file?.name].filter(Boolean).join(' · ');
 }
 function clearPending(name,id) {
   const queue = S.queue.get(name);
@@ -1230,26 +1258,34 @@ function renderQueue() {
 }
 async function upload(job) {
   const ctrl = job.uploadAbort = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(new DOMException('附件上传超时', 'TimeoutError')), 120000);
+  let timer;
   function refresh() {
     if (current(job.token) && S.active === job.name) renderQueue();
   }
-  function request(method, path, body) {
-    check(job.token);
+  function progress(id, done, size) {
+    job.uploadId = id;
+    job.percent = Math.floor(done * 100 / size);
+    refresh();
+  }
+  async function request(method, path, body) {
     ctrl.signal.throwIfAborted();
-    return api(method, path, body, ctrl.signal);
+    checkDestination(job);
+    timer = setTimeout(() => ctrl.abort(new DOMException('附件上传超时', 'TimeoutError')), 120000);
+    try { return await api(method, path, body, ctrl.signal); }
+    finally { clearTimeout(timer); }
   }
   refresh();
   try {
+    if (job.file.size > regularLimit) {
+      job.parts ??= {};
+      return await uploadParts({ file:job.file, from:job.from, clientId:job.id, state:job.parts,
+        signal:ctrl.signal, request, progress });
+    }
     job.sealed ??= await Q.sealBytes(await job.file.arrayBuffer(), fileContext(job.from, job.id));
     const { ct, ...meta } = job.sealed;
     let id;
     if (S.config.chunkSize && ct.byteLength > S.config.chunkSize) {
-      id = await uploadChunks({ clientId:job.id, ct, request, progress(uploadId, done, size) {
-        job.uploadId = uploadId;
-        job.percent = Math.floor(done * 100 / size);
-        refresh();
-      } });
+      id = await uploadChunks({ clientId:job.id, ct, request, progress });
     } else {
       job.percent = 0;
       refresh();
@@ -1291,20 +1327,24 @@ function enqueue(name, content) {
   }
   renderContacts(); transmit(job);
 }
+function checkDestination({ token, name, version, keys }) {
+  check(token);
+  const group = S.groups.get(name);
+  if (group?.muted?.includes(S.me)) throw new Error('你已被本群禁言');
+  if (version !== group?.version || JSON.stringify(keys) !== JSON.stringify(checkedKeys(peers(name))))
+    throw new Error('会话已变更，请重新发送');
+  return group;
+}
 async function transmit(job, refreshUpload = true) {
   if (job.busy || !current(job.token) || !S.queue.get(job.name)?.includes(job)) return;
   clearTimeout(job.retryTimer);
   job.retryOnline = false; job.busy = true; job.error = ''; renderQueue();
   const { name, from, text, token, id, keys, version } = job;
   try {
-    check(token);
-    const group = S.groups.get(name);
-    if (group?.muted?.includes(S.me)) throw new Error('你已被本群禁言');
-    if (version !== group?.version || JSON.stringify(keys) !== JSON.stringify(checkedKeys(peers(name))))
-      throw new Error('会话已变更，请重新发送');
+    const group = checkDestination(job);
     if (!job.body) {
       if (job.file && !job.attachment) job.attachment = await upload(job);
-      check(token);
+      checkDestination(job);
       const details = { quote:job.quote, attachment:job.attachment, reaction:job.reaction };
       const base = { clientId:id, keys, file:job.attachment?.id };
       if (group) {
@@ -1314,9 +1354,8 @@ async function transmit(job, refreshUpload = true) {
         job.body = { ...base, to:name, ...await Q.encryptMessage(await getBase(name),from,name,text,details) };
       }
     }
-    check(token);
     if (!S.queue.get(name)?.includes(job)) return;
-    if (S.groups.get(name)?.muted?.includes(S.me)) throw new Error('你已被本群禁言');
+    checkDestination(job);
     const result = await api('POST','/api/messages',job.body,AbortSignal.timeout(30000));
     if (!current(token) || (group && (!S.groups.has(name) ||
         S.groups.get(name).joined?.[from] > version))) return;
@@ -1601,6 +1640,7 @@ async function init() {
   $('storage-close').onclick = () => $('storage-dialog').close();
   $('conversation-settings').onclick = () => {
     loadConversationSettings();
+    liveChat.refresh();
     $('conversation-dialog').showModal();
   };
   $('conversation-close').onclick = () => $('conversation-dialog').close();
@@ -1608,6 +1648,8 @@ async function init() {
   window.addEventListener('storage', event => {
     if (!S.me || event.key !== preferenceKey(S.me)) return;
     S.preferences = readPreferences(event.newValue);
+    notices.sync(S.reads, S.me, S.preferences);
+    reminders?.update();
     renderContacts();
     if ($('conversation-dialog').open) loadConversationSettings();
   });
@@ -1666,7 +1708,8 @@ async function init() {
   $('file').onchange = () => {
     const file = $('file').files[0]; $('file').value = '';
     if (!file) return;
-    if (file.size > 8 * 1024 * 1024) return toast('附件最大 8 MiB');
+    const limit = maxFileSize();
+    if (file.size > limit) return toast('附件最大 ' + limit / 1048576 + ' MiB');
     updateDraft({ file });
   };
   $('clear-draft').onclick = () => updateDraft({ file:null, quote:'', quoteId:null });
@@ -1677,6 +1720,7 @@ async function init() {
       for (const job of queue) if (job.retryOnline) transmit(job);
     }
   });
+  window.addEventListener('pagehide', () => { transfers.clear(); notices.clear(); });
   window.addEventListener('offline', () => connection('已离线 · 可稍后重试', true));
   $('send-form').addEventListener('submit', onSend);
   $('send-text').addEventListener('keydown', (e) => {
@@ -1686,14 +1730,15 @@ async function init() {
   // A slow server must not block the offline reader or native form guards.
   api('GET', '/api/config', null, AbortSignal.timeout(8000)).then(config => {
     S.config = config;
+    $('attach').title = '加密附件，最大 ' + maxFileSize() / 1048576 + ' MiB';
+    if (S.token && S.me && config.experimentalMls) pollLoop();
     if (S.mode === 'register') document.querySelector('.invite-row').classList.toggle('hidden', !config.inviteRequired);
   }).catch(() => {});
   if (!androidShell && 'serviceWorker' in navigator) {
     try {
       S.swReg = await navigator.serviceWorker.register('/sw.js');
-      navigator.serviceWorker.addEventListener('message', (e) => {
-        if (e.data?.type === 'open-peer' && e.data.peer && (S.users.has(e.data.peer) || S.groups.has(e.data.peer))) openConv(e.data.peer);
-      });
+      navigator.serviceWorker.addEventListener('message', notices.receive);
+      if (S.me) refreshBanners();
     } catch { /* 非 HTTPS 时会失败，不影响聊天 */ }
   }
 }
