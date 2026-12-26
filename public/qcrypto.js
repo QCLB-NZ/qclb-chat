@@ -199,9 +199,15 @@ export async function openGroupProfile(getBase, me, g) {
     members = [...members, event.from].sort();
     version--;
   }
-  return openGroup(await getBase(g.from), me, {
+  const profile = await openGroup(await getBase(g.from), me, {
     group:g.group, version, members, from:g.from, box:g.box, iv:g.iv, ct:g.ct,
   });
+  const admins = profile.admins === undefined ? [] : profile.admins;
+  if (!Array.isArray(admins) || admins.some((name, i) => !members.includes(name) ||
+      name === g.from || (i && name <= admins[i - 1]))) throw new Error('管理员资料无效');
+  const active = admins.filter(name => g.members.includes(name));
+  if (JSON.stringify(active) !== JSON.stringify(g.admins ?? [])) throw new Error('管理员名单与群主资料不符');
+  return { ...profile, admins:active };
 }
 
 // Local snapshots use their own HKDF context, distinct from chat messages.
