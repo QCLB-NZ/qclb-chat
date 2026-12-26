@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from time import monotonic
 from playwright.sync_api import expect, sync_playwright
 
 root = Path(__file__).resolve().parents[1]
@@ -45,10 +46,18 @@ def run(browser, base):
         expect(b.locator('#queue')).to_be_empty()
 
     def notices(count):
-        a.wait_for_function('''async n =>
-          (await (await navigator.serviceWorker.ready).getNotifications()).length === n''', arg=count)
-        return a.evaluate('''async () => (await (await navigator.serviceWorker.ready).getNotifications())
-          .map(n=>({body:n.body, data:n.data, tag:n.tag}))''')
+        # Poll completed snapshots. Some Playwright versions accept a pending
+        # Promise as truthy even when its eventual result is false.
+        deadline = monotonic() + 15
+        while True:
+            snapshot = a.evaluate('''async () =>
+              (await (await navigator.serviceWorker.ready).getNotifications())
+                .map(n => ({body:n.body, data:n.data, tag:n.tag}))''')
+            if len(snapshot) == count:
+                return snapshot
+            if monotonic() >= deadline:
+                raise AssertionError(f'Expected {count} notifications, got {len(snapshot)}')
+            a.wait_for_timeout(50)
 
     c.bring_to_front()
     send('notification text stays private')

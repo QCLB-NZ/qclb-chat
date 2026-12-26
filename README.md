@@ -1,6 +1,6 @@
 # QCLB 端到端加密聊天（qclb-chat）
 
-> **v0.2.0 公开体验版** · [下载与校验](https://github.com/QCLB-NZ/qclb-chat/releases) · [网页版](https://chat.0720xxz.com)
+> **v0.3.0 公开体验版** · [下载与校验](https://github.com/QCLB-NZ/qclb-chat/releases) · [网页版](https://chat.0720xxz.com)
 > [开发交接](docs/CHAT-HANDOFF.md) · [协议说明](docs/CHAT-API.md) · [升级与回滚](docs/CHAT-UPGRADE.md) · [路线图](docs/ROADMAP.md)
 
 一个自建的团队内部通讯工具：消息在客户端用 WebCrypto 加密后才上传，服务器只保存密文与路由所需的元数据。
