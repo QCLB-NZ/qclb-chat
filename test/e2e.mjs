@@ -8,6 +8,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prepareLink, parseLink, unpackLink } from '../public/device-link.js';
 import * as Q from '../public/qcrypto.js';
+import { create as backup, rehearse } from '../tools/backup.mjs';
+import { testUploads } from './uploads.mjs';
+import { testAlerts, alertClient } from './alerts.mjs';
+import { testModeration } from './moderation.mjs';
+import { testInvites } from './invites.mjs';
+import { testLeave } from './leave.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qclb-test-'));
@@ -65,8 +71,13 @@ async function makeClient(username, password) {
   return { username, password, blob, auth, pubJwk: id.pubJwk, priv: null, token: null };
 }
 
-const SECRET_1 = 'Hello Bob，这是一条机密消息 #A1B2';
-const SECRET_2 = '收到，绝密回复 ZZ-9 🔐';
+// Short substrings such as A1B2 also occur in valid Base64. Include punctuation
+// outside both Base64 alphabets and test full texts as well as distinct excerpts.
+const markers = ['#A1B2!private-message', '#ZZ-9!private-answer'];
+const SECRET_1 = 'Hello Bob，这是一条机密消息 ' + markers[0];
+const SECRET_2 = '收到，绝密回复 ' + markers[1] + ' 🔐';
+const hasText = data => [SECRET_1, SECRET_2, ...markers, '这是一条机密消息', '收到，绝密回复']
+  .some(needle => data.includes(needle));
 const PASSWORDS = ['alice-pass-very-secret', 'bob-pass-very-secret', 'carol-pass-very-secret'];
 
 try {
@@ -173,8 +184,17 @@ try {
 
   await stop();
   // Recreate the pre-group database layout with real users, sessions and ciphertext.
-  const { groups, reads, ...legacy } = JSON.parse(fs.readFileSync(dbFile));
+  const { groups, reads, invitations, ...legacy } = JSON.parse(fs.readFileSync(dbFile));
   fs.writeFileSync(dbFile, JSON.stringify(legacy));
+  const trial = fs.mkdtempSync(path.join(os.tmpdir(), 'qclb-old-version-'));
+  try {
+    const target = path.join(trial, 'backup');
+    const snapshot = backup(dataDir, target);
+    const result = await rehearse(target, snapshot.sha256);
+    check('旧版真实密文和会话通过离线升级演练，源库未改动', result.after.messages === 2 &&
+      result.after.users === 3 && result.after.sessions === snapshot.sessions &&
+      fs.readFileSync(dbFile, 'utf8') === JSON.stringify(legacy));
+  } finally { fs.rmSync(trial, { recursive:true, force:true }); }
   await start();
   const upgraded = await api('GET', '/api/messages?revision=', null, bob.token);
   check('旧库升级保留会话及单聊密文', upgraded.data.groups.length === 0 &&
@@ -200,6 +220,9 @@ try {
   });
   const { id: file } = await upload.json();
   check('密文上传', upload.ok && !!file);
+  const storedFile = fs.readFileSync(path.join(dataDir, 'attachments', file));
+  check('过期清理前的附件与上传密文逐字节相同，且无正文片段',
+    storedFile.equals(Buffer.from(ct)) && !hasText(storedFile));
   const body = { ...meta, keys, file, ...await Q.sealGroup(meta, members, baseFor, { attachment }) };
   const post = data => api('POST', '/api/messages', data, alice.token);
   const sent = await post(body);
@@ -219,11 +242,25 @@ try {
   check('旧客户端仅收到单聊', !(await api('GET', '/api/messages', null, bob.token)).data.messages.some(m => m.group));
   await api('POST', '/api/read', { id }, bob.token);
   check('群主收到回执', (await sync(alice)).reads[group]?.bob === id);
+  const recall = (user, id, clientId) => api('POST', '/api/messages/recall', { id, clientId }, user.token);
+  const recallMeta = { ...meta, clientId: randomUUID() };
+  const audio = await Q.sealBytes(Buffer.from('temporary voice data'), 'qclb/file/v1|alice|' + recallMeta.clientId);
+  const { id: recallFile } = await (await fetch(BASE + '/api/files', {
+    method:'POST', headers:{ Authorization:'Bearer ' + alice.token }, body: audio.ct,
+  })).json();
+  const recallBody = { ...recallMeta, keys, file:recallFile, ...await Q.sealGroup(recallMeta, members, baseFor,
+    { t:'', attachment:{ id:recallFile, iv:audio.iv, key:audio.key, name:'temporary.webm' } }) };
+  const recallId = (await post(recallBody)).data.id;
+  check('收件方不能撤回群消息', (await recall(bob, recallId, recallMeta.clientId)).status === 404);
+  check('客户端编号须与原消息一致', (await recall(alice, recallId, randomUUID())).status === 404);
   // Keep a pending receipt dirty while both immediate and delayed saves fail.
   const tmp = dbFile + '.tmp';
   fs.mkdirSync(tmp);
   try {
     await api('POST', '/api/read', { id }, carol.token);
+    check('撤回落盘失败时保留原消息和附件', (await recall(alice, recallId, recallMeta.clientId)).status === 500 &&
+      (await sync(carol)).messages.some(m => m.id === recallId && m.file === recallFile) &&
+      fs.existsSync(path.join(dataDir, 'attachments', recallFile)));
     check('写盘失败拒绝变更', (await updateGroup(2, ['alice','carol'])).status === 500);
     await new Promise(resolve => setTimeout(resolve, 350));
     const state = await sync(alice);
@@ -247,6 +284,25 @@ try {
   check('重新入群', (await updateGroup(3, members)).status === 200);
   check('重入不恢复历史附件或消息', (await download()).status === 404 &&
     !(await sync(bob)).messages.some(m => m.id === id));
+  const recallFeed = async (user, since = 0, rev = '') => (await api('GET',
+    '/api/messages?recalls=1&since=' + since + '&revision=' + encodeURIComponent(rev) + '&wait=' + (rev ? 2 : 0),
+    null, user.token)).data;
+  const beforeRecall = await recallFeed(carol);
+  const waitingRecall = recallFeed(carol, recallId, beforeRecall.revision);
+  const removed = await recall(alice, recallId, recallMeta.clientId);
+  const notice = (await waitingRecall).messages[0];
+  check('原收件人增量收到撤回事件且不含密文和成员名单', removed.status === 200 &&
+    notice?.id > recallId && notice.recalledId === recallId && notice.group === group &&
+    !notice.ct && !notice.file && !notice.box && !notice.boxes && !notice.audience);
+  check('重新加入的成员看不到入群前的撤回事件', !(await recallFeed(bob)).messages.some(m => m.recalledId === recallId));
+  check('旧版客户端跳过撤回消息和事件', !(await sync(carol)).messages.some(m => m.id === recallId || m.recalledId));
+  check('重复撤回返回同一事件', (await recall(alice, recallId, recallMeta.clientId)).data.id === notice.id);
+  check('发送重试不能恢复已撤回的内容', (await post(recallBody)).data.code === 'MESSAGE_RECALLED');
+  check('已撤回附件撤销下载且删除文件', (await fetch(BASE + '/api/files?message=' + recallId, {
+    headers:{ Authorization:'Bearer ' + carol.token },
+  })).status === 404 && !fs.existsSync(path.join(dataDir, 'attachments', recallFile)));
+  check('撤回后删除原始密文及封装', !fs.readFileSync(dbFile, 'utf8').includes(recallBody.ct) &&
+    !fs.readFileSync(dbFile, 'utf8').includes(recallBody.boxes[0].ct));
   const pending = await fetch(BASE + '/api/files', {
     method: 'POST', headers: { Authorization: 'Bearer ' + alice.token }, body: ct,
   });
@@ -257,6 +313,8 @@ try {
     headers: { Authorization: 'Bearer ' + carol.token },
   })).ok);
   check('重启保留重入边界', (await download()).status === 404);
+  check('重启后保留撤回事件与去重依据', (await recallFeed(carol)).messages.filter(m => m.recalledId === recallId).length === 1 &&
+    (await post(recallBody)).data.code === 'MESSAGE_RECALLED');
   check('重启后原样重试不重复落库', (await post(body)).data.id === id &&
     (await sync(alice)).messages.filter(m => m.id === id).length === 1);
   const direct = { to: 'bob', keys, clientId: randomUUID(), ...enc1 };
@@ -265,6 +323,7 @@ try {
   await api('POST', '/api/read', { id }, carol.token);
   await stop();
   const snapshot = JSON.parse(fs.readFileSync(dbFile));
+  snapshot.messages.find(m => m.id === 1).ts = Date.now() - 130000;
   snapshot.messages.find(m => m.id === id).ts = Date.now() - 31 * 86400000;
   fs.writeFileSync(dbFile, JSON.stringify(snapshot));
   const attachmentPath = name => path.join(dataDir, 'attachments', name);
@@ -281,6 +340,25 @@ try {
     (await api('GET', '/api/health')).status === 200);
   fs.rmdirSync(blocked);
   check('清理未提交的过期上传', !fs.existsSync(attachmentPath(orphan)));
+  check('超时无法撤回', (await recall(alice, 1)).status === 409);
+  const directRecallClientId = randomUUID();
+  const directId = (await post({ ...direct, clientId:directRecallClientId })).data.id;
+  await api('POST', '/api/read', { id:directId }, bob.token);
+  const directNotice = await recall(alice, directId, directRecallClientId);
+  check('单聊仅原参与者收到撤回记录', directNotice.status === 200 &&
+    (await recallFeed(bob)).messages.some(m => m.recalledId === directId) &&
+    !(await recallFeed(carol)).messages.some(m => m.recalledId === directId));
+  check('撤回事件不产生新回执', (await api('POST', '/api/read', { id:directNotice.data.id }, bob.token)).status === 404);
+  await stop();
+  await start();
+  check('撤回和重启不回退之前已读的位置', (await sync(alice)).reads.bob.bob === directId);
+  await testUploads({ api, check, alice, bob, keys, base:BASE, pair:aBase, receiver:bBase, attachmentPath });
+  await testLeave({ api, check, alice, bob, carol, keys, dir, sync });
+  await testAlerts({ api, check, alice, bob, carol, keys, dir, readDb:() => fs.readFileSync(dbFile, 'utf8') });
+  await testModeration({ api, check, alice, bob, carol, keys, dir, sync, tmp,
+    restart:async () => { await stop(); await start(); } });
+  const inviteRevoked = await testInvites({ api, check, alice, bob, carol, keys, dir, sync, tmp, dbFile, start, stop });
+  const alerts = alertClient(api);
 
   console.log('\n[会话] 多端登录、持久化和远程退出');
   async function signIn(client) {
@@ -303,12 +381,14 @@ try {
   check('拒绝退出其他账号的会话', (await revoke(bob.token, { id:aliceOther.id, auth:bob.auth })).status === 404);
   check('远程退出需再次验证口令', (await revoke(alice.token, { id:aliceOther.id, auth:bob.auth })).status === 403);
   check('拒绝模糊的退出范围', (await revoke(alice.token, { id:aliceOther.id, others:true, auth:alice.auth })).status === 400);
+  const alertPoll = alerts.poll((await alerts.issue(aliceSecond)).data.ticket, 0, 5);
   const otherPoll = api('GET', '/api/messages?since=999999&wait=5', null, aliceSecond);
   await new Promise(resolve => setTimeout(resolve, 100));
   const revokeTime = Date.now();
   const signout = await revoke(alice.token, { id:aliceOther.id, auth:alice.auth });
   check('退出指定会话立即终止在途轮询', signout.data.revoked === 1 &&
     (await otherPoll).status === 401 && Date.now() - revokeTime < 3000);
+  check('远程退出一并停止后台提醒', (await alertPoll).status === 401);
   check('退出后无法继续 API 操作', (await api('GET', '/api/me', null, aliceSecond)).status === 401);
   const aliceThird = await signIn(alice);
   await signIn(alice);
@@ -378,8 +458,11 @@ try {
   await api('POST', '/api/logout', null, receiver);
   check('签发端退出后旧码失效', (await relay('/receive', claim, alice.token)).status === 404);
   await postLink();
+  const originalAlert = (await alerts.issue(alice.token)).data.ticket;
   await stop();
   await start();
+  check('服务重启清空临时提醒授权', (await alerts.poll(originalAlert)).status === 401);
+  const beforeKey = (await alerts.issue(bob.token)).data.ticket;
   check('服务重启清空临时关联', !(await relay('/status', claim, alice.token)).data.active);
   const bobLink = await prepareLink(origin, bob.blob, {});
   check('换钥前可生成关联码', (await postLink(bobLink.request, bob.token)).status === 200);
@@ -394,9 +477,12 @@ try {
       (await api('PUT', '/api/keys', { auth:bob.auth, pubKey:newId.pubJwk, previous:keys.bob }, bob.token)).status === 500 &&
       (await api('GET', '/api/me', null, bobSecond)).data.pubKey.x === dir.bob.x);
   } finally { fs.rmdirSync(tmp); }
+  check('换钥未落盘时保留原提醒授权', (await alerts.poll(beforeKey)).status === 200);
   r = await api('PUT', '/api/keys', { auth: await Q.deriveAuth('bob', 'x-wrong-x'), pubKey: newId.pubJwk }, bob.token);
   check('换钥需要正确口令', r.status === 401);
   r = await api('PUT', '/api/keys', { auth: bob.auth, pubKey: newId.pubJwk }, bob.token);
+  check('身份换钥后停止当前设备的提醒授权', (await alerts.poll(beforeKey)).status === 401);
+  check('现有成员换钥后取消未处理邀请', await inviteRevoked());
   check('bob 换钥成功', r.status === 200);
   check('换钥后清理当前设备签发的旧码',
     !(await relay('/status', { id:bobLink.request.id }, bob.token)).data.active);
@@ -420,6 +506,8 @@ try {
   console.log('\n[7] 安全头 & 注销');
   r = await api('GET', '/');
   check('首页带 CSP 且禁止内联脚本', (r.headers.get('content-security-policy') || '').includes("script-src 'self'"));
+  check('仅允许本站使用麦克风', r.headers.get('permissions-policy') === 'camera=(), microphone=(self), geolocation=()');
+  check('音频只播放本地对象地址', r.headers.get('content-security-policy').includes('media-src blob:;'));
   r = await api('GET', '/..%2fserver.js');
   check('路径穿越被拦截', r.status === 403 || r.status === 404);
   await api('POST', '/api/logout', null, carol.token);
@@ -429,9 +517,26 @@ try {
   console.log('\n[8] 服务器数据库无明文');
   await new Promise((res) => setTimeout(res, 500)); // 等待落盘
   const dbText = fs.readFileSync(path.join(dataDir, 'db.json'), 'utf8');
-  const needles = [SECRET_1, SECRET_2, 'A1B2', 'ZZ-9', ...PASSWORDS, alice.token, bob.token, alice.auth];
-  check('db.json 中搜不到任何明文/口令/token/auth', needles.every((s) => !dbText.includes(s)));
-  check('db.json 中没有私钥（无 JWK d 字段 / 无 pkcs8）', !/"d"\s*:/.test(dbText) && !dbText.includes(alice.blob.ct));
+  const encoded = Buffer.from([3, 80, 118]).toString('base64');
+  check('合法编码中出现短串不会误判，独立正文片段仍能检出',
+    encoded === 'A1B2' && !hasText(encoded) && markers.every(part => hasText(JSON.stringify({ part }))));
+  const clients = [alice, bob, carol];
+  check('db.json 中没有正文或测试片段', !hasText(dbText));
+  check('db.json 中没有任何测试口令', PASSWORDS.every(value => !dbText.includes(value)));
+  check('db.json 中没有原始会话令牌', clients.every(client => !dbText.includes(client.token)));
+  check('db.json 中没有原始登录凭据', clients.every(client => !dbText.includes(client.auth)));
+  check('db.json 中没有私钥字段或任一客户端的封装备份',
+    !/"d"\s*:/.test(dbText) && clients.every(client => !dbText.includes(client.blob.ct)));
+  await stop();
+  const currentTrial = fs.mkdtempSync(path.join(os.tmpdir(), 'qclb-current-version-'));
+  try {
+    const target = path.join(currentTrial, 'backup');
+    const snapshot = backup(dataDir, target);
+    const result = await rehearse(target, snapshot.sha256, 0);
+    check('混合群聊、回执、撤回与换钥数据能通过完整备份及升级演练',
+      result.after.groups > 0 && result.after.messages === snapshot.messages &&
+      result.after.attachments === snapshot.attachments && fs.readFileSync(dbFile, 'utf8') === dbText);
+  } finally { fs.rmSync(currentTrial, { recursive:true, force:true }); }
 } catch (e) {
   failed++;
   console.error('测试异常：', e);

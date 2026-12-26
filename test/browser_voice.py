@@ -1,0 +1,82 @@
+"""Local Chromium fake audio device. No physical microphone is used."""
+from playwright.sync_api import expect
+
+
+def test_voice(sender, recipient, url):
+    sender.context.grant_permissions(['microphone'], origin=url)
+    uploads = []
+
+    def observe(request):
+        if request.method == 'POST' and request.url == url + '/api/files':
+            uploads.append(request.post_data_buffer)
+
+    sender.on('request', observe)
+    sender.evaluate('''() => {
+        const get = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+        window.latePermission = new Promise(resolve => { window.grantLate = resolve; });
+        navigator.mediaDevices.getUserMedia = async opts => {
+            window.testDevice = get(opts);
+            const stream = await window.testDevice;
+            window.testTrack = stream.getAudioTracks()[0];
+            await window.latePermission;
+            return stream;
+        };
+    }''')
+    sender.fill('#send-text', 'voice caption')
+    sender.click('#voice')
+    expect(sender.locator('#voice-stop')).to_be_disabled()
+    # Resolve device acquisition separately from handing the stream to the app.
+    # A missing test device must fail here instead of looking like a leaked microphone.
+    sender.evaluate("async () => { await window.testDevice; }")
+    assert sender.evaluate('testTrack.readyState') == 'live'
+    sender.click('#voice-cancel')
+    sender.evaluate('grantLate()')
+    assert sender.evaluate('testTrack.readyState') == 'ended'
+    sender.click('#voice')
+    expect(sender.locator('#voice-stop')).to_be_enabled()
+    sender.keyboard.press('Escape')
+    expect(sender.locator('#voice-dialog')).not_to_be_visible()
+    assert sender.evaluate('testTrack.readyState') == 'ended'
+    expect(sender.locator('#draft')).not_to_be_visible()
+    expect(sender.locator('#send-text')).to_have_value('voice caption')
+    sender.click('#voice')
+    expect(sender.locator('#voice-stop')).to_be_enabled()
+    sender.evaluate("window.dispatchEvent(new Event('qclb-background'))")
+    expect(sender.locator('#voice-dialog')).not_to_be_visible()
+    assert sender.evaluate('testTrack.readyState') == 'ended'
+    assert not uploads
+    sender.click('#voice')
+    expect(sender.locator('#voice-status')).to_contain_text('录音中')
+    expect(sender.locator('#voice-status')).not_to_contain_text('· 0 /')
+    sender.click('#voice-stop')
+    expect(sender.locator('#voice-use')).to_be_visible()
+    sender.evaluate("window.dispatchEvent(new Event('qclb-background'))")
+    expect(sender.locator('#voice-use')).to_be_visible()
+    assert sender.evaluate('testTrack.readyState') == 'ended'
+    expect(sender.locator('#voice-preview')).to_have_js_property('readyState', 4)
+    with sender.expect_download() as local:
+        sender.locator('#voice-preview').evaluate('''player => {
+            const link = document.createElement('a');
+            link.href = player.src;
+            link.download = 'test.webm';
+            link.click();
+        }''')
+    recording = local.value.path().read_bytes()
+    sender.click('#voice-use')
+    expect(sender.locator('#draft-summary')).to_contain_text('语音')
+    expect(sender.locator('#voice')).to_be_disabled()
+    assert recording and not uploads
+    sender.click('#send-btn')
+    expect(recipient.locator('.bubble').last).to_contain_text('voice caption')
+    expect(recipient.locator('.bubble audio')).to_have_count(0)
+    recipient.get_by_text('解密收听 · 语音', exact=False).click()
+    expect(recipient.locator('.bubble audio')).to_have_js_property('readyState', 4)
+    assert recipient.evaluate("document.querySelector('.bubble audio').paused")
+    with recipient.expect_download() as download:
+        recipient.get_by_text('保存 · 语音', exact=False).click()
+    assert download.value.path().read_bytes() == recording
+    assert len(uploads) == 1 and len(uploads[0]) == len(recording) + 16 and recording not in uploads[0]
+    assert recipient.evaluate('document.body.scrollWidth <= innerWidth')
+    sender.remove_listener('request', observe)
+    sender.context.clear_permissions()
+    print('voice cancellation, microphone release, encrypted audio and manual playback OK', flush=True)
