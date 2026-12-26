@@ -106,6 +106,8 @@ form#auth-form button { width: 100%; padding: 8px; margin-top: 4px; }
 .reactions button[aria-pressed=true], #reaction-options button[aria-pressed=true] { background:#e1eeff; border-color:#1f6feb; }
 #reaction-people { max-height:40dvh; overflow:auto; overflow-wrap:anywhere; }
 #draft, .pending { background:#f8fbff; border-top:1px solid #d7e2f2; }
+.pending progress { width:min(100px,20vw); height:8px; accent-color:#1f6feb; }
+.pending button { flex:none; }
 #queue { max-height:25%; overflow:auto; }
 #attach, #voice { flex:none; width:40px; padding:0; font-size:20px; }
 #voice svg { vertical-align:middle; }

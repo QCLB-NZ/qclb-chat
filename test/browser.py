@@ -11,6 +11,7 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
 from browser_recovery import test_recovery
 from browser_voice import test_voice
+from browser_upload import test_upload
 
 root = Path(__file__).resolve().parents[1]
 password = 'example-test-only'
@@ -239,6 +240,7 @@ def run(browser, url, data):
         expect(page.locator('#messages')).not_to_contain_text('voice caption')
         expect(page.locator('.bubble audio')).to_have_count(0)
     print('group recall and audio disposal OK', flush=True)
+    test_upload(b, c)
     a.click('#group-edit')
     a.uncheck('#members input[value=bob]')
     a.click('#group-save')

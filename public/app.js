@@ -4,6 +4,7 @@ import { identityCode, drawCode, readCode } from './verify.js';
 import { parseLink, unpackLink } from './device-link.js';
 import { initDevices } from './devices.js';
 import { initVoice } from './voice.js';
+import { uploadChunks } from './upload.js';
 import { draftKey, localDrafts } from './drafts.js';
 import { reactionText, emojis, canReact, makeReaction, applyReaction, counts } from './reactions.js';
 import { backupEnvelope, readBackup, initBackupCheck } from './backup.js';
@@ -34,10 +35,11 @@ const S = {
 // ---------------- 通用 ----------------
 async function api(method, path, body, signal) {
   const headers = {};
-  if (body) headers['Content-Type'] = 'application/json';
+  const binary = body instanceof ArrayBuffer;
+  if (body) headers['Content-Type'] = binary ? 'application/octet-stream' : 'application/json';
   const requestToken = S.token;
   if (S.token) headers.Authorization = 'Bearer ' + S.token;
-  const res = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined, signal, cache: 'no-store' });
+  const res = await fetch(path, { method, headers, body:binary ? body : body ? JSON.stringify(body) : undefined, signal, cache:'no-store' });
   let data = {};
   try { data = await res.json(); } catch { /* ignore */ }
   if (!res.ok) {
@@ -423,6 +425,9 @@ function toggleDrafts() {
   } catch { toast('浏览器存储不可用'); }
 }
 async function logout(expired = false) {
+  for (const jobs of S.queue.values()) {
+    for (const job of jobs) { clearTimeout(job.retryTimer); job.uploadAbort?.abort(); }
+  }
   draftStore?.close();
   draftStore = null;
   $('storage-dialog').close();
@@ -567,6 +572,7 @@ async function syncState(r, token, gen) {
     const next = groups.get(name);
     if (next && (next.joined?.[S.me] ?? 1) === (previous.joined?.[S.me] ?? 1)) continue;
     if (S.active === name) closeConv();
+    for (const job of S.queue.get(name) || []) abandon(job);
     S.msgs.delete(name); S.drafts.delete(name); S.queue.delete(name);
     draftStore.forget(name);
     if (editing?.group === name) $('group-dialog').close();
@@ -1062,31 +1068,72 @@ function clearPending(name,id) {
   if (S.active === name) renderQueue();
   renderContacts();
 }
+function abandon(job) {
+  job.uploadAbort?.abort();
+  clearPending(job.name, job.id);
+  if (job.uploadId && current(job.token)) {
+    api('DELETE', '/api/files/upload?id=' + job.uploadId, null, AbortSignal.timeout(10000))
+      .catch(() => {}); // Busy, already bound or offline. Unbound files expire automatically.
+  }
+}
 function renderQueue() {
   const el = $('queue');
   el.replaceChildren();
   for (const job of S.queue.get(S.active) || []) {
     const line = document.createElement('div'); line.className = 'pending';
     const info = document.createElement('span');
-    info.textContent = (job.error || '发送中') + ' · ' + (job.reaction ? '表情回应' : job.file?.name || job.text);
+    const stage = job.uploadAbort ? (job.percent == null ? '正在加密' : '上传 ' + job.percent + '%') : '发送中';
+    info.textContent = (job.error || stage) + ' · ' + (job.reaction ? '表情回应' : job.file?.name || job.text);
     line.append(info);
+    if (job.percent != null && job.percent < 100) {
+      const meter = document.createElement('progress');
+      meter.max = 100; meter.value = job.percent;
+      meter.setAttribute('aria-label', '附件上传进度');
+      line.append(meter);
+    }
     if (job.error) {
       info.className = 'failed';
-      line.append(button('重试', () => { job.retries = 0; transmit(job); }), button('放弃', () => clearPending(job.name,job.id)));
-    }
+      line.append(button('重试', () => { job.retries = 0; transmit(job); }), button('放弃', () => abandon(job)));
+    } else if (job.uploadAbort) line.append(button('取消上传', () => abandon(job)));
     el.append(line);
   }
 }
 async function upload(job) {
-  const { ct, ...meta } = await Q.sealBytes(await job.file.arrayBuffer(), fileContext(job.from, job.id));
-  check(job.token);
-  const res = await fetch('/api/files', {
-    method:'POST', body:ct, signal:AbortSignal.timeout(120000),
-    headers:{ Authorization:'Bearer ' + job.token, 'Content-Type':'application/octet-stream' },
-  });
-  if (!res.ok) throw Object.assign(new Error('附件上传失败 (' + res.status + ')'), { status: res.status });
-  const { id } = await res.json();
-  return { ...meta, id, name:job.file.name, type:job.file.type };
+  const ctrl = job.uploadAbort = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(new DOMException('附件上传超时', 'TimeoutError')), 120000);
+  function refresh() {
+    if (current(job.token) && S.active === job.name) renderQueue();
+  }
+  function request(method, path, body) {
+    check(job.token);
+    ctrl.signal.throwIfAborted();
+    return api(method, path, body, ctrl.signal);
+  }
+  refresh();
+  try {
+    job.sealed ??= await Q.sealBytes(await job.file.arrayBuffer(), fileContext(job.from, job.id));
+    const { ct, ...meta } = job.sealed;
+    let id;
+    if (S.config.chunkSize && ct.byteLength > S.config.chunkSize) {
+      id = await uploadChunks({ clientId:job.id, ct, request, progress(uploadId, done, size) {
+        job.uploadId = uploadId;
+        job.percent = Math.floor(done * 100 / size);
+        refresh();
+      } });
+    } else {
+      job.percent = 0;
+      refresh();
+      ({ id } = await request('POST', '/api/files', ct));
+    }
+    ctrl.signal.throwIfAborted();
+    if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id)) throw new Error('未收到附件确认');
+    job.percent = 100;
+    return { ...meta, id, name:job.file.name, type:job.file.type };
+  } finally {
+    clearTimeout(timer);
+    job.uploadAbort = null;
+    refresh();
+  }
 }
 function onSend(ev) {
   ev.preventDefault();
@@ -1144,6 +1191,7 @@ async function transmit(job, refreshUpload = true) {
       attachment:job.attachment, reaction:job.reaction, clientId:id });
     clearPending(name,id);
   } catch (e) {
+    if (!current(token) || !S.queue.get(name)?.includes(job)) return;
     if (current(token) && e.code === 'MESSAGE_RECALLED') {
       clearPending(name, id);
       pollLoop();
@@ -1155,7 +1203,8 @@ async function transmit(job, refreshUpload = true) {
       job.busy = false;
       return await transmit(job, false);
     }
-    const transient = e instanceof TypeError || e.name === 'TimeoutError' ||
+    const chunkRetry = ['UPLOAD_BUSY','UPLOAD_OFFSET','UPLOAD_EXPIRED'].includes(e.code) && !job.body;
+    const transient = chunkRetry || e instanceof TypeError || e.name === 'TimeoutError' ||
       [408, 500, 502, 503, 504].includes(e.status);
     job.retries ??= 0;
     job.retryOnline = transient && job.retries < 3;
@@ -1164,7 +1213,7 @@ async function transmit(job, refreshUpload = true) {
       job.retryTimer = setTimeout(() => transmit(job), delay);
     }
     job.error = e.message || '发送失败';
-    if (current(token) && e.status === 409) pollLoop();
+    if (current(token) && e.status === 409 && !chunkRetry) pollLoop();
   } finally {
     job.busy = false;
     if (current(token) && S.active === name) renderQueue();
