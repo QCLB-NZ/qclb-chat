@@ -1,6 +1,6 @@
 # QCLB 端到端加密聊天（qclb-chat）
 
-> 状态：**Web、PWA 和 Android 调试版开发分支**，下列新增功能以仓库代码为准 · 线上地址：https://chat.0720xxz.com
+> **v0.2.0 公开体验版** · [下载与校验](https://github.com/QCLB-NZ/qclb-chat/releases) · [网页版](https://chat.0720xxz.com)
 > [开发交接](docs/CHAT-HANDOFF.md) · [协议说明](docs/CHAT-API.md) · [升级与回滚](docs/CHAT-UPGRADE.md) · [路线图](docs/ROADMAP.md)
 
 一个自建的团队内部通讯工具：消息在客户端用 WebCrypto 加密后才上传，服务器只保存密文与路由所需的元数据。
@@ -24,6 +24,10 @@
 见 [Android 构建与验证](android/README.md)。内置本次提交的静态前端，使用固定的 HTTPS 聊天 API。GitHub Actions 生成独立包名的调试版，仅供开发验证。
 
 在支持提醒接口的服务器上登录后，打开「账号与设备 → 开启后台提醒」。应用使用 Android 前台服务直接连接自建接口，无需 FCM 或其他厂商服务。默认关闭，系统通知只显示有新动态。每次最长 6 小时，实际时长受系统和网络影响。可在通知栏或账号页停止。
+
+## 本机快速试用
+
+使用 Node.js 22 或 24。Windows 双击 `Start-Windows.cmd`，其他平台执行 `npm run demo`。用终端打印的本地地址注册一个测试账号，然后给 `local.demo` 发文字。试用助手是独立的本机客户端，使用相同的加密接口。服务只绑定回环地址，端口随机分配，正常退出后清理临时服务端数据。建议使用隐私窗口，关闭后再清理浏览器中的试用身份。不要输入真实口令。常规 `npm start` 不会创建助手。
 
 ## 快速开始
 
