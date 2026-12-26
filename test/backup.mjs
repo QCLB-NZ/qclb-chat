@@ -141,3 +141,26 @@ test('restore CLI refuses an altered backup and never prints its data', t => {
   assert.equal(fs.existsSync(next), false);
   assert.doesNotMatch(failure.stdout + failure.stderr, /alice|bob|private-test-value|other private file/);
 });
+
+test('opt-in restore clears only the staged session table and rejects unknown options', t => {
+  const { root, dest, file, files } = fixture(t);
+  const original = JSON.parse(fs.readFileSync(path.join(root, 'db.json'), 'utf8'));
+  const { sha256 } = create(root, dest);
+  const output = dest + '-new-logins';
+  const run = flag => spawnSync(process.execPath, ['tools/backup.mjs', 'restore', dest, output, sha256, flag],
+    { encoding:'utf8' });
+  assert.equal(run('--drop-session').status, 1);
+  assert.ok(!fs.existsSync(output));
+  const result = run('--drop-sessions');
+  assert.equal(result.status, 0);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.sessions, 0);
+  assert.equal(report.droppedSessions, 2);
+  assert.equal(report.sha256, sha256);
+  assert.doesNotMatch(result.stdout + result.stderr, /alice|bob|private-test-value|other private file/);
+  const restored = path.join(output, 'data');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(restored, 'db.json'))), { ...original, sessions:{} });
+  assert.deepEqual(fs.readFileSync(path.join(restored, 'attachments', file)), fs.readFileSync(path.join(files, file)));
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, 'db.json'))), original);
+  assert.equal(verify(dest, sha256).sessions, 2);
+});

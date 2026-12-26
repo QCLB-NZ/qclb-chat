@@ -207,6 +207,20 @@ try {
         (await Q.decryptMessage(bBase, feed.data.messages[1])).t === SECRET_2 &&
         verify(target, snapshot.sha256).messages === 2 && fs.readFileSync(dbFile, 'utf8') === JSON.stringify(legacy));
     } finally { await stop(); }
+    const fresh = path.join(trial, 'require-login');
+    const report = restore(target, fresh, snapshot.sha256, '--drop-sessions');
+    try {
+      await start(false, 8, path.join(fresh, 'data'));
+      const former = await Promise.all([alice,bob,carol].map(c => api('GET', '/api/me', null, c.token)));
+      check('选择恢复后重登时所有旧会话均失效，源备份仍包含原记录',
+        former.every(res => res.status === 401) && report.sessions === 0 &&
+        report.droppedSessions === snapshot.sessions && verify(target, snapshot.sha256).sessions === snapshot.sessions);
+      const login = await api('POST', '/api/login', { username:'bob', auth:bob.auth });
+      const feed = await api('GET', '/api/messages?revision=', null, login.data.token);
+      check('恢复后原账号使用原凭据重新登录，仍可解密原历史',
+        login.status === 200 && feed.status === 200 && feed.data.messages.length === 2 &&
+        (await Q.decryptMessage(bBase, feed.data.messages[0])).t === SECRET_1);
+    } finally { await stop(); }
   } finally { fs.rmSync(trial, { recursive:true, force:true }); }
   await start();
   const upgraded = await api('GET', '/api/messages?revision=', null, bob.token);

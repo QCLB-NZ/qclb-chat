@@ -141,7 +141,8 @@ export function verify(snapshot, expected) {
 
 // Restore to a new, private parent only. Never merge into an existing tree,
 // start the server, or run migrations against the restored files.
-export function restore(snapshot, output, expected) {
+export function restore(snapshot, output, expected, option) {
+  requireCheck(option === undefined || option === '--drop-sessions', '不支持的恢复选项');
   requireCheck(typeof expected === 'string' && /^[a-f0-9]{64}$/.test(expected), '恢复需要单独保存的清单 SHA-256');
   const root = directory(snapshot);
   const dest = newLocation(root, output);
@@ -152,6 +153,20 @@ export function restore(snapshot, output, expected) {
   requireCheck(isDeepStrictEqual(copied, original.files) &&
     isDeepStrictEqual(inventory(staged), original.files), '恢复副本与清单不一致');
   const result = verify(root, expected);
+  if (option === '--drop-sessions') {
+    // Replaying a snapshot can otherwise bring back sessions revoked since
+    // the backup. Change only the private, verified copy, before publication.
+    const withoutSessions = { ...original.db, sessions:{} };
+    const bytes = Buffer.from(JSON.stringify(withoutSessions));
+    fs.writeFileSync(path.join(staged, 'db.json'), bytes, { flush:true });
+    const updated = inventory(staged);
+    const files = original.files.map(f => f.path === 'db.json'
+      ? { ...f, size:bytes.length, sha256:digest(bytes) } : f);
+    requireCheck(isDeepStrictEqual(updated, files) &&
+      isDeepStrictEqual(database(staged, updated), withoutSessions), '恢复时清除会话后的复核失败');
+    result.droppedSessions = result.sessions;
+    result.sessions = 0;
+  }
   // The final name is published only after the copy and source both verify.
   fs.renameSync(staged, path.join(dest, 'data'));
   return result;
@@ -233,10 +248,10 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   const [command, root, ...args] = process.argv.slice(2);
   try {
     const valid = (command === 'create' && args.length === 1 && args[0]) ||
-      (command === 'restore' && args.length === 2 && args[0]) ||
+      (command === 'restore' && [2, 3].includes(args.length) && args[0]) ||
       (['verify','rehearse'].includes(command) && args.length <= 1);
     requireCheck(root && valid,
-      '用法为 create 数据目录 新目录、verify|rehearse 备份目录 [清单摘要] 或 restore 备份目录 新目录 清单摘要');
+      '用法为 create 数据目录 新目录、verify|rehearse 备份目录 [清单摘要] 或 restore 备份目录 新目录 清单摘要 [--drop-sessions]');
     const result = await ({ create, verify, rehearse, restore })[command](root, ...args);
     console.log(JSON.stringify(result, null, 2));
   } catch (error) {
