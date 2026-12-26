@@ -124,3 +124,18 @@ dialog h2 { margin-top:0; font-size:19px; }
 #offline-list { max-height:55vh; overflow:auto; list-style:none; padding:0; }
 #offline-list li { padding:10px 0; border-top:1px solid #d8dee4; white-space:pre-wrap; overflow-wrap:anywhere; }
 #offline-list small { color:#576674; }
+
+/* 已登录设备 */
+.dialog-head, .device-actions, #devices-list li { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+.dialog-head h2 { margin:0; }
+#devices-list { list-style:none; padding:0; max-height:36dvh; overflow-y:auto; }
+#devices-list li { padding:12px 0; border-bottom:1px solid #d8dee4; }
+#devices-list small { display:block; color:#576574; font-size:12px; margin-top:4px; }
+#devices-list li > :last-child { flex:none; }
+.device-current { color:#126441; background:#e0f5ec; padding:4px 10px; border-radius:10px; }
+.device-exit { color:#aa2332; }
+button.danger { color:white; background:#b42334; border-color:#b42334; }
+#revoke-form { background:#f7f9fc; padding:14px; border-radius:10px; margin-top:16px; }
+#revoke-form label { margin:12px 0; display:block; }
+#revoke-form input { margin-top:4px; }
+#devices-status { margin:12px 0 0; font-size:13px; }

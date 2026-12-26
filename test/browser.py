@@ -215,9 +215,11 @@ def run(browser, url, data):
     expect(a.locator('#send-btn')).to_be_enabled()
     print('QR explicit key confirmation OK')
     assert a.evaluate('''async () => {
-        const cache = await caches.open('qclb-shell-v4');
+        const versions = (await caches.keys()).filter(k => k.startsWith('qclb-shell-'));
+        if (versions.length !== 1) return false;
+        const cache = await caches.open(versions[0]);
         const urls = (await cache.keys()).map(r => new URL(r.url).pathname);
-        return ['/app.js','/verify.js','/vendor/jsQR.js','/vendor/qrcode.js'].every(u => urls.includes(u)) && !urls.some(u => u.startsWith('/api/'));
+        return ['/app.js','/verify.js','/devices.js','/vendor/jsQR.js','/vendor/qrcode.js'].every(u => urls.includes(u)) && !urls.some(u => u.startsWith('/api/'));
     }''')
     assert a.evaluate("localStorage.getItem('qclb.cache.v1.alice')") is None
     a.once('dialog', lambda dialog: dialog.accept())
@@ -265,6 +267,40 @@ def run(browser, url, data):
         a.click('#cache-toggle')
     assert a.evaluate("localStorage.getItem('qclb.cache.v1.alice')") is None
     print('offline cache, clear, backup validation and restore OK')
+    # Independent cookie/storage contexts for two devices of the same user.
+    second = browser.new_context(viewport={'width': 360, 'height': 740},
+                                 user_agent='Mozilla/5.0 (Android 14) Chrome/140.0')
+    mobile = second.new_page()
+    mobile.set_default_timeout(12000)
+    mobile.on('pageerror', lambda e: errors.append(str(e)))
+    mobile.goto(url)
+    mobile.set_input_files('#f-import', {'name':'key.json','mimeType':'application/json','buffer':original})
+    expect(mobile.locator('#cancel-import')).to_be_visible()
+    mobile.fill('#f-password', password)
+    mobile.click('#auth-submit')
+    expect(mobile.locator('#connection')).to_contain_text('已连接')
+    contact(mobile, 'bob')
+    send(mobile, 'from my second login')
+    contact(a, 'bob')
+    expect(a.locator('.mine .bubble').last).to_have_text('from my second login')
+    a.click('#devices-open')
+    expect(a.locator('.device-current')).to_have_count(1)
+    a.locator('#devices-list li').filter(has_text='Android').get_by_role('button', name='退出').click()
+    a.fill('#revoke-password', 'wrong-account-password')
+    a.click('#revoke-submit')
+    expect(a.locator('#devices-status')).to_contain_text('口令验证失败')
+    expect(a.locator('#revoke-password')).to_have_value('')
+    expect(mobile.locator('#chat-view')).to_be_visible()
+    a.fill('#revoke-password', password)
+    a.click('#revoke-submit')
+    expect(a.locator('#devices-status')).to_contain_text('已退出 1 个会话')
+    expect(mobile.locator('#auth-view')).to_be_visible()
+    expect(mobile.locator('#messages')).to_be_empty()
+    expect(a.locator('#devices-list')).not_to_contain_text('Android')
+    a.click('#devices-close')
+    send(a, 'still signed in')
+    second.close()
+    print('two sessions, own messages and remote sign-out OK')
     assert not errors, errors
     for f in Path(data).rglob('*'):
         if f.is_file():

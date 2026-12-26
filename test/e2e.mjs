@@ -281,12 +281,70 @@ try {
   fs.rmdirSync(blocked);
   check('清理未提交的过期上传', !fs.existsSync(attachmentPath(orphan)));
 
+  console.log('\n[会话] 多端登录、持久化和远程退出');
+  async function signIn(client) {
+    const result = await api('POST', '/api/login', { username:client.username, auth:client.auth });
+    if (result.status !== 200) throw new Error('登录失败 ' + result.status);
+    return result.data.token;
+  }
+  const sessions = async token => (await api('GET', '/api/sessions', null, token)).data.sessions;
+  const revoke = (token, data) => api('POST', '/api/sessions/revoke', data, token);
+  const aliceSecond = await signIn(alice);
+  const bobSecond = await signIn(bob);
+  const aliceSessions = await sessions(alice.token);
+  const aliceOther = aliceSessions.find(s => !s.current);
+  check('只显示本账号，标明本机，隐藏 token、哈希和 IP',
+    aliceSessions.length === 2 && aliceSessions[0].current && aliceOther.id.length === 32 &&
+    aliceSessions.every(s => Object.keys(s).sort().join(',') === 'createdAt,current,device,expiresAt,id') &&
+    !JSON.stringify(aliceSessions).includes(aliceSecond));
+  check('其他端看到相同的会话标识', (await sessions(aliceSecond))[0].id === aliceOther.id);
+  check('拒绝退出当前登录', (await revoke(alice.token, { id:aliceSessions[0].id, auth:alice.auth })).status === 404);
+  check('拒绝退出其他账号的会话', (await revoke(bob.token, { id:aliceOther.id, auth:bob.auth })).status === 404);
+  check('远程退出需再次验证口令', (await revoke(alice.token, { id:aliceOther.id, auth:bob.auth })).status === 403);
+  check('拒绝模糊的退出范围', (await revoke(alice.token, { id:aliceOther.id, others:true, auth:alice.auth })).status === 400);
+  const otherPoll = api('GET', '/api/messages?since=999999&wait=5', null, aliceSecond);
+  await new Promise(resolve => setTimeout(resolve, 100));
+  const revokeTime = Date.now();
+  const signout = await revoke(alice.token, { id:aliceOther.id, auth:alice.auth });
+  check('退出指定会话立即终止在途轮询', signout.data.revoked === 1 &&
+    (await otherPoll).status === 401 && Date.now() - revokeTime < 3000);
+  check('退出后无法继续 API 操作', (await api('GET', '/api/me', null, aliceSecond)).status === 401);
+  const aliceThird = await signIn(alice);
+  await signIn(alice);
+  fs.mkdirSync(tmp);
+  try {
+    check('远程退出写盘失败时保留会话',
+      (await revoke(alice.token, { others:true, auth:alice.auth })).status === 500 &&
+      (await sessions(aliceThird)).length === 3);
+  } finally { fs.rmdirSync(tmp); }
+  check('一键退出其他会话并保留本机',
+    (await revoke(alice.token, { others:true, auth:alice.auth })).data.revoked === 2 &&
+    (await sessions(alice.token)).length === 1);
+  await stop();
+  await start();
+  check('重启后退出状态仍有效，未波及其他账号',
+    (await api('GET','/api/me',null,aliceThird)).status === 401 &&
+    (await sessions(bobSecond)).length === 2);
+  check('未经登录不可读取设备列表', (await api('GET', '/api/sessions')).status === 401);
+  check('非对象 JSON 返回客户端错误',
+    (await api('POST', '/api/sessions/revoke', [], alice.token)).status === 400);
+
   console.log('\n[6] 换钥');
   const newId = await Q.generateIdentity();
+  check('密钥版本不符时不覆盖公钥',
+    (await api('PUT', '/api/keys', { auth:bob.auth, pubKey:newId.pubJwk, previous:'stale' }, bob.token)).status === 409);
+  fs.mkdirSync(tmp);
+  try {
+    check('换钥落盘失败时保留旧公钥和会话',
+      (await api('PUT', '/api/keys', { auth:bob.auth, pubKey:newId.pubJwk, previous:keys.bob }, bob.token)).status === 500 &&
+      (await api('GET', '/api/me', null, bobSecond)).data.pubKey.x === dir.bob.x);
+  } finally { fs.rmdirSync(tmp); }
   r = await api('PUT', '/api/keys', { auth: await Q.deriveAuth('bob', 'x-wrong-x'), pubKey: newId.pubJwk }, bob.token);
   check('换钥需要正确口令', r.status === 401);
   r = await api('PUT', '/api/keys', { auth: bob.auth, pubKey: newId.pubJwk }, bob.token);
   check('bob 换钥成功', r.status === 200);
+  check('换钥后其他会话全部失效', (await api('GET','/api/me',null,bobSecond)).status === 401 &&
+    (await sessions(bob.token)).length === 1);
   check('换钥后拒绝旧单聊密钥', (await post(direct)).status === 409);
   check('换钥后拒绝旧群封装', (await post({ ...body, version: 3, file: undefined,
     clientId: randomUUID() })).status === 409);

@@ -145,12 +145,17 @@ function readJson(req) {
     let size = 0; const chunks = [];
     req.on('data', (c) => {
       size += c.length;
-      if (size > CFG.maxBody) { reject(new HttpError(413, '请求体过大')); req.destroy(); return; }
+      if (size > CFG.maxBody) { reject(new HttpError(413, '请求体过大')); return; }
       chunks.push(c);
     });
     req.on('end', () => {
       if (!chunks.length) return resolve({});
-      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+      try {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (!body || typeof body !== 'object' || Array.isArray(body))
+          return reject(new HttpError(400, '请求需要 JSON 对象'));
+        resolve(body);
+      }
       catch { reject(new HttpError(400, 'JSON 格式错误')); }
     });
     req.on('error', reject);
@@ -162,7 +167,7 @@ function authUser(req) {
   if (!m) throw new HttpError(401, '未登录');
   const key = sha256hex(m[1]); // 数据库里只存 token 的哈希
   const s = db.sessions[key];
-  if (!s || s.exp < Date.now() || !db.users[s.u]) {
+  if (!s || s.exp <= Date.now() || !validUser(s.u)) {
     if (s) { delete db.sessions[key]; save(); }
     throw new HttpError(401, '登录已过期');
   }
@@ -301,6 +306,66 @@ const attachmentRoutes = {
     fs.createReadStream(filePath(m.file)).on('error', () => res.destroy()).pipe(res);
   },
 };
+// Session handles are stable across restarts, but are neither bearer tokens nor
+// the hashes used for authentication. Legacy records do not need a migration.
+const sessionHandle = key => sha256hex('qclb/session/v1|' + key).slice(0, 32);
+function deviceName(req) {
+  const ua = req.headers['user-agent'] || '';
+  const platform = /Android/.test(ua) ? 'Android' : /iPhone|iPad|iPod/.test(ua) ? 'iOS' :
+    /Windows/.test(ua) ? 'Windows' : /Macintosh/.test(ua) ? 'macOS' : /Linux/.test(ua) ? 'Linux' : '';
+  const browser = /Edg[A-Za-z]*\//.test(ua) ? 'Edge' : /Firefox|FxiOS/.test(ua) ? 'Firefox' :
+    /Chrome|CriOS/.test(ua) ? 'Chrome' : /Safari/.test(ua) ? 'Safari' : '';
+  return [platform, browser].filter(Boolean).join(' · ') || '其他客户端';
+}
+
+function reauthenticate(me, auth, status = 403) {
+  const u = db.users[me.username];
+  const key = 'reauth:' + me.sessionKey;
+  if (limited(key, 8, 600000)) throw new HttpError(429, '尝试次数过多，请稍后再试');
+  if (!isB64(auth, 32) || !crypto.timingSafeEqual(
+    Buffer.from(hashAuth(auth, u.salt), 'base64'), Buffer.from(u.hash, 'base64')))
+    throw new HttpError(status, '口令验证失败');
+  resetLimit(key);
+}
+
+function endSessions(keys, next = db) {
+  const sessions = { ...db.sessions };
+  for (const key of keys) delete sessions[key];
+  saveNow({ ...next, sessions });
+  for (const w of waiters) if (keys.has(w.sessionKey)) answer(w, true);
+}
+
+const sessionRoutes = {
+  'GET /api/sessions': async req => {
+    const me = authUser(req);
+    const now = Date.now();
+    const sessions = [];
+    for (const [key, s] of Object.entries(db.sessions)) {
+      if (s.u !== me.username || s.exp <= now) continue;
+      sessions.push({ id: sessionHandle(key), current: key === me.sessionKey,
+        device: s.device || '旧版客户端', createdAt: s.createdAt || null, expiresAt: s.exp });
+    }
+    sessions.sort((a,b) => Number(b.current) - Number(a.current) || b.expiresAt - a.expiresAt);
+    return { sessions };
+  },
+  'POST /api/sessions/revoke': async req => {
+    authUser(req);
+    const { id, others, auth } = await readJson(req);
+    const me = authUser(req);
+    const one = typeof id === 'string' && /^[a-f0-9]{32}$/.test(id) && others === undefined;
+    if (!one && !(others === true && id === undefined)) throw new HttpError(400, '请选择要退出的其他会话');
+    reauthenticate(me, auth);
+    const keys = new Set();
+    for (const [key, s] of Object.entries(db.sessions)) {
+      if (key === me.sessionKey || s.u !== me.username) continue;
+      if (others || id === sessionHandle(key)) keys.add(key);
+    }
+    if (one && !keys.size) throw new HttpError(404, '该会话不存在或已退出');
+    if (keys.size) endSessions(keys);
+    return { revoked: keys.size };
+  },
+};
+
 // ---------------- 路由 ----------------
 const routes = {
   'GET /api/health': async () => ({ ok: true, time: Date.now() }),
@@ -317,11 +382,12 @@ const routes = {
     if (!isB64(auth, 32)) throw new HttpError(400, 'auth 格式错误');
     const pk = normalizePubJwk(pubKey);
     if (!pk) throw new HttpError(400, '公钥格式错误（需要 P-256 JWK 公钥）');
-    if (db.users[username]) throw new HttpError(409, '用户名已被占用');
+    if (Object.hasOwn(db.users, username)) throw new HttpError(409, '用户名已被占用');
     const salt = crypto.randomBytes(16).toString('base64');
     const now = Date.now();
-    db.users[username] = { username, salt, hash: hashAuth(auth, salt), pubKey: pk, createdAt: now, keyUpdatedAt: now };
-    save(); directoryChanged();
+    const user = { username, salt, hash: hashAuth(auth, salt), pubKey: pk, createdAt: now, keyUpdatedAt: now };
+    saveNow({ ...db, users: { ...db.users, [username]: user } });
+    directoryChanged();
     return { ok: true, user: publicUser(db.users[username]) };
   },
 
@@ -332,7 +398,7 @@ const routes = {
     const lk = 'login:' + ip + ':' + username;
     if (limited('loginip:' + ip, 30, 600_000) || limited(lk, 8, 600_000))
       throw new HttpError(429, '尝试次数过多，请 10 分钟后再试');
-    const u = db.users[username];
+    const u = validUser(username) && db.users[username];
     // 用户不存在时也做一次 scrypt，避免通过耗时判断用户是否存在
     const salt = u ? u.salt : 'AAAAAAAAAAAAAAAAAAAAAA==';
     const h = Buffer.from(hashAuth(auth, salt), 'base64');
@@ -340,15 +406,15 @@ const routes = {
     if (!ok) throw new HttpError(401, '用户名或口令错误');
     resetLimit(lk);
     const token = crypto.randomBytes(32).toString('base64url');
-    db.sessions[sha256hex(token)] = { u: username, exp: Date.now() + CFG.sessionTtlMs, ip };
-    save();
+    const createdAt = Date.now();
+    const session = { u: username, createdAt, exp: createdAt + CFG.sessionTtlMs, device: deviceName(req) };
+    saveNow({ ...db, sessions: { ...db.sessions, [sha256hex(token)]: session } });
     return { token, user: publicUser(u) };
   },
 
   'POST /api/logout': async (req) => {
     const me = authUser(req);
-    delete db.sessions[me.sessionKey]; save();
-    for (const w of waiters) if (w.req.headers.authorization === req.headers.authorization) answer(w, true);
+    endSessions(new Set([me.sessionKey]));
     return { ok: true };
   },
 
@@ -362,19 +428,25 @@ const routes = {
 
   // 替换自己的公钥（换设备/丢失本地密钥时），需要再次提供口令认证值
   'PUT /api/keys': async (req) => {
+    authUser(req);
+    const { auth, pubKey, previous } = await readJson(req);
     const me = authUser(req);
-    const { auth, pubKey } = await readJson(req);
+    reauthenticate(me, auth, 401);
     const u = db.users[me.username];
-    if (!isB64(auth, 32) || !crypto.timingSafeEqual(
-      Buffer.from(hashAuth(auth, u.salt), 'base64'), Buffer.from(u.hash, 'base64')))
-      throw new HttpError(401, '口令验证失败');
     const pk = normalizePubJwk(pubKey);
     if (!pk) throw new HttpError(400, '公钥格式错误');
-    u.pubKey = pk; u.keyUpdatedAt = Date.now();
-    save(); directoryChanged();
-    return { ok: true, user: publicUser(u) };
+    if (previous !== undefined && previous !== u.pubKey.x + '.' + u.pubKey.y)
+      throw new HttpError(409, '密钥已在其他设备更新，请重新登录');
+    if (pk.x === u.pubKey.x && pk.y === u.pubKey.y) return { ok: true, user: publicUser(u) };
+    const updated = { ...u, pubKey: pk, keyUpdatedAt: Date.now() };
+    const removed = new Set(Object.keys(db.sessions).filter(key =>
+      key !== me.sessionKey && db.sessions[key].u === me.username));
+    endSessions(removed, { ...db, users: { ...db.users, [me.username]: updated } });
+    directoryChanged();
+    return { ok: true, user: publicUser(updated) };
   },
 
+  ...sessionRoutes,
   ...attachmentRoutes,
 
   // 群主创建 / 更新成员。每次更新必须提交新版本和新的加密群名。
@@ -462,10 +534,10 @@ const routes = {
   },
 
   'GET /api/messages': async (req, res, url) => {
-    const { username: u } = authUser(req);
+    const { username: u, sessionKey } = authUser(req);
     const since = Math.max(0, Number(url.searchParams.get('since')) || 0);
     const wait = Math.min(CFG.longPollMaxSec, Math.max(0, Number(url.searchParams.get('wait')) || 0));
-    const w = { u, since, req, res, rev: url.searchParams.get('revision') };
+    const w = { u, sessionKey, since, req, res, rev: url.searchParams.get('revision') };
     if (answer(w, !wait)) return;
     w.timer = setTimeout(() => answer(w, true), wait * 1000);
     waiters.add(w);
@@ -495,15 +567,17 @@ function serveStatic(req, res, pathname) {
       'Cache-Control': 'no-cache',
     });
     if (req.method === 'HEAD') return res.end();
-    fs.createReadStream(file).pipe(res);
+    fs.createReadStream(file).on('error', () => res.destroy()).pipe(res);
   });
 }
 
 // ---------------- 服务器 ----------------
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, 'http://x');
-  const handler = routes[req.method + ' ' + url.pathname];
   try {
+    let url;
+    try { url = new URL(req.url, 'http://x'); }
+    catch { throw new HttpError(400, '路径错误'); }
+    const handler = routes[req.method + ' ' + url.pathname];
     if (handler) {
       const out = await handler(req, res, url);
       if (out !== undefined) send(res, 200, out);

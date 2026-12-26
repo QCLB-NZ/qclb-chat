@@ -2,6 +2,13 @@
 
 本页接口均要求 Authorization 请求头携带 Bearer 令牌。除附件字节外使用 JSON。密文字段使用标准 Base64，单聊和成员封装使用 16 字节 salt、12 字节 iv 及包含认证标签的 ct。客户端实现见 public/qcrypto.js。
 
+## 设备与会话
+
+- GET /api/sessions 返回当前账号未过期的 sessions，当前会话排第一。每项有 id、current、device、createdAt、expiresAt，时间以毫秒计。旧记录没有登录时间时 createdAt 为 null。id 仅用于选择会话，不能代替令牌。系统和浏览器名来自粗略识别，不用于授权。
+- POST /api/sessions/revoke 传入 {id, auth} 退出一条其他会话，或传入 {others:true, auth} 退出其他所有会话。auth 为登录时使用的派生认证值，需重新输入口令。成功时返回 {revoked:数量}。口令不符返回 403，指定自己或不可见的会话返回 404。服务端完成持久化后立即以 401 结束被退出会话的未完成长轮询。
+- PUT /api/keys 可带 previous（原公钥的 x.y）防止并发换钥覆盖。原公钥与服务端不一致时返回 409。变更公钥会在同一次写盘中撤销该账号除请求者之外的所有会话；提交相同公钥不会注销其他设备。
+- 退出登录无法清除离线设备已保存的私钥、缓存和文件，也不会阻止知道口令的人再次登录。无法连接服务端时应在联网设备上复查会话状态。
+
 ## 增量同步与回执
 
 - GET /api/messages?since=0&revision=&wait=0 首次同步。后续 since 使用已处理的最后一条消息编号，每页最多 200 条，wait 上限 30 秒。旧客户端省略 revision 仅获取单聊。

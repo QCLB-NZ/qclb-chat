@@ -1,6 +1,7 @@
 // QCLB 前端：UI、状态、长轮询。所有加密运算在 qcrypto.js 中完成。
 // 渲染一律使用 textContent，不使用 innerHTML，防止 XSS 窃取内存中的私钥。
 import { identityCode, drawCode, readCode } from './verify.js';
+import { initDevices } from './devices.js';
 import * as Q from './qcrypto.js';
 
 const $ = (id) => document.getElementById(id);
@@ -112,10 +113,10 @@ async function register(username, password, invite) {
   localStorage.setItem(LS_ID(username), JSON.stringify(blob));
 }
 
-async function replaceServerKey(username, password) {
+async function replaceServerKey(username, password, previous) {
   const id = await Q.generateIdentity();
   const blob = await Q.wrapIdentity(id.privateKey, id.pubJwk, username, password);
-  await api('PUT', '/api/keys', { auth: await Q.deriveAuth(username, password), pubKey: id.pubJwk });
+  await api('PUT', '/api/keys', { auth: await Q.deriveAuth(username, password), pubKey: id.pubJwk, previous });
   localStorage.setItem(LS_ID(username), JSON.stringify(blob));
   localStorage.removeItem(LS_BACKUP(username));
   localStorage.removeItem(cacheKey(username));
@@ -130,13 +131,14 @@ async function login(username, password) {
     const imported = S.importedBlob && S.importedBlob.username === username ? S.importedBlob : null;
     let blob = imported || JSON.parse(localStorage.getItem(LS_ID(username)) || 'null');
 
+    const previousKey = r.user.pubKey.x + '.' + r.user.pubKey.y;
     const needsNewKey = !blob;
     if (!blob) {
       const ok = confirm(`本浏览器没有 ${username} 的身份私钥。\n\n` +
         `· 如果你有密钥备份文件：点“取消”，再用“导入密钥备份”。\n` +
         `· 点“确定”将生成新密钥并替换服务器上的公钥：之前的消息将无法解密，联系人会看到“密钥已变更”警告。`);
       if (!ok) throw new Error('已取消登录');
-      blob = await replaceServerKey(username, password);
+      blob = await replaceServerKey(username, password, previousKey);
     }
 
     const id = await Q.unwrapIdentity(blob, username, password);
@@ -156,7 +158,7 @@ async function login(username, password) {
       const ok = confirm('服务器上登记的公钥与本机私钥不一致（可能你在其他设备重新生成过密钥）。\n\n' +
         '点“确定”：用本机密钥覆盖服务器公钥（其他设备上的密钥随之失效）。\n点“取消”：放弃登录。');
       if (!ok) throw new Error('已取消登录');
-      await api('PUT', '/api/keys', { auth, pubKey: id.pubJwk });
+      await api('PUT', '/api/keys', { auth, pubKey: id.pubJwk, previous:previousKey });
     }
     if (imported) {
       localStorage.setItem(LS_ID(username), JSON.stringify(blob));
@@ -282,7 +284,9 @@ async function offlineRead() {
   } catch (err) { authMsg(err.name === 'Error' ? err.message : '缓存无法解锁，可能已损坏或更换密钥'); }
 }
 
+let closeDevices;
 async function logout(expired = false) {
+  closeDevices?.();
   ++cacheRevision;
   clearTimeout(cacheTimer);
   const token = S.token;
@@ -936,7 +940,7 @@ async function init() {
     $('auth-submit').disabled = true;
     return;
   }
-  try { S.config = await api('GET', '/api/config'); } catch { /* ignore */ }
+  closeDevices = initDevices({ api, session:() => ({ username:S.me, token:S.token }) });
   $('tab-login').addEventListener('click', () => setMode('login'));
   $('tab-register').addEventListener('click', () => setMode('register'));
   $('auth-form').addEventListener('submit', onAuthSubmit);
@@ -1017,6 +1021,11 @@ async function init() {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('send-form').requestSubmit(); }
   });
   setMode('login');
+  // A slow server must not block the offline reader or native form guards.
+  api('GET', '/api/config', null, AbortSignal.timeout(8000)).then(config => {
+    S.config = config;
+    if (S.mode === 'register') document.querySelector('.invite-row').classList.toggle('hidden', !config.inviteRequired);
+  }).catch(() => {});
   if ('serviceWorker' in navigator) {
     try {
       S.swReg = await navigator.serviceWorker.register('/sw.js');

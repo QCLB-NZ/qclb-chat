@@ -49,6 +49,7 @@
         <div class="me-actions">
           <button id="btn-export" type="button">导出密钥备份</button>
           <button id="cache-toggle" type="button">开启缓存</button>
+          <button id="devices-open" type="button">设备</button>
           <button id="btn-logout" type="button">退出</button>
         </div>
       </header>
@@ -87,6 +88,27 @@
     </main>
   </section>
 
+  <dialog id="devices-dialog" aria-labelledby="devices-title">
+    <div class="dialog-head">
+      <h2 id="devices-title">已登录设备</h2>
+      <button id="devices-close" type="button">关闭</button>
+    </div>
+    <p class="muted">每次登录对应一个会话。退出会停止同步，无法删除该设备上已有的密钥、缓存或下载。</p>
+    <ul id="devices-list"></ul>
+    <div class="device-actions">
+      <button id="devices-refresh" type="button">刷新</button>
+      <button id="revoke-others" class="device-exit" type="button" hidden>退出其他所有会话</button>
+    </div>
+    <form id="revoke-form" hidden>
+      <strong id="revoke-title"></strong>
+      <label>重新输入账号口令<input id="revoke-password" type="password" autocomplete="current-password" required minlength="8"></label>
+      <div class="device-actions">
+        <button id="revoke-cancel" type="button">取消</button>
+        <button id="revoke-submit" class="danger" type="submit">确认退出</button>
+      </div>
+    </form>
+    <p id="devices-status" role="status"></p>
+  </dialog>
   <dialog id="offline-dialog" aria-label="离线缓存">
     <div class="tools"><strong>离线缓存 · 只读</strong><button id="offline-close">关闭</button></div>
     <p class="muted">仅显示近 7 天的单聊文字，最新在前。未与服务器同步。</p>
