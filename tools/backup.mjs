@@ -79,8 +79,12 @@ function database(root, files) {
     previous = m.id;
     if (!m.file) continue;
     const size = sizes.get('attachments/' + m.file);
+    const chunk = 512 * 1024, count = Math.ceil(size / chunk);
+    const plain = size - count * 16;
+    const validSize = m.fileVersion === 2 ? plain > 8 * 1024 * 1024 && plain <= 64 * 1024 * 1024 &&
+      size - (count-1) * chunk > 16 : m.fileVersion === undefined && size >= 16 && size <= 8 * 1024 * 1024 + 16;
     requireCheck(typeof m.file === 'string' && /^[a-f0-9-]{36}$/.test(m.file) &&
-      size >= 16 && size <= 8 * 1024 * 1024 + 16, '存在缺失或大小异常的已绑定附件');
+      validSize, '存在缺失或大小异常的已绑定附件');
   }
   requireCheck(Number.isSafeInteger(db.nextId) && db.nextId > previous, '下一消息编号无效');
   return db;
