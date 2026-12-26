@@ -75,3 +75,5 @@ jobs:
         run: python -u test/browser.py
       - name: Exercise two temporary sessions on an isolated opt-in server
         run: python -u test/browser_live.py
+      - name: Exercise large encrypted attachments on an opt-in server
+        run: python -u test/browser_large.py

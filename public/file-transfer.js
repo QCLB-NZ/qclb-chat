@@ -1,0 +1,103 @@
+import { downloadParts } from './file-parts.js';
+
+export const fileSize = bytes => (bytes / 1048576).toFixed(1) + ' MiB';
+
+// Limit this tab to one large download or one recently verified blob. Release
+// either on a conversation change, recall, logout or a new download.
+export function fileTransfers({ token, expired, toast, android }) {
+  let current;
+  function clear(message) {
+    if (current && (message === undefined || current.id === message)) current.reset();
+  }
+  function add(bubble, m) {
+    const a = m.attachment;
+    const box = document.createElement('div');
+    box.className = 'file-transfer';
+    const name = document.createElement('strong');
+    name.dir = 'auto';
+    name.textContent = a.name;
+    const status = document.createElement('span');
+    const size = document.createElement('span');
+    size.textContent = fileSize(a.size);
+    size.title = a.size.toLocaleString() + ' 字节';
+    function describe(text) {
+      const detail = document.createElement('span');
+      detail.textContent = text;
+      status.replaceChildren(size, detail);
+    }
+    const meter = document.createElement('progress');
+    meter.max = a.size;
+    meter.setAttribute('aria-label', '附件下载进度');
+    const button = document.createElement('button');
+    button.type = 'button';
+    box.append(name, status, meter, button);
+    bubble.append(box);
+    function idle() {
+      describe('分块加密');
+      button.textContent = '下载文件';
+      button.onclick = begin;
+      meter.hidden = true;
+    }
+    idle();
+    if (android) {
+      button.hidden = true;
+      describe('请用新版网页下载');
+    }
+    async function begin() {
+      if (current?.busy) return toast('请先完成或取消当前下载');
+      clear();
+      const session = token();
+      const ctrl = new AbortController();
+      const task = current = { id:m.id, busy:true, reset };
+      const valid = () => current === task && token() === session && bubble.isConnected;
+      let url, timer;
+      function reset() {
+        if (current !== task) return;
+        current = null;
+        ctrl.abort();
+        clearTimeout(timer);
+        if (url) URL.revokeObjectURL(url);
+        idle();
+      }
+      function progress(done, total) {
+        if (!valid()) return;
+        meter.hidden = false;
+        meter.value = done;
+        describe('已校验 ' + Math.floor(done * 100 / total) + '%');
+      }
+      progress(0, a.size);
+      button.onclick = reset;
+      button.textContent = '取消下载';
+      try {
+        const blob = await downloadParts({
+          attachment:a, from:m.from, clientId:m.clientId, signal:ctrl.signal, progress,
+          request:(part, signal) => fetch('/api/files?message=' + m.id + '&part=' + part,
+            { signal, headers:{ Authorization:'Bearer ' + session }, cache:'no-store' }),
+        });
+        if (!valid()) return reset();
+        task.busy = false;
+        meter.hidden = true;
+        url = URL.createObjectURL(blob);
+        describe('校验完成');
+        button.textContent = '重新保存';
+        button.onclick = () => {
+          if (!valid()) return;
+          const link = document.createElement('a');
+          link.href = url;
+          link.download = a.name;
+          link.click();
+        };
+        timer = setTimeout(reset, 120000);
+        button.click();
+      } catch (error) {
+        if (!valid()) return reset();
+        reset();
+        if (error.status === 401) return expired();
+        button.textContent = '重新下载';
+        status.textContent = error.status === 404 ? '附件已过期或无权访问' :
+          error.name === 'OperationError' ? '分块校验失败，已停止下载' : '下载未完成，请重试';
+      }
+    }
+  }
+  return { add, clear };
+}
