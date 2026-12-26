@@ -8,6 +8,7 @@ import { groupMembers } from './group-members.js';
 import { initMessageSearch } from './message-search.js';
 import { initTimeline } from './timeline.js';
 import { initContacts } from './contacts.js';
+import { initEmojiPanel, messageAction, portrait } from './chat-ui.js';
 import { initDevices } from './devices.js';
 import { androidAlerts } from './android-alerts.js';
 import { androidDocuments } from './android-documents.js';
@@ -846,9 +847,13 @@ function showContactList(focus) {
 }
 const contactList = initContacts({ rows:contactRows, open:openConv, showList:showContactList });
 const renderContacts = contactList.draw;
+const closeEmoji = initEmojiPanel({
+  toggle:$('emoji-toggle'), panel:$('emoji-panel'), input:$('send-text'), warn:toast,
+});
 
 function renderConvHead() {
   const name = S.active, g = S.groups.get(name);
+  portrait($('peer-avatar'), name, title(name), !!g);
   $('peer-name').textContent = title(name);
   $('peer-fp').textContent = g ? g.members.length + ' 位成员 · 群主 ' + g.from : '对方指纹 ' + S.users.get(name).fp;
   $('verify').classList.toggle('hidden', !!g);
@@ -864,14 +869,15 @@ function renderConvHead() {
     alone ? '群里只剩你了，请先添加其他成员。' :
     muted ? '你已被本群禁言，仍可阅读消息。' :
     g ? '请先在单聊核对以下成员的新指纹：' + changed.join('、') : '对方公钥已变更，请通过其他渠道核对指纹。';
-  for (const id of ['send-text','send-btn','attach']) $(id).disabled = disabled;
-  if (disabled) cancelVoice?.();
+  for (const id of ['send-text','send-btn','attach','emoji-toggle']) $(id).disabled = disabled;
+  if (disabled) { cancelVoice?.(); closeEmoji(); }
   if (disabled || !canReact(reactionTarget, g)) closeReactions();
   $('voice').disabled = disabled || !!S.drafts.get(name)?.file;
   $('send-text').placeholder = muted ? '已禁言' : alone ? '请添加成员' : disabled ? '核对密钥后才能发送' : '输入消息';
   renderQueue();
 }
 function openConv(name, push = true) {
+  closeEmoji();
   $('conversation-dialog').close();
   closeReactions();
   if (S.active !== name) cancelVoice?.();
@@ -888,6 +894,10 @@ function openConv(name, push = true) {
   if (!$('send-text').disabled && !matchMedia('(pointer: coarse)').matches) $('send-text').focus();
 }
 function closeConv() {
+  closeEmoji();
+  $('peer-avatar').removeAttribute('data-initial');
+  $('peer-avatar').removeAttribute('data-tint');
+  $('peer-name').textContent = $('peer-fp').textContent = '';
   $('conversation-dialog').close();
   $('conversation-name').textContent = '';
   closeReactions();
@@ -1004,6 +1014,8 @@ function applyRecall(name, event) {
 }
 function showRecall(row, m) {
   row.className = 'recalled';
+  row.removeAttribute('data-initial');
+  row.removeAttribute('data-tint');
   row.textContent = m.text + ' · ' + fmtTime(m.ts);
 }
 async function recallMessage(name, m, control) {
@@ -1036,6 +1048,7 @@ function renderMessages(saved) {
   for (const m of S.msgs.get(S.active) || []) appendMessage(m, false);
   timeline.restore(saved);
 }
+const chatClock = new Intl.DateTimeFormat('zh-CN', { hour:'2-digit', minute:'2-digit', hourCycle:'h23' });
 function appendMessage(m, scroll) {
   const ol = $('messages'), follow = scroll && timeline.atEnd();
   const li = document.createElement('li');
@@ -1048,6 +1061,13 @@ function appendMessage(m, scroll) {
   }
   const mine = m.from === S.me;
   if (mine) li.classList.add('mine');
+  if (!mine && isGroup(S.active)) {
+    portrait(li, m.from, m.from);
+    const sender = document.createElement('span');
+    sender.className = 'sender';
+    sender.textContent = m.from;
+    li.append(sender);
+  }
   const b = document.createElement('div');
   b.className = 'bubble' + (m.bad ? ' bad' : '');
   if (m.quote) {
@@ -1057,22 +1077,26 @@ function appendMessage(m, scroll) {
   if (m.attachment) addAttachment(b, m);
   const meta = document.createElement('div');
   meta.className = 'meta';
-  meta.append((!mine && isGroup(S.active) ? m.from + ' · ' : '') + fmtTime(m.ts) + ' ');
+  const time = document.createElement('time');
+  time.dateTime = new Date(m.ts).toISOString();
+  time.title = fmtTime(m.ts);
+  time.textContent = new Date(m.ts).toDateString() === new Date().toDateString() ? chatClock.format(m.ts) : time.title;
+  meta.append(time);
   if (mine) {
     const state = document.createElement('span'); state.dataset.sent = m.id;
     sentMessages.set(state, m);
     state.textContent = receipt(m); meta.append(state);
   }
-  if (!m.bad) meta.append(button('回复', () => {
+  if (!m.bad) meta.append(messageAction('回复', 'reply', () => {
     if (S.groups.get(S.active)?.muted?.includes(S.me)) return toast('你已被本群禁言');
     updateDraft({ quote: m.from + '：' + label(m).slice(0,160), quoteId:m.id });
     $('send-text').focus();
   }));
-  if (!m.bad) meta.append(button('回应', () => openReactions(m)));
+  if (!m.bad) meta.append(messageAction('回应', 'react', () => openReactions(m)));
   const expires = m.ts + S.recallWindowMs;
   if (mine && S.recallWindowMs && expires > Date.now() + S.clockOffset) {
     const name = S.active;
-    const control = button('撤回', () => recallMessage(name, m, control));
+    const control = messageAction('撤回', 'undo', () => recallMessage(name, m, control));
     control.dataset.recall = expires;
     meta.append(control);
     if (!recallTimer) recallTimer = setTimeout(expireControls, 1000);

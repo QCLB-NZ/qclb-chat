@@ -139,8 +139,13 @@ public final class WebViewSmoke extends Instrumentation {
         runOnMainSync(() -> view = (WebView) ((ViewGroup) screen.findViewById(android.R.id.content)).getChildAt(0));
         expect("document.readyState === 'complete' && !!document.querySelector('#verify-photo')?.hidden"
                 + " && navigator.userAgent.includes('QCLBAndroid/') && !!crypto.subtle", "bundled startup");
+        expect("document.querySelector('#emoji-panel[hidden] button') !== null"
+                + " && document.documentElement.scrollWidth <= innerWidth", "bundled UI and phone layout");
+        js("document.querySelector('#show-pass').click()");
+        expect("document.querySelector('#f-password').type === 'text'", "show passphrase");
         expect("(() => { document.querySelector('#tab-register').click();"
-                + "return !document.querySelector('#f-password2').closest('.reg-only').classList.contains('hidden');"
+                + "return document.querySelector('#f-password').type === 'password'"
+                + " && !document.querySelector('#f-password2').closest('.reg-only').classList.contains('hidden');"
                 + "})()", "registration view");
         // The only account in this test exists in this WebView, until the emulator is discarded.
         js("(() => { localStorage.clear(); let pubKey;"
@@ -155,6 +160,8 @@ public final class WebViewSmoke extends Instrumentation {
                 + "for (const id of ['f-password','f-password2']) document.getElementById(id).value = 'emulator-only';"
                 + "document.getElementById('auth-submit').click(); return true; })()");
         expect("document.querySelector('#me-name').textContent === 'androidtest'", "local WebCrypto login");
+        expect("document.querySelector('#account-open').getBoundingClientRect().width > 0"
+                + " && document.documentElement.scrollWidth <= innerWidth", "phone inbox");
         // Opening the system save dialog twice verifies that cancellation releases the port.
         for (int i = 0; i < 2; i++) {
             js("document.getElementById('account-open').click();document.getElementById('btn-export').click()");

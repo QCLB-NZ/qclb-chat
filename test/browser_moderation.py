@@ -39,7 +39,7 @@ def test_moderation(owner, admin, member):
     expect(member.locator('[data-member=carol] .muted-member')).to_be_visible()
     member.click('#group-cancel')
     expect(member.locator('#key-warn')).to_contain_text('已被本群禁言')
-    for selector in ['#send-btn','#send-text','#attach','#voice']:
+    for selector in ['#send-btn','#send-text','#attach','#voice','#emoji-toggle']:
         expect(member.locator(selector)).to_be_disabled()
     expect(member.locator('#send-text')).to_have_value('preserved while muted')
     member.locator('.meta').last.get_by_text('回应', exact=True).click()
