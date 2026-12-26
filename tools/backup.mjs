@@ -179,7 +179,7 @@ async function upgrade(scratch, days, fileMiB) {
   // Use the real startup and retention logic without opening any socket.
   const worker = new Worker(new URL('../server.js', import.meta.url), {
     workerData:{ checkUpgrade:true }, execArgv:[], stdout:true, stderr:true,
-    env:{ QCLB_DATA_DIR:scratch, QCLB_RETENTION_DAYS:String(days), QCLB_MAX_FILE_MIB:String(fileMiB) },
+    env:{ QCLB_DATA_DIR:scratch, QCLB_REQUIRE_DB:'1', QCLB_RETENTION_DAYS:String(days), QCLB_MAX_FILE_MIB:String(fileMiB) },
   });
   worker.stdout.resume();
   worker.stderr.resume();

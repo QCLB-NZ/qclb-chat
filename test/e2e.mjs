@@ -44,6 +44,7 @@ async function start(experimentalMls = false, fileMiB = 8, rootData = dataDir) {
   server = spawn(process.execPath, ['server.js'], {
     cwd: root,
     env: { ...process.env, HOST: '127.0.0.1', PORT: '0', QCLB_DATA_DIR: rootData,
+      QCLB_REQUIRE_DB:rootData === dataDir ? '0' : '1',
       QCLB_MAX_FILE_MIB:String(fileMiB), QCLB_INVITE: INVITE, QCLB_RETENTION_DAYS: '30', QCLB_EXPERIMENTAL_MLS: experimentalMls ? '1' : '0' },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
@@ -247,6 +248,9 @@ try {
   });
   const { id: file } = await upload.json();
   check('密文上传', upload.ok && !!file);
+  if (process.platform !== 'win32') check('新数据库和附件使用私有文件权限',
+    [dbFile, path.join(dataDir, 'attachments'), path.join(dataDir, 'attachments', file)]
+      .every(item => (fs.statSync(item).mode & 0o077) === 0));
   const storedFile = fs.readFileSync(path.join(dataDir, 'attachments', file));
   check('过期清理前的附件与上传密文逐字节相同，且无正文片段',
     storedFile.equals(Buffer.from(ct)) && !hasText(storedFile));

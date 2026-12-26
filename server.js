@@ -18,6 +18,7 @@ const CFG = {
   host: process.env.HOST || '127.0.0.1',
   port: Number(process.env.PORT || 8787),
   dataDir: path.resolve(process.env.QCLB_DATA_DIR || path.join(__dirname, 'data')),
+  requireDatabase: process.env.QCLB_REQUIRE_DB || '0',
   publicDir: path.join(__dirname, 'public'),
   invite: process.env.QCLB_INVITE || '',               // 非空则注册需要邀请码
   trustProxy: process.env.QCLB_TRUST_PROXY === '1',     // 在 nginx 后面时设为 1，读取 X-Real-IP
@@ -34,10 +35,28 @@ const CFG = {
 const DB_FILE = path.join(CFG.dataDir, 'db.json');
 const fileDir = path.join(CFG.dataDir, 'attachments');
 const progressDir = path.join(CFG.dataDir, 'upload-progress');
+const publicRoot = fs.existsSync(CFG.publicDir) ? fs.realpathSync(CFG.publicDir) : CFG.publicDir;
+function insidePublic(file) {
+  const relative = path.relative(publicRoot, file);
+  return !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep);
+}
+
+function checkDataPaths() {
+  if (!['0', '1'].includes(CFG.requireDatabase)) throw new Error('QCLB_REQUIRE_DB 只能为 0 或 1');
+  if (CFG.requireDatabase === '1' && !fs.existsSync(DB_FILE))
+    throw new Error('QCLB_REQUIRE_DB 要求已有 db.json，请先核对挂载点和 QCLB_DATA_DIR');
+  for (const file of [CFG.dataDir, DB_FILE, DB_FILE + '.tmp', fileDir, progressDir]) {
+    let parent = file;
+    while (!fs.existsSync(parent) && path.dirname(parent) !== parent) parent = path.dirname(parent);
+    if (insidePublic(file) || insidePublic(fs.realpathSync(parent)))
+      throw new Error('QCLB_DATA_DIR 及其数据文件必须位于 public 目录之外');
+  }
+}
 
 // A missing database must not turn an existing attachment store into orphans.
 // Check before creating subdirectories, resuming uploads or applying retention.
 function loadDatabase() {
+  checkDataPaths();
   const root = fs.existsSync(CFG.dataDir) ? fs.realpathSync(CFG.dataDir) : CFG.dataDir;
   const staging = name => /^\.incomplete-/.test(name);
   const parent = path.dirname(root);
@@ -86,7 +105,7 @@ let saveTimer = null;
 // Publish staged changes only after the atomic rename succeeds.
 function saveNow(next = db) {
   const tmp = DB_FILE + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(next));
+  fs.writeFileSync(tmp, JSON.stringify(next), { mode:0o600, flush:true });
   fs.renameSync(tmp, DB_FILE); // 原子替换，防止写一半断电
   db = next;
   clearTimeout(saveTimer);
@@ -472,7 +491,7 @@ const attachmentRoutes = {
     }
     checkUpload(username, size, fileVersion);
     const id = crypto.randomUUID();
-    fs.writeFileSync(filePath(id), '', { flag:'wx' });
+    fs.writeFileSync(filePath(id), '', { flag:'wx', mode:0o600 });
     const u = { username, clientId, size, fileVersion, offset:0, at:Date.now() };
     try { checkpoint(id, u, 0); }
     catch (err) { fs.rmSync(filePath(id), { force:true }); throw err; }
@@ -522,7 +541,7 @@ const attachmentRoutes = {
     const length = Number(req.headers['content-length']);
     checkUpload(username, length);
     const id = crypto.randomUUID();
-    const handle = await fs.promises.open(filePath(id), 'wx');
+    const handle = await fs.promises.open(filePath(id), 'wx', 0o600);
     let complete = false;
     try {
       await handle.writeFile(req);
@@ -1279,23 +1298,27 @@ const MIME = {
   '.ico': 'image/x-icon', '.json': 'application/json; charset=utf-8', '.txt': 'text/plain; charset=utf-8',
   '.webmanifest': 'application/manifest+json; charset=utf-8',
 };
-function serveStatic(req, res, pathname) {
+async function serveStatic(req, res, pathname) {
   if (pathname === '/') pathname = '/index.html';
   let rel;
   try { rel = decodeURIComponent(pathname); } catch { return send(res, 400, { error: '路径错误' }); }
   const file = path.join(CFG.publicDir, path.normalize(rel));
   if (!file.startsWith(CFG.publicDir + path.sep)) return send(res, 403, { error: '禁止访问' });
-  fs.stat(file, (err, st) => {
-    if (err || !st.isFile()) return send(res, 404, { error: '未找到' });
-    res.writeHead(200, {
-      ...SEC_HEADERS,
-      'Content-Type': MIME[path.extname(file)] || 'application/octet-stream',
-      'Content-Length': st.size,
-      'Cache-Control': 'no-cache',
-    });
-    if (req.method === 'HEAD') return res.end();
-    fs.createReadStream(file).on('error', () => res.destroy()).pipe(res);
+  let target, stat;
+  try {
+    target = await fs.promises.realpath(file);
+    if (!insidePublic(target)) return send(res, 403, { error:'禁止访问' });
+    stat = await fs.promises.stat(target);
+  } catch { return send(res, 404, { error:'未找到' }); }
+  if (!stat.isFile()) return send(res, 404, { error:'未找到' });
+  res.writeHead(200, {
+    ...SEC_HEADERS,
+    'Content-Type': MIME[path.extname(file)] || 'application/octet-stream',
+    'Content-Length': stat.size,
+    'Cache-Control': 'no-cache',
   });
+  if (req.method === 'HEAD') return res.end();
+  fs.createReadStream(target).on('error', () => res.destroy()).pipe(res);
 }
 
 // ---------------- 服务器 ----------------
@@ -1311,7 +1334,7 @@ const server = http.createServer(async (req, res) => {
     } else if (url.pathname.startsWith('/api/')) {
       send(res, 404, { error: '接口不存在' });
     } else if (req.method === 'GET' || req.method === 'HEAD') {
-      serveStatic(req, res, url.pathname);
+      await serveStatic(req, res, url.pathname);
     } else {
       send(res, 405, { error: '方法不允许' });
     }

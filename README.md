@@ -187,12 +187,13 @@ Chat CI 会检查所有目标分支的 PR 和合入 main 的提交。新增客�
 | QCLB_MAX_FILE_MIB | 8 | 单文件明文上限，可设 8–64 的整数。超过 8 MiB 要求双方支持[分块加密](docs/CHAT-API.md#大文件分块加密)，请先阅读[升级说明](docs/CHAT-UPGRADE.md#大文件兼容性) |
 | QCLB_RETENTION_DAYS | 30 | 密文保留天数，0 表示永久保留 |
 | QCLB_SESSION_DAYS | 7 | 登录会话有效期（天） |
-| QCLB_DATA_DIR | ./data | 含 db.json 和 attachments/ 的数据目录 |
+| QCLB_DATA_DIR | ./data | 含 db.json、attachments/ 和 upload-progress/ 的数据目录，须在 public/ 之外 |
+| QCLB_REQUIRE_DB | 0 | 已有服务建议设为 1，缺少 db.json 时停止启动，详见[数据目录检查](docs/CHAT-UPGRADE.md#启动时的数据目录检查) |
 
 ## 部署到 154.37.222.5（chat.0720xxz.com）
 
 1. 在 DNS 中添加 A 记录：`chat.0720xxz.com → 154.37.222.5`
-2. 把项目上传到 `/opt/qclb-chat`，然后创建 `qclb` 用户并执行 chown（具体命令见 [deploy/qclb-chat.service](deploy/qclb-chat.service) 文件头部注释）
+2. 把项目上传到 `/opt/qclb-chat`，然后创建 `qclb` 用户和单独可写的数据目录（具体命令见 [deploy/qclb-chat.service](deploy/qclb-chat.service) 文件头部注释）
 3. 修改 service 文件中的 `QCLB_INVITE`，执行 `systemctl enable --now qclb-chat`
 4. 申请证书：`certbot certonly --nginx -d chat.0720xxz.com`；把 [deploy/nginx-qclb.conf](deploy/nginx-qclb.conf) 放进 `/etc/nginx/conf.d/`；执行 `nginx -t && systemctl reload nginx`
 5. 访问 https://chat.0720xxz.com 验证
