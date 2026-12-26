@@ -5,6 +5,7 @@ import { parseLink, unpackLink } from './device-link.js';
 import { initDevices } from './devices.js';
 import { initVoice } from './voice.js';
 import { uploadChunks } from './upload.js';
+import { preferenceKey, readPreferences, savePreference, notificationText } from './preferences.js';
 import { draftKey, localDrafts } from './drafts.js';
 import { reactionText, emojis, canReact, makeReaction, applyReaction, counts } from './reactions.js';
 import { backupEnvelope, readBackup, initBackupCheck } from './backup.js';
@@ -26,6 +27,7 @@ const S = {
   msgs: new Map(),    // name -> [{id, from, to, ts, text, bad}]
   seen: new Set(), lastId: 0,
   groups: new Map(), drafts: new Map(), queue: new Map(), reading: new Set(),
+  preferences: new Map(),
   active: null, reads: {}, revision: '', directory: '', ready: false, nextGroup: null,
   recallWindowMs: 0, clockOffset: 0,
   pollGen: 0, pollAbort: null,
@@ -425,6 +427,7 @@ function toggleDrafts() {
   } catch { toast('浏览器存储不可用'); }
 }
 async function logout(expired = false) {
+  S.preferences.clear();
   for (const jobs of S.queue.values()) {
     for (const job of jobs) { clearTimeout(job.retryTimer); job.uploadAbort?.abort(); }
   }
@@ -457,6 +460,7 @@ async function logout(expired = false) {
 
 // ---------------- 聊天主界面 ----------------
 async function enterChat() {
+  S.preferences = readPreferences(localStorage.getItem(preferenceKey(S.me)));
   draftStore = localDrafts({ user:S.me, identity:{ privateKey:S.priv, pubJwk:S.myPub },
     binding:draftBinding, status:draftStatus, warn:toast });
   renderCacheButton();
@@ -485,10 +489,12 @@ function refreshBanners() {
 
 // 新消息系统通知：只显示发送者，不显示明文（锁屏可见）
 function notifyIncoming(from) {
+  const body = notificationText(from, S.preferences.get(from));
+  if (!body) return;
   if (!S.swReg || !('Notification' in window) || Notification.permission !== 'granted') return;
   if (!document.hidden) return; // 前台时只用未读红点
   S.swReg.showNotification('QCLB 加密聊天', {
-    body: isGroup(from) ? '收到一条加密群消息' : from + ' 发来一条加密消息',
+    body,
     tag: 'qclb-' + from, renotify: true, icon: '/icon-192.png', badge: '/icon-192.png',
     data: { peer: from }, vibrate: [120, 60, 120],
   }).catch(() => {});
@@ -580,6 +586,10 @@ async function syncState(r, token, gen) {
     for (const job of S.queue.get(name) || []) abandon(job);
     S.msgs.delete(name); S.drafts.delete(name); S.queue.delete(name);
     draftStore.forget(name);
+    if (S.preferences.has(name)) {
+      try { S.preferences = savePreference(S.preferences, S.me, name, null); }
+      catch { S.preferences.delete(name); }
+    }
     if (editing?.group === name) $('group-dialog').close();
   }
   S.groups = groups;
@@ -730,29 +740,63 @@ function receipt(message) {
   return count ? (isGroup(S.active) ? count + ' 人已读' : '已读') : '已发送';
 }
 
+function loadConversationSettings() {
+  const pref = S.preferences.get(S.active);
+  $('conversation-name').textContent = title(S.active);
+  $('pref-pin').checked = !!pref?.pinned;
+  $('pref-mute').checked = !!pref?.muted;
+  $('pref-private').checked = !!pref?.private;
+}
+function updateConversationSettings() {
+  if (!S.active || !S.me) return;
+  const pref = { pinned:$('pref-pin').checked, muted:$('pref-mute').checked, private:$('pref-private').checked };
+  try {
+    const current = readPreferences(localStorage.getItem(preferenceKey(S.me)));
+    S.preferences = savePreference(current, S.me, S.active, pref);
+    renderContacts();
+    if (pref.muted || pref.private) {
+      S.swReg?.getNotifications?.({ tag:'qclb-' + S.active }).then(items => {
+        for (const item of items) item.close();
+      }).catch(() => {});
+    }
+  } catch {
+    loadConversationSettings();
+    toast('会话设置未保存，请检查本机空间');
+  }
+}
 function renderContacts() {
   const ul = $('contacts');
   ul.replaceChildren();
   const last = n => S.msgs.get(n)?.at(-1);
   const names = [...S.groups.keys(), ...S.users.keys()]
     .filter(n => n !== S.me && matches(title(n), $('contact-filter').value))
-    .sort((a,b) => (last(b)?.id || 0) - (last(a)?.id || 0) || title(a).localeCompare(title(b)));
+    .sort((a,b) => Number(!!S.preferences.get(b)?.pinned) - Number(!!S.preferences.get(a)?.pinned) ||
+      (last(b)?.id || 0) - (last(a)?.id || 0) || title(a).localeCompare(title(b)));
   for (const name of names) {
+    const pref = S.preferences.get(name);
     const li = document.createElement('li');
     li.classList.toggle('active', name === S.active);
     const n = document.createElement('span');
     n.className = 'name'; n.textContent = (isGroup(name) ? '群 · ' : '') + title(name);
     const preview = document.createElement('small');
     const m = last(name);
-    preview.textContent = S.drafts.has(name) ? '草稿' : S.queue.get(name)?.length ? '有待发送的消息' :
+    preview.textContent = pref?.private ? '已隐藏预览' :
+      S.drafts.has(name) ? '草稿' : S.queue.get(name)?.length ? '有待发送的消息' :
       m ? (m.from === S.me ? '我' : m.from) + ' · ' + label(m).slice(0,60) :
       isGroup(name) ? S.groups.get(name).members.length + ' 位成员' : '发起加密会话';
     n.append(preview); li.append(n);
+    if (pref?.pinned || pref?.muted) {
+      const flags = document.createElement('span');
+      flags.className = 'flags';
+      flags.textContent = [pref.pinned && '置顶', pref.muted && '静音'].filter(Boolean).join(' · ');
+      li.append(flags);
+    }
     if (S.users.get(name)?.keyChanged) li.append('⚠');
     const count = unread(name);
     if (count) {
       const badge = document.createElement('span');
       badge.className = 'badge'; badge.textContent = count > 99 ? '99+' : count;
+      if (pref?.muted) badge.classList.add('muted-count');
       li.append(badge);
     }
     li.tabIndex = 0; li.setAttribute('role','button');
@@ -786,6 +830,7 @@ function renderConvHead() {
   renderQueue();
 }
 function openConv(name, push = true) {
+  $('conversation-dialog').close();
   closeReactions();
   if (S.active !== name) cancelVoice?.();
   if (push && S.active !== name) history.pushState({ conv: name }, '');
@@ -799,6 +844,8 @@ function openConv(name, push = true) {
   if (!$('send-text').disabled && !matchMedia('(pointer: coarse)').matches) $('send-text').focus();
 }
 function closeConv() {
+  $('conversation-dialog').close();
+  $('conversation-name').textContent = '';
   closeReactions();
   cancelVoice?.();
   closeVerification();
@@ -1403,6 +1450,18 @@ async function init() {
   $('cache-toggle').onclick = toggleCache;
   $('storage-open').onclick = () => { storageButtons(); $('storage-dialog').showModal(); };
   $('storage-close').onclick = () => $('storage-dialog').close();
+  $('conversation-settings').onclick = () => {
+    loadConversationSettings();
+    $('conversation-dialog').showModal();
+  };
+  $('conversation-close').onclick = () => $('conversation-dialog').close();
+  $('conversation-dialog').onchange = updateConversationSettings;
+  window.addEventListener('storage', event => {
+    if (!S.me || event.key !== preferenceKey(S.me)) return;
+    S.preferences = readPreferences(event.newValue);
+    renderContacts();
+    if ($('conversation-dialog').open) loadConversationSettings();
+  });
   $('draft-toggle').onclick = toggleDrafts;
   window.addEventListener('pagehide', () => draftStore?.flush());
   $('link-receive').onclick = () => $('link-file').click();

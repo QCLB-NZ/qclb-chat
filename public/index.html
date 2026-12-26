@@ -70,7 +70,8 @@
           <div class="heading"><button id="btn-back" class="back" type="button">←</button> <strong id="peer-name"></strong>
             <button id="verify" type="button" class="hidden">核验</button>
             <button id="group-edit" class="hidden">群成员</button>
-            <button id="find">搜索</button></div>
+            <button id="find">搜索</button>
+            <button id="conversation-settings" aria-label="会话设置" title="会话设置">•••</button></div>
           <div class="fp"><code id="peer-fp"></code></div>
         </header>
         <div id="key-warn" class="key-warn hidden">
@@ -96,6 +97,18 @@
       </div>
     </main>
   </section>
+
+  <dialog id="conversation-dialog" aria-labelledby="conversation-title">
+    <div class="dialog-head">
+      <h2 id="conversation-title">会话设置</h2>
+      <button id="conversation-close">关闭</button>
+    </div>
+    <p id="conversation-name"></p>
+    <label><input type="checkbox" id="pref-pin">置顶会话</label>
+    <label><input type="checkbox" id="pref-mute">消息免打扰</label>
+    <label><input type="checkbox" id="pref-private">隐藏列表预览和通知中的发件人</label>
+    <p class="muted">仅对本浏览器的当前账号生效。免打扰仍保留未读数。</p>
+  </dialog>
 
   <dialog id="storage-dialog" aria-labelledby="storage-title">
     <div class="dialog-head">

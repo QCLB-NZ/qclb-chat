@@ -44,6 +44,12 @@ form#auth-form button { width: 100%; padding: 8px; margin-top: 4px; }
 .contacts li:hover { background: #f6f8fa; }
 .contacts li.active { background: #ddf4ff; }
 .contacts .name { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+.contacts .flags { font-size:11px; color:#50688c; flex:none; }
+.contacts .muted-count { background:#657389; }
+#conversation-settings { padding:4px 7px; }
+#conversation-name { color:#45566d; overflow-wrap:anywhere; }
+#conversation-dialog label { display:flex; align-items:center; gap:10px; padding:12px 0; border-top:1px solid #e6ebf2; cursor:pointer; }
+#conversation-dialog input { width:18px; height:18px; flex:none; accent-color:#1f6feb; }
 .badge { background: #cf222e; color: #fff; border-radius: 10px; padding: 0 7px; font-size: 12px; }
 .warn-dot { color: #cf222e; }
 
