@@ -63,7 +63,14 @@ function authMsg(text, ok = false) {
 const fmtTime = (ts) => new Date(ts).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
 
 // ---------------- 登录 / 注册 ----------------
+function clearImport() {
+  S.importedBlob = null;
+  $('import-status').textContent = '';
+  $('cancel-import').classList.add('hidden');
+}
 function setMode(mode) {
+  $('offline-read').classList.toggle('hidden', mode !== 'login');
+  if (mode === 'register') clearImport();
   S.mode = mode;
   $('tab-login').classList.toggle('active', mode === 'login');
   $('tab-register').classList.toggle('active', mode === 'register');
@@ -79,6 +86,8 @@ async function onAuthSubmit(ev) {
   const username = $('f-username').value.trim().toLowerCase();
   const password = $('f-password').value;
   if (!USERNAME_RE.test(username)) return authMsg('用户名需为 3-32 位小写字母/数字/._-');
+  if (S.importedBlob && S.importedBlob.username !== username)
+    return authMsg('账号与备份不一致，请先取消导入或改用备份中的账号');
   if (password.length < 8) return authMsg('口令至少 8 位');
   try {
     if (S.mode === 'register') {
@@ -98,6 +107,8 @@ async function register(username, password, invite) {
   const blob = await Q.wrapIdentity(id.privateKey, id.pubJwk, username, password);
   const auth = await Q.deriveAuth(username, password);
   await api('POST', '/api/register', { username, auth, pubKey: id.pubJwk, invite });
+  localStorage.removeItem(LS_BACKUP(username));
+  localStorage.removeItem(cacheKey(username));
   localStorage.setItem(LS_ID(username), JSON.stringify(blob));
 }
 
@@ -106,6 +117,8 @@ async function replaceServerKey(username, password) {
   const blob = await Q.wrapIdentity(id.privateKey, id.pubJwk, username, password);
   await api('PUT', '/api/keys', { auth: await Q.deriveAuth(username, password), pubKey: id.pubJwk });
   localStorage.setItem(LS_ID(username), JSON.stringify(blob));
+  localStorage.removeItem(LS_BACKUP(username));
+  localStorage.removeItem(cacheKey(username));
   return blob;
 }
 
@@ -117,6 +130,7 @@ async function login(username, password) {
     const imported = S.importedBlob && S.importedBlob.username === username ? S.importedBlob : null;
     let blob = imported || JSON.parse(localStorage.getItem(LS_ID(username)) || 'null');
 
+    const needsNewKey = !blob;
     if (!blob) {
       const ok = confirm(`本浏览器没有 ${username} 的身份私钥。\n\n` +
         `· 如果你有密钥备份文件：点“取消”，再用“导入密钥备份”。\n` +
@@ -128,7 +142,17 @@ async function login(username, password) {
     const id = await Q.unwrapIdentity(blob, username, password);
     const localFp = await Q.fingerprint(id.pubJwk);
     const serverFp = await Q.fingerprint(r.user.pubKey);
-    if (localFp !== serverFp) {
+    let replacing = false;
+    if (imported && localStorage.getItem(LS_ID(username))) {
+      let previous;
+      try { previous = JSON.parse(localStorage.getItem(LS_ID(username))); } catch { /* damaged local copy */ }
+      replacing = previous?.pub?.x !== id.pubJwk.x || previous?.pub?.y !== id.pubJwk.y;
+      if (replacing) {
+        if (!confirm('此备份将覆盖本机另一把私钥。请确保旧私钥已另行备份。继续恢复？'))
+          throw new Error('已取消恢复');
+      }
+    }
+    if (!needsNewKey && localFp !== serverFp) {
       const ok = confirm('服务器上登记的公钥与本机私钥不一致（可能你在其他设备重新生成过密钥）。\n\n' +
         '点“确定”：用本机密钥覆盖服务器公钥（其他设备上的密钥随之失效）。\n点“取消”：放弃登录。');
       if (!ok) throw new Error('已取消登录');
@@ -136,11 +160,12 @@ async function login(username, password) {
     }
     if (imported) {
       localStorage.setItem(LS_ID(username), JSON.stringify(blob));
+      if (replacing) localStorage.removeItem(cacheKey(username));
       localStorage.setItem(LS_BACKUP(username), '1'); // 从备份导入，说明已有备份
     }
 
     S.me = username; S.priv = id.privateKey; S.myPub = id.pubJwk; S.myFp = localFp;
-    S.importedBlob = null; $('import-status').textContent = '';
+    clearImport();
   } catch (e) {
     try { await api('POST', '/api/logout'); } catch { /* ignore */ }
     S.token = null;
@@ -155,18 +180,111 @@ async function onImport(ev) {
   ev.target.value = '';
   if (!file) return;
   try {
+    clearImport();
+    if (file.size > 16384) throw new Error();
     const blob = JSON.parse(await file.text());
     if (blob.v !== 1 || !blob.username || !blob.ct || !blob.pub) throw new Error();
+    if (typeof blob.username !== 'string' || !USERNAME_RE.test(blob.username) || blob.proto !== Q.PROTO || blob.iter !== Q.PBKDF2_ITER ||
+        blob.pub.d !== undefined || Q.b64dec(blob.iv).length !== 12 || Q.b64dec(blob.salt).length !== 16)
+      throw new Error();
+    const fp = await Q.fingerprint(blob.pub);
     S.importedBlob = blob;
+    $('cancel-import').classList.remove('hidden');
     $('f-username').value = blob.username;
     setMode('login');
-    $('import-status').textContent = `已载入 ${blob.username} 的备份，输入口令登录即可导入本机`;
+    $('import-status').textContent = `已载入 ${blob.username} 的备份，指纹 ${fp}。登录后验证并恢复`;
   } catch {
     $('import-status').textContent = '不是有效的 QCLB 密钥备份文件';
   }
 }
 
+// Only cache direct text. Never restore cached entries into the live poll cursor.
+const cacheKey = name => 'qclb.cache.v1.' + name;
+const recent = row => row.ts > Date.now() - 7 * 86400000;
+let cacheTimer, cacheRevision = 0;
+function cacheActive() {
+  return localStorage.getItem(cacheKey(S.me)) !== null;
+}
+function renderCacheButton() {
+  $('cache-toggle').textContent = cacheActive() ? '清除缓存' : '开启缓存';
+}
+function scheduleCache() {
+  if (!S.ready || !cacheActive()) return;
+  clearTimeout(cacheTimer);
+  const revision = ++cacheRevision;
+  const token = S.token;
+  cacheTimer = setTimeout(async () => {
+    try {
+      const rows = [];
+      for (const [peer, list] of S.msgs) {
+        if (isGroup(peer)) continue;
+        for (const m of list.slice(-100)) {
+          if (recent(m) && !m.bad && m.text)
+            rows.push({ id:m.id, ts:m.ts, peer, from:m.from, text:m.text });
+        }
+      }
+      rows.sort((a,b) => b.id - a.id);
+      rows.length = Math.min(rows.length, 100);
+      const encoder = new TextEncoder();
+      let size = 0;
+      const bounded = rows.filter(row => (size += encoder.encode(JSON.stringify(row)).length) <= 196608);
+      const raw = await Q.sealSnapshot({ privateKey:S.priv, pubJwk:S.myPub }, S.me, bounded);
+      if (current(token) && revision === cacheRevision && cacheActive())
+        localStorage.setItem(cacheKey(S.me), raw);
+    } catch {
+      if (current(token)) toast('无法写入缓存，请检查浏览器存储空间');
+    }
+  }, 250);
+}
+function toggleCache() {
+  try {
+    if (cacheActive()) {
+      if (!confirm('关闭并删除本机此账号的离线缓存？')) return;
+      ++cacheRevision;
+      clearTimeout(cacheTimer);
+      localStorage.removeItem(cacheKey(S.me));
+    } else {
+      if (!confirm('在此浏览器加密缓存近 7 天最多 100 条单聊文字？退出后仍可用口令查看，共用设备请勿开启。')) return;
+      localStorage.setItem(cacheKey(S.me), '');
+      scheduleCache();
+    }
+    renderCacheButton();
+  } catch { toast('浏览器存储不可用'); }
+}
+async function offlineRead() {
+  const user = $('f-username').value.trim().toLowerCase();
+  const password = $('f-password').value;
+  if (!USERNAME_RE.test(user) || !password) return authMsg('请输入本机账号和口令');
+  try {
+    await withBusy(async () => {
+      const raw = localStorage.getItem(cacheKey(user));
+      if (!raw) throw new Error('本机没有该账号的可用缓存');
+      const id = await Q.unwrapIdentity(JSON.parse(localStorage.getItem(LS_ID(user))), user, password);
+      const rows = (await Q.openSnapshot(id, user, raw)).filter(recent);
+      $('f-password').value = '';
+      const list = $('offline-list');
+      list.replaceChildren();
+      for (const row of rows) {
+        const li = document.createElement('li');
+        const meta = document.createElement('small');
+        meta.textContent = fmtTime(row.ts) + ' · ' + (row.from === user ? '我 → ' + row.peer : row.from);
+        li.append(meta, document.createElement('br'), row.text);
+        list.append(li);
+      }
+      if (!rows.length) list.textContent = '没有近 7 天的单聊文字';
+      $('offline-clear').onclick = () => {
+        if (!confirm('删除本机 ' + user + ' 的离线缓存并停止缓存？')) return;
+        localStorage.removeItem(cacheKey(user));
+        $('offline-dialog').close();
+      };
+      $('offline-dialog').showModal();
+    });
+  } catch (err) { authMsg(err.name === 'Error' ? err.message : '缓存无法解锁，可能已损坏或更换密钥'); }
+}
+
 async function logout(expired = false) {
+  ++cacheRevision;
+  clearTimeout(cacheTimer);
   const token = S.token;
   S.pollGen++; S.pollAbort?.abort();
   S.token = null;
@@ -189,6 +307,7 @@ async function logout(expired = false) {
 
 // ---------------- 聊天主界面 ----------------
 async function enterChat() {
+  renderCacheButton();
   S.known = JSON.parse(localStorage.getItem(LS_KNOWN(S.me)) || '{}');
   $('me-name').textContent = S.me;
   $('me-fp').textContent = S.myFp;
@@ -318,6 +437,7 @@ async function syncState(r, token, gen) {
 function remember(name, m) {
   if (S.seen.has(m.id)) return;
   S.seen.add(m.id);
+  if (!isGroup(name)) scheduleCache();
   const list = S.msgs.get(name) || [];
   S.msgs.set(name, list);
   const outOfOrder = list.length && list.at(-1).id > m.id;
@@ -369,7 +489,7 @@ async function pollLoop() {
         if (!current(token) || gen !== S.pollGen) return;
         S.lastId = m.id; // Only advance after processing this ordered poll result.
       }
-      if (r.messages.length < 200) S.ready = true;
+      if (!S.ready && r.messages.length < 200) { S.ready = true; scheduleCache(); }
       connection(S.ready ? '已连接 · 端到端加密' : '同步历史消息…');
       $('create-group').disabled = !S.directory;
       if (r.messages.length) renderContacts();
@@ -806,7 +926,7 @@ function onExport() {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
   localStorage.setItem(LS_BACKUP(S.me), '1');
   refreshBanners();
-  toast('已导出到“下载”目录（文件仍受口令保护），建议另存到电脑或网盘');
+  toast('已请求下载，请确认备份文件已保存并妥善保管口令');
 }
 
 // ---------------- 启动 ----------------
@@ -820,6 +940,14 @@ async function init() {
   $('tab-login').addEventListener('click', () => setMode('login'));
   $('tab-register').addEventListener('click', () => setMode('register'));
   $('auth-form').addEventListener('submit', onAuthSubmit);
+  $('cancel-import').onclick = clearImport;
+  $('offline-read').onclick = offlineRead;
+  $('offline-close').onclick = () => $('offline-dialog').close();
+  $('offline-dialog').onclose = () => {
+    $('offline-clear').onclick = null;
+    $('offline-list').replaceChildren();
+  };
+  $('cache-toggle').onclick = toggleCache;
   $('f-import').addEventListener('change', onImport);
   $('btn-logout').addEventListener('click', () => logout(false));
   $('btn-export').addEventListener('click', onExport);

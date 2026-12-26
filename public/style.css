@@ -120,3 +120,7 @@ dialog h2 { margin-top:0; font-size:19px; }
 #verify-code { display:block; width:min(100%, 280px); margin:auto; image-rendering:pixelated; }
 #verify-status { font-weight:600; margin-bottom:8px; }
 #verify-status:empty { margin:0; }
+.me-actions { flex-wrap:wrap; }
+#offline-list { max-height:55vh; overflow:auto; list-style:none; padding:0; }
+#offline-list li { padding:10px 0; border-top:1px solid #d8dee4; white-space:pre-wrap; overflow-wrap:anywhere; }
+#offline-list small { color:#576674; }

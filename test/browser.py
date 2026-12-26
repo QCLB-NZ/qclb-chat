@@ -1,5 +1,6 @@
 """Optional integration test: Python Playwright and Chromium, no production accounts."""
 import base64
+import json
 import re
 import os
 import shutil
@@ -205,10 +206,56 @@ def run(browser, url, data):
     expect(a.locator('#send-btn')).to_be_enabled()
     print('QR explicit key confirmation OK')
     assert a.evaluate('''async () => {
-        const cache = await caches.open('qclb-shell-v3');
+        const cache = await caches.open('qclb-shell-v4');
         const urls = (await cache.keys()).map(r => new URL(r.url).pathname);
         return ['/app.js','/verify.js','/vendor/jsQR.js','/vendor/qrcode.js'].every(u => urls.includes(u)) && !urls.some(u => u.startsWith('/api/'));
     }''')
+    assert a.evaluate("localStorage.getItem('qclb.cache.v1.alice')") is None
+    a.once('dialog', lambda dialog: dialog.accept())
+    a.click('#cache-toggle')
+    with a.expect_download() as backup:
+        a.click('#btn-export')
+    original = backup.value.path().read_bytes()
+    for _ in range(60):
+        raw = a.evaluate("localStorage.getItem('qclb.cache.v1.alice')")
+        if raw:
+            break
+        a.wait_for_timeout(100)
+    assert raw and 'private text' not in raw and 'after rejoin' not in raw
+    a.click('#btn-logout')
+    a.context.set_offline(True)
+    a.reload()
+    a.fill('#f-username', 'alice')
+    a.fill('#f-password', password)
+    a.click('#offline-read')
+    expect(a.locator('#offline-list')).to_contain_text('private text')
+    expect(a.locator('#offline-list')).not_to_contain_text('after rejoin')
+    a.once('dialog', lambda dialog: dialog.accept())
+    a.click('#offline-clear')
+    assert a.evaluate("localStorage.getItem('qclb.cache.v1.alice')") is None
+    expect(a.locator('#offline-list')).to_be_empty()
+    a.context.set_offline(False)
+    wrong = json.loads(original)
+    wrong['pub'] = b.evaluate("JSON.parse(localStorage['qclb.identity.bob']).pub")
+    def restore(data):
+        a.set_input_files('#f-import', {'name':'key.json', 'mimeType':'application/json', 'buffer':data})
+        expect(a.locator('#cancel-import')).to_be_visible()
+        a.fill('#f-password', password)
+        a.click('#auth-submit')
+    restore(json.dumps(wrong).encode())
+    expect(a.locator('#auth-msg')).to_contain_text('公钥与私钥不匹配')
+    assert a.evaluate("localStorage['qclb.identity.alice']").encode() == original
+    a.click('#cancel-import')
+    a.evaluate("localStorage.removeItem('qclb.identity.alice')")
+    restore(original)
+    expect(a.locator('#connection')).to_contain_text('已连接')
+    contact(a, 'bob')
+    expect(a.locator('.bubble').first).to_contain_text('private text')
+    for _ in range(2):
+        a.once('dialog', lambda dialog: dialog.accept())
+        a.click('#cache-toggle')
+    assert a.evaluate("localStorage.getItem('qclb.cache.v1.alice')") is None
+    print('offline cache, clear, backup validation and restore OK')
     assert not errors, errors
     for f in Path(data).rglob('*'):
         if f.is_file():

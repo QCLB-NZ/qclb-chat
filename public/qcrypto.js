@@ -85,7 +85,9 @@ export async function wrapIdentity(privateKey, pubJwk, username, password) {
 /** 解封私钥；口令错误会抛异常。返回不可导出的私钥 */
 export async function unwrapIdentity(blob, username, password) {
   if (!blob || blob.v !== 1 || blob.username !== username) throw new Error('密钥文件与用户名不匹配');
-  const kek = await pbkdf2(password, b64dec(blob.salt), blob.iter || PBKDF2_ITER, 'key');
+  if (blob.proto !== PROTO || blob.iter !== PBKDF2_ITER || b64dec(blob.salt).length !== 16 ||
+      b64dec(blob.iv).length !== 12 || blob.pub?.d !== undefined) throw new Error('密钥备份格式或版本不支持');
+  const kek = await pbkdf2(password, b64dec(blob.salt), PBKDF2_ITER, 'key');
   let pkcs8;
   try {
     pkcs8 = await subtle.decrypt({ name: 'AES-GCM', iv: b64dec(blob.iv), additionalData: te.encode(`${PROTO}/wrap|${username}`) }, kek, b64dec(blob.ct));
@@ -93,6 +95,15 @@ export async function unwrapIdentity(blob, username, password) {
     throw new Error('本地密钥解锁失败（口令不正确？）');
   }
   const privateKey = await subtle.importKey('pkcs8', pkcs8, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+  // Check both halves without exporting the unwrapped private key.
+  const algorithm = { name:'ECDSA', namedCurve:'P-256' };
+  const signer = await subtle.importKey('pkcs8', pkcs8, algorithm, false, ['sign']);
+  const verifier = await subtle.importKey('jwk', blob.pub, algorithm, false, ['verify']);
+  const params = { name:'ECDSA', hash:'SHA-256' };
+  const challenge = randomBytes(32);
+  const proof = await subtle.sign(params, signer, challenge);
+  if (!await subtle.verify(params, verifier, proof, challenge))
+    throw new Error('备份公钥与私钥不匹配，已停止恢复');
   return { privateKey, pubJwk: blob.pub };
 }
 
@@ -168,4 +179,26 @@ export async function openGroup(base, me, m) {
   if (bound !== context) throw new Error('群消息不匹配');
   const bytes = await openBytes({ key, iv: m.iv }, b64dec(m.ct), context);
   return JSON.parse(td.decode(bytes));
+}
+
+// Local snapshots use their own HKDF context, distinct from chat messages.
+async function snapshotKey(identity, username, salt) {
+  const base = await derivePairBase(identity.privateKey, identity.pubJwk);
+  const info = te.encode('qclb/local-cache/v1|' + username);
+  return { key: await msgKey(base, salt, info), info };
+}
+export async function sealSnapshot(identity, username, rows) {
+  const salt = randomBytes(16), iv = randomBytes(12);
+  const { key, info } = await snapshotKey(identity, username, salt);
+  const ct = await subtle.encrypt({ name:'AES-GCM', iv, additionalData:info }, key,
+    te.encode(JSON.stringify(rows)));
+  return JSON.stringify({ v:1, salt:b64enc(salt), iv:b64enc(iv), ct:b64enc(ct) });
+}
+export async function openSnapshot(identity, username, raw) {
+  const box = JSON.parse(raw);
+  if (box.v !== 1) throw new Error('缓存版本不兼容');
+  const { key, info } = await snapshotKey(identity, username, b64dec(box.salt));
+  const data = await subtle.decrypt({ name:'AES-GCM', iv:b64dec(box.iv), additionalData:info },
+    key, b64dec(box.ct));
+  return JSON.parse(td.decode(data));
 }

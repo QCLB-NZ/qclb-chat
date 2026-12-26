@@ -96,6 +96,24 @@ try {
   }
   let unwrapFailed = false;
   try { await Q.unwrapIdentity(alice.blob, 'alice', 'bad-password'); } catch { unwrapFailed = true; }
+  let mismatch = false;
+  try { await Q.unwrapIdentity({ ...alice.blob, pub:bob.pubJwk }, 'alice', alice.password); }
+  catch (err) { mismatch = err.message.includes('公钥与私钥不匹配'); }
+  check('拒绝公私钥不匹配的备份', mismatch);
+  const local = { privateKey:alice.priv, pubJwk:alice.pubJwk };
+  const box = await Q.sealSnapshot(local, 'alice', [SECRET_1]);
+  check('本机缓存加密往返', !box.includes(SECRET_1) && (await Q.openSnapshot(local, 'alice', box))[0] === SECRET_1);
+  const damaged = JSON.parse(box);
+  damaged.ct = (damaged.ct[0] === 'A' ? 'B' : 'A') + damaged.ct.slice(1);
+  for (const [label, identity, account, raw] of [
+    ['其他账号', local, 'bob', box],
+    ['不同私钥', {privateKey:bob.priv, pubJwk:bob.pubJwk}, 'alice', box],
+    ['损坏缓存', local, 'alice', JSON.stringify(damaged)],
+  ]) {
+    let rejected = false;
+    try { await Q.openSnapshot(identity, account, raw); } catch { rejected = true; }
+    check(label + '无法解锁缓存', rejected);
+  }
   check('错误口令无法解封本地私钥', unwrapFailed);
 
   console.log('\n[3] 公钥目录');

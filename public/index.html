@@ -28,9 +28,11 @@
         <label class="reg-only hidden">确认口令<input id="f-password2" type="password" autocomplete="new-password" minlength="8"></label>
         <label class="reg-only invite-row hidden">邀请码<input id="f-invite" autocomplete="off"></label>
         <button id="auth-submit" class="primary" type="submit">登录</button>
+        <button type="button" id="offline-read">离线查看本机缓存</button>
       </form>
       <div class="import-row">
         <label class="link">导入密钥备份<input id="f-import" type="file" hidden></label>
+        <button type="button" class="hidden" id="cancel-import">取消导入</button>
         <span id="import-status" class="muted"></span>
       </div>
       <p id="auth-msg" class="msg"></p>
@@ -46,6 +48,7 @@
         <div class="fp" title="我的公钥指纹，可与联系人线下核对">指纹 <code id="me-fp"></code></div>
         <div class="me-actions">
           <button id="btn-export" type="button">导出密钥备份</button>
+          <button id="cache-toggle" type="button">开启缓存</button>
           <button id="btn-logout" type="button">退出</button>
         </div>
       </header>
@@ -84,6 +87,12 @@
     </main>
   </section>
 
+  <dialog id="offline-dialog" aria-label="离线缓存">
+    <div class="tools"><strong>离线缓存 · 只读</strong><button id="offline-close">关闭</button></div>
+    <p class="muted">仅显示近 7 天的单聊文字，最新在前。未与服务器同步。</p>
+    <ul id="offline-list"></ul>
+    <button type="button" id="offline-clear">清除并关闭缓存</button>
+  </dialog>
   <dialog id="verify-dialog" aria-labelledby="verify-title">
     <h2 id="verify-title"></h2>
     <p>请双方打开同一单聊的「核验」。向对方展示此码，再拍摄或选择对方的二维码。</p>
