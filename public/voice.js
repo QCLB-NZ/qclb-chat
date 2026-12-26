@@ -96,8 +96,12 @@ export function initVoice({ attach, toast }) {
   $('voice-stop').onclick = finish;
   $('voice-cancel').onclick = dialog.oncancel = cancel;
   window.addEventListener('pagehide', cancel);
+  function stopCapture() {
+    if (active && !active.file) cancel();
+  }
+  window.addEventListener('qclb-background', stopCapture);
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden && active && !active.file) cancel();
+    if (document.hidden) stopCapture();
   });
   return cancel;
 }

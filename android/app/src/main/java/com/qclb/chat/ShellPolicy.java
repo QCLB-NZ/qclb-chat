@@ -24,6 +24,12 @@ final class ShellPolicy {
         return path.substring(1);
     }
 
+    static boolean audioOnly(String page, String origin, String[] resources) {
+        return HOME.equals(page) && (ORIGIN.equals(origin) || HOME.equals(origin))
+                && resources != null && resources.length == 1
+                && android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(resources[0]);
+    }
+
     static String mime(String file) {
         if (file.endsWith(".js")) return "text/javascript";
         if (file.endsWith(".css")) return "text/css";
