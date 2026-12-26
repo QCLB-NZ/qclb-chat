@@ -56,5 +56,41 @@ test('Android handles cancellation, stale sessions, incomplete output and invali
   await ack('next', 0, 6);
   assert.equal(await last, false);
   assert.ok(messages.every(m => m.op !== 'chunk'));
-  await assert.rejects(bridge.save(new Blob([new Uint8Array(8388609)]), 'big', () => true));
+  await assert.rejects(bridge.save({ size:64 * 1024 * 1024 + 1 }, 'big', () => true));
+});
+
+test('Android streams large verified documents on request and cancels only the matching job', async () => {
+  const { bridge, messages, link, ack } = client();
+  link(null);
+  const size = 64 * 1024 * 1024;
+  const ranges = [];
+  const file = {
+    size, type:'application/octet-stream',
+    slice(first, last) {
+      assert.equal(last - first, 49152);
+      ranges.push(first);
+      return new Blob([new Uint8Array(last - first)]);
+    },
+  };
+  const confirmed = [];
+  const first = new AbortController();
+  const task = bridge.save(file, 'large.bin', () => true, {
+    signal:first.signal, progress:(offset, length) => confirmed.push([offset, length]),
+  });
+  assert.deepEqual(ranges, []);
+  await ack('next', 0);
+  await ack('next', 49152);
+  assert.deepEqual(ranges, [0, 49152]);
+  assert.deepEqual(confirmed, [[0, size], [49152, size]]);
+  first.abort();
+  assert.equal(await task, false);
+  assert.deepEqual(messages.at(-1), { op:'cancel', id:1 });
+  const second = bridge.save(new Blob([]), 'empty', () => true);
+  await ack('next', 98304, 1);
+  await ack('next', 0, 2);
+  assert.deepEqual(messages.at(-1), { op:'chunk', id:2, offset:0, data:'' });
+  await ack('saved', 0, 2);
+  assert.equal(await second, true);
+  assert.equal(await bridge.save(file, 'cancelled', () => true, { signal:first.signal }), false);
+  assert.deepEqual(ranges, [0, 49152]);
 });

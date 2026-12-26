@@ -236,3 +236,23 @@ export const sealSnapshot = (id, user, rows) => sealLocal(id, 'qclb/local-cache/
 export const openSnapshot = (id, user, raw) => openLocal(id, 'qclb/local-cache/v1|' + user, raw);
 export const sealDraft = (id, user, peer, row) => sealLocal(id, 'qclb/local-draft/v1|' + user + '|' + peer, row);
 export const openDraft = (id, user, peer, raw) => openLocal(id, 'qclb/local-draft/v1|' + user + '|' + peer, raw);
+
+// Existing trusted identity pair, distinct HKDF/AAD domain. Only RFC 9420 KeyPackage
+// and Welcome bytes use this envelope. Application text is never encrypted this way.
+function liveInfo({ origin, id, from, to, action }) {
+  return te.encode(JSON.stringify([PROTO + '/mls-handshake', origin, id, from, to, action]));
+}
+export async function sealLiveHandshake(base, context, bytes) {
+  const info = liveInfo(context), salt = randomBytes(16), iv = randomBytes(12);
+  const key = await msgKey(base, salt, info);
+  const ct = await subtle.encrypt({ name:'AES-GCM', iv, additionalData:info }, key, bytes);
+  return { salt:b64enc(salt), iv:b64enc(iv), ct:b64enc(ct) };
+}
+export async function openLiveHandshake(base, context, box) {
+  if (!box || typeof box.iv !== 'string' || typeof box.salt !== 'string' || typeof box.ct !== 'string' ||
+      box.iv.length !== 16 || box.salt.length !== 24 || box.ct.length > 16384) throw new Error('握手格式错误');
+  const info = liveInfo(context), iv = b64dec(box.iv), salt = b64dec(box.salt);
+  if (iv.length !== 12 || salt.length !== 16) throw new Error('握手格式错误');
+  const key = await msgKey(base, salt, info);
+  return new Uint8Array(await subtle.decrypt({ name:'AES-GCM', iv, additionalData:info }, key, b64dec(box.ct)));
+}

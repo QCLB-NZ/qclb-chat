@@ -42,6 +42,11 @@ jobs:
       - name: Run protocol and API tests from the source tree
         if: matrix.node == 22
         run: npm test
+      - name: Reproduce the pinned experimental MLS bundle
+        if: matrix.node == 24
+        run: |
+          npm ci --prefix tools/mls-vendor --ignore-scripts --no-audit --no-fund
+          npm run check --prefix tools/mls-vendor
       - name: Verify reproducibility and test the extracted distribution
         if: matrix.node == 24
         run: |
@@ -68,3 +73,9 @@ jobs:
           python -m playwright install --with-deps chromium
       - name: Test three clients on a temporary local server
         run: python -u test/browser.py
+      - name: Exercise two temporary sessions on an isolated opt-in server
+        run: python -u test/browser_live.py
+      - name: Exercise large encrypted attachments on an opt-in server
+        run: python -u test/browser_large.py
+      - name: Check notification routing across two accounts in the same browser
+        run: python -u test/browser_notifications.py
