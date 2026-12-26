@@ -24,6 +24,7 @@ const S = {
   seen: new Set(), lastId: 0,
   groups: new Map(), drafts: new Map(), queue: new Map(), reading: new Set(),
   active: null, reads: {}, revision: '', directory: '', ready: false, nextGroup: null,
+  recallWindowMs: 0, clockOffset: 0,
   pollGen: 0, pollAbort: null,
   swReg: null, installPrompt: null,
 };
@@ -320,7 +321,7 @@ function scheduleCache() {
       for (const [peer, list] of S.msgs) {
         if (isGroup(peer)) continue;
         for (const m of list.slice(-100)) {
-          if (recent(m) && !m.bad && m.text)
+          if (recent(m) && !m.bad && !m.recalled && m.text)
             rows.push({ id:m.id, ts:m.ts, peer, from:m.from, text:m.text });
         }
       }
@@ -398,7 +399,7 @@ async function logout(expired = false) {
   Object.assign(S, { me: null, priv: null, myPub: null, myFp: '', active: null, lastId: 0, known: {} });
   [S.users, S.bases, S.msgs, S.groups, S.queue, S.reading, S.drafts].forEach((m) => m.clear());
   S.seen.clear();
-  Object.assign(S, { reads:{}, revision:'', directory:'', ready:false, nextGroup:null });
+  Object.assign(S, { reads:{}, revision:'', directory:'', ready:false, nextGroup:null, recallWindowMs:0, clockOffset:0 });
   $('group-dialog').close(); editing = null;
   for (const id of ['group-title','contact-filter','file']) $(id).value = '';
   for (const id of ['members','draft-summary','me-name','me-fp','peer-name','peer-fp']) $(id).replaceChildren();
@@ -556,9 +557,10 @@ function remember(name, m) {
 }
 
 async function receive(m, initial, token, gen) {
-  if (S.seen.has(m.id)) return;
   const mine = m.from === S.me;
   const name = m.group || (mine ? m.to : m.from);
+  if (m.recalledId) return applyRecall(name, m);
+  if (S.seen.has(m.id)) return;
   const item = { id: m.id, from: m.from, ts: m.ts, clientId: m.clientId, version:m.version, recipients:m.recipients };
   try {
     const base = await getBase(m.group ? m.from : name);
@@ -585,9 +587,11 @@ async function pollLoop() {
     try {
       const ctrl = S.pollAbort = new AbortController();
       const url = '/api/messages?since=' + S.lastId + '&revision=' +
-        encodeURIComponent(S.revision) + '&wait=' + (S.ready ? 25 : 0);
+        encodeURIComponent(S.revision) + '&recalls=1&wait=' + (S.ready ? 25 : 0);
       const r = await api('GET', url, null, ctrl.signal);
       if (!current(token) || gen !== S.pollGen) break;
+      S.recallWindowMs = r.recallWindowMs || 0;
+      S.clockOffset = r.serverTime ? r.serverTime - Date.now() : 0;
       if (r.revision) await syncState(r, token, gen);
       if (!current(token) || gen !== S.pollGen) break;
       for (const m of r.messages) {
@@ -616,7 +620,7 @@ function unread(name) {
   const last = S.reads[name]?.[S.me] || 0;
   let count = 0;
   for (let i = list.length - 1; i >= 0 && list[i].id > last; i--) {
-    if (list[i].from !== S.me) count++;
+    if (list[i].from !== S.me && !list[i].recalled) count++;
   }
   return count;
 }
@@ -627,7 +631,7 @@ function nearBottom() {
 function markRead() {
   const name = S.active;
   if (!name || !S.ready || document.hidden || $('query').value || !nearBottom()) return;
-  const last = (S.msgs.get(name) || []).findLast(m => m.from !== S.me && !m.bad);
+  const last = (S.msgs.get(name) || []).findLast(m => m.from !== S.me && !m.bad && !m.recalled);
   if (!last || last.id <= (S.reads[name]?.[S.me] || 0) || S.reading.has(name)) return;
   const token = S.token;
   S.reading.add(name);
@@ -731,6 +735,70 @@ function autoGrow() {
   ta.style.height = 'auto';
   ta.style.height = Math.min(ta.scrollHeight + 2, 140) + 'px';
 }
+function applyRecall(name, event) {
+  const { recalledId:id, from, ts, clientId } = event;
+  const list = S.msgs.get(name);
+  const index = list?.findIndex(m => m.id === id) ?? -1;
+  if (index >= 0 && list[index].recalled) return;
+  const notice = { id, from, ts, recalled:true, text:(from === S.me ? '我' : from) + '撤回了一条消息' };
+  if (from === S.me && clientId) clearPending(name, clientId);
+  const draft = S.drafts.get(name);
+  if (draft?.quoteId === id) {
+    delete draft.quote;
+    delete draft.quoteId;
+    if (!draft.text && !draft.file) S.drafts.delete(name);
+    if (S.active === name) renderDraft();
+  }
+  if (!isGroup(name)) {
+    // Discard the stale snapshot synchronously even if the user signs out
+    // before its encrypted replacement has been written.
+    ++cacheRevision;
+    clearTimeout(cacheTimer);
+    try { if (cacheActive()) localStorage.setItem(cacheKey(S.me), ''); }
+    catch { toast('无法清理旧缓存，请手动清除'); }
+  }
+  if (index < 0) remember(name, notice);
+  else {
+    list[index] = notice;
+    if (!isGroup(name)) scheduleCache();
+    if (S.active === name) {
+      const row = $('messages').querySelector('[data-message="' + id + '"]');
+      if (row) {
+        releaseMedia(row, id);
+        if ($('query').value) row.remove();
+        else showRecall(row, notice);
+      }
+    }
+  }
+  renderContacts();
+}
+function showRecall(row, m) {
+  row.className = 'recalled';
+  row.textContent = m.text + ' · ' + fmtTime(m.ts);
+}
+async function recallMessage(name, m, control) {
+  if (!confirm('撤回这条消息？对方已保存的内容和已发送的引用仍可能保留。')) return;
+  const token = S.token;
+  control.disabled = true;
+  try {
+    const event = await api('POST', '/api/messages/recall', { id:m.id, clientId:m.clientId }, AbortSignal.timeout(15000));
+    if (current(token) && S.msgs.get(name)?.includes(m)) applyRecall(name, event);
+  } catch (err) {
+    if (!current(token)) return;
+    control.disabled = false;
+    toast(err.status ? err.message : '未收到撤回确认，请检查同步结果后重试');
+  }
+}
+let recallTimer;
+function expireControls() {
+  recallTimer = null;
+  let pending = false;
+  for (const node of $('messages').querySelectorAll('[data-recall]')) {
+    if (Number(node.dataset.recall) <= Date.now() + S.clockOffset) node.remove();
+    else pending = true;
+  }
+  if (pending) recallTimer = setTimeout(expireControls, 1000);
+}
 function renderMessages() {
   clearUrls();
   const ol = $('messages');
@@ -740,9 +808,16 @@ function renderMessages() {
   ol.scrollTop = ol.scrollHeight;
 }
 function appendMessage(m, scroll) {
+  if (m.recalled && $('query').value) return;
   if (!matches(m.text + ' ' + (m.attachment?.name || ''), $('query').value)) return;
   const ol = $('messages'), follow = nearBottom();
   const li = document.createElement('li');
+  li.dataset.message = m.id;
+  if (m.recalled) {
+    showRecall(li, m);
+    ol.append(li);
+    return;
+  }
   const mine = m.from === S.me;
   if (mine) li.classList.add('mine');
   const b = document.createElement('div');
@@ -761,19 +836,34 @@ function appendMessage(m, scroll) {
     state.textContent = receipt(m); meta.append(state);
   }
   if (!m.bad) meta.append(button('回复', () => {
-    updateDraft({ quote: m.from + '：' + label(m).slice(0,160) });
+    updateDraft({ quote: m.from + '：' + label(m).slice(0,160), quoteId:m.id });
     $('send-text').focus();
   }));
+  const expires = m.ts + S.recallWindowMs;
+  if (mine && S.recallWindowMs && expires > Date.now() + S.clockOffset) {
+    const name = S.active;
+    const control = button('撤回', () => recallMessage(name, m, control));
+    control.dataset.recall = expires;
+    meta.append(control);
+    if (!recallTimer) recallTimer = setTimeout(expireControls, 1000);
+  }
   li.append(b, meta); ol.append(li);
   if (scroll && (follow || mine)) ol.scrollTop = ol.scrollHeight;
 }
 
-const urls = new Set();
-function clearUrls() {
-  for (const player of $('messages').querySelectorAll('audio')) {
+const urls = new Map();
+function releaseMedia(root, id) {
+  for (const player of root.querySelectorAll('audio')) {
     player.pause(); player.removeAttribute('src'); player.load();
   }
-  for (const url of urls) URL.revokeObjectURL(url);
+  if (urls.has(id)) {
+    URL.revokeObjectURL(urls.get(id));
+    urls.delete(id);
+  }
+}
+function clearUrls() {
+  releaseMedia($('messages'));
+  for (const url of urls.values()) URL.revokeObjectURL(url);
   urls.clear();
 }
 const fileContext = (from,id) => 'qclb/file/v1|' + from + '|' + id;
@@ -792,7 +882,7 @@ function addAttachment(b, m) {
       const data = await Q.openBytes(a, await r.arrayBuffer(), fileContext(m.from,m.clientId));
       if (!current(token) || !b.isConnected) return;
       const url = URL.createObjectURL(new Blob([data], { type: preview || audio ? a.type : 'application/octet-stream' }));
-      urls.add(url);
+      urls.set(m.id, url);
       if (preview) {
         const img = document.createElement('img');
         img.alt = a.name; img.src = url;
@@ -913,6 +1003,11 @@ async function transmit(job, refreshUpload = true) {
     remember(name, { ...result, from, text, version, recipients:group?.members, quote:job.quote, attachment:job.attachment, clientId:id });
     clearPending(name,id);
   } catch (e) {
+    if (current(token) && e.code === 'MESSAGE_RECALLED') {
+      clearPending(name, id);
+      pollLoop();
+      return;
+    }
     if (current(token) && refreshUpload && job.file && job.body && e.code === 'UPLOAD_EXPIRED') {
       // Only rebuild after the server checked clientId and rejected the expired upload.
       job.body = job.attachment = undefined;
@@ -1142,7 +1237,7 @@ async function init() {
     if (file.size > 8 * 1024 * 1024) return toast('附件最大 8 MiB');
     updateDraft({ file });
   };
-  $('clear-draft').onclick = () => updateDraft({ file:null, quote:'' });
+  $('clear-draft').onclick = () => updateDraft({ file:null, quote:'', quoteId:null });
   window.addEventListener('online', () => {
     if (!S.me) return;
     pollLoop();

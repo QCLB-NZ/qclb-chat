@@ -219,11 +219,25 @@ try {
   check('旧客户端仅收到单聊', !(await api('GET', '/api/messages', null, bob.token)).data.messages.some(m => m.group));
   await api('POST', '/api/read', { id }, bob.token);
   check('群主收到回执', (await sync(alice)).reads[group]?.bob === id);
+  const recall = (user, id, clientId) => api('POST', '/api/messages/recall', { id, clientId }, user.token);
+  const recallMeta = { ...meta, clientId: randomUUID() };
+  const audio = await Q.sealBytes(Buffer.from('temporary voice data'), 'qclb/file/v1|alice|' + recallMeta.clientId);
+  const { id: recallFile } = await (await fetch(BASE + '/api/files', {
+    method:'POST', headers:{ Authorization:'Bearer ' + alice.token }, body: audio.ct,
+  })).json();
+  const recallBody = { ...recallMeta, keys, file:recallFile, ...await Q.sealGroup(recallMeta, members, baseFor,
+    { t:'', attachment:{ id:recallFile, iv:audio.iv, key:audio.key, name:'temporary.webm' } }) };
+  const recallId = (await post(recallBody)).data.id;
+  check('收件方不能撤回群消息', (await recall(bob, recallId, recallMeta.clientId)).status === 404);
+  check('客户端编号须与原消息一致', (await recall(alice, recallId, randomUUID())).status === 404);
   // Keep a pending receipt dirty while both immediate and delayed saves fail.
   const tmp = dbFile + '.tmp';
   fs.mkdirSync(tmp);
   try {
     await api('POST', '/api/read', { id }, carol.token);
+    check('撤回落盘失败时保留原消息和附件', (await recall(alice, recallId, recallMeta.clientId)).status === 500 &&
+      (await sync(carol)).messages.some(m => m.id === recallId && m.file === recallFile) &&
+      fs.existsSync(path.join(dataDir, 'attachments', recallFile)));
     check('写盘失败拒绝变更', (await updateGroup(2, ['alice','carol'])).status === 500);
     await new Promise(resolve => setTimeout(resolve, 350));
     const state = await sync(alice);
@@ -247,6 +261,25 @@ try {
   check('重新入群', (await updateGroup(3, members)).status === 200);
   check('重入不恢复历史附件或消息', (await download()).status === 404 &&
     !(await sync(bob)).messages.some(m => m.id === id));
+  const recallFeed = async (user, since = 0, rev = '') => (await api('GET',
+    '/api/messages?recalls=1&since=' + since + '&revision=' + encodeURIComponent(rev) + '&wait=' + (rev ? 2 : 0),
+    null, user.token)).data;
+  const beforeRecall = await recallFeed(carol);
+  const waitingRecall = recallFeed(carol, recallId, beforeRecall.revision);
+  const removed = await recall(alice, recallId, recallMeta.clientId);
+  const notice = (await waitingRecall).messages[0];
+  check('原收件人增量收到撤回事件且不含密文和成员名单', removed.status === 200 &&
+    notice?.id > recallId && notice.recalledId === recallId && notice.group === group &&
+    !notice.ct && !notice.file && !notice.box && !notice.boxes && !notice.audience);
+  check('重新加入的成员看不到入群前的撤回事件', !(await recallFeed(bob)).messages.some(m => m.recalledId === recallId));
+  check('旧版客户端跳过撤回消息和事件', !(await sync(carol)).messages.some(m => m.id === recallId || m.recalledId));
+  check('重复撤回返回同一事件', (await recall(alice, recallId, recallMeta.clientId)).data.id === notice.id);
+  check('发送重试不能恢复已撤回的内容', (await post(recallBody)).data.code === 'MESSAGE_RECALLED');
+  check('已撤回附件撤销下载且删除文件', (await fetch(BASE + '/api/files?message=' + recallId, {
+    headers:{ Authorization:'Bearer ' + carol.token },
+  })).status === 404 && !fs.existsSync(path.join(dataDir, 'attachments', recallFile)));
+  check('撤回后删除原始密文及封装', !fs.readFileSync(dbFile, 'utf8').includes(recallBody.ct) &&
+    !fs.readFileSync(dbFile, 'utf8').includes(recallBody.boxes[0].ct));
   const pending = await fetch(BASE + '/api/files', {
     method: 'POST', headers: { Authorization: 'Bearer ' + alice.token }, body: ct,
   });
@@ -257,6 +290,8 @@ try {
     headers: { Authorization: 'Bearer ' + carol.token },
   })).ok);
   check('重启保留重入边界', (await download()).status === 404);
+  check('重启后保留撤回事件与去重依据', (await recallFeed(carol)).messages.filter(m => m.recalledId === recallId).length === 1 &&
+    (await post(recallBody)).data.code === 'MESSAGE_RECALLED');
   check('重启后原样重试不重复落库', (await post(body)).data.id === id &&
     (await sync(alice)).messages.filter(m => m.id === id).length === 1);
   const direct = { to: 'bob', keys, clientId: randomUUID(), ...enc1 };
@@ -265,6 +300,7 @@ try {
   await api('POST', '/api/read', { id }, carol.token);
   await stop();
   const snapshot = JSON.parse(fs.readFileSync(dbFile));
+  snapshot.messages.find(m => m.id === 1).ts = Date.now() - 130000;
   snapshot.messages.find(m => m.id === id).ts = Date.now() - 31 * 86400000;
   fs.writeFileSync(dbFile, JSON.stringify(snapshot));
   const attachmentPath = name => path.join(dataDir, 'attachments', name);
@@ -281,6 +317,18 @@ try {
     (await api('GET', '/api/health')).status === 200);
   fs.rmdirSync(blocked);
   check('清理未提交的过期上传', !fs.existsSync(attachmentPath(orphan)));
+  check('超时无法撤回', (await recall(alice, 1)).status === 409);
+  const directRecallClientId = randomUUID();
+  const directId = (await post({ ...direct, clientId:directRecallClientId })).data.id;
+  await api('POST', '/api/read', { id:directId }, bob.token);
+  const directNotice = await recall(alice, directId, directRecallClientId);
+  check('单聊仅原参与者收到撤回记录', directNotice.status === 200 &&
+    (await recallFeed(bob)).messages.some(m => m.recalledId === directId) &&
+    !(await recallFeed(carol)).messages.some(m => m.recalledId === directId));
+  check('撤回事件不产生新回执', (await api('POST', '/api/read', { id:directNotice.data.id }, bob.token)).status === 404);
+  await stop();
+  await start();
+  check('撤回和重启不回退之前已读的位置', (await sync(alice)).reads.bob.bob === directId);
 
   console.log('\n[会话] 多端登录、持久化和远程退出');
   async function signIn(client) {

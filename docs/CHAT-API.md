@@ -36,6 +36,13 @@
 - POST /api/messages 单聊传 to、salt、iv、ct、clientId、keys（双方）。群聊传 group、version、iv、ct、boxes、keys、clientId。附件可附加 file。返回 id、ts。兼容省略 clientId 和 keys 的旧版单聊。
 - clientId 为发送端生成的 UUID。同一发送者在消息保留期间重试应复用原密文及编号。冲突、群版本或公钥过期返回 409，重新同步并核对成员与指纹。非成员发送返回 403。
 
+## 撤回
+
+- 在 GET /api/messages 请求同时传 `revision` 和 `recalls=1`，响应包含 `serverTime`、`recallWindowMs`（毫秒）。未声明支持的客户端不会收到撤回事件。已同步的旧客户端需升级并重新拉取。
+- POST /api/messages/recall 提交原消息的 `id` 和 `clientId`，旧消息没有 clientId 时省略。仅仍有权查看消息的原作者可以操作。不存在、编号不匹配或无权限均返回 404，超过 120 秒返回 409。重复撤回同一条已撤回消息返回原事件。
+- 成功时原密文、附件引用和密钥封装由一个事件替代。事件有新的递增 `id`、原消息的 `recalledId`、`from`、`ts`、`clientId`，以及 `to` 或 `group` 和 `version`。用新 id 推进轮询游标，用 recalledId 定位原消息。事件保留原消息的可见范围和过期时间。它不产生未读、通知或回执。
+- 服务器持久化后停用附件下载，立即尝试清理文件，失败时交给孤立上传清理任务重试。原 clientId 在保留期内再次发送返回 409 和 `MESSAGE_RECALLED`。已离线保存的副本、已发送引用和历史备份无法保证清除。
+
 ## 附件
 
 1. POST /api/files 上传二进制密文，Content-Length 为 16 至 8388624 字节。成功返回 {id}。超限返回 413。

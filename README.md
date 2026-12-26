@@ -86,6 +86,14 @@ npm test                            # 端到端测试：注册/登录/目录/收
 
 收到语音后点「解密收听」加载本机播放器，手动播放或保存。浏览器支持的音频格式各异，无法播放时可保存到本机。服务器只接收密文，仍可见上传时间与密文大小。
 
+## 消息撤回
+
+发送后两分钟内可以撤回自己发出的单聊或群消息，包括文件和语音。服务器按自己的时钟判断期限，删除原消息密文，取消附件下载权限。新客户端同步后在原位置显示撤回提示，同时清除这条消息的本机预览和未发送的草稿引用。
+
+离线设备在重新同步前可能仍保留内容。旧版客户端、已保存或转发的副本、已发送的引用、正在传输的文件和历史备份不能远程擦除。
+
+## 开发与测试
+
 运行 `npm test` 验证 API、旧库迁移及过期清理。安装 Python Playwright 和 Chromium 后运行 `python3 test/browser.py` 验证三客户端、移动视口、模拟麦克风及 Service Worker。
 
 Chat CI 会检查所有目标分支的 PR 和合入 main 的提交。新增客户端模块时同步更新 `public/sw.js` 的外壳清单和缓存版本。浏览器测试会核对完整资源集合、排除 API 和带查询参数的请求，并验证断网重载。
@@ -106,6 +114,7 @@ Chat CI 会检查所有目标分支的 PR 和合入 main 的提交。新增客�
 | GET | /api/users | 公钥目录 |
 | PUT | /api/keys | `{auth, pubKey}`，替换自己的公钥，需要再次验证口令 |
 | POST | /api/messages | `{to, salt, iv, ct}`，上传密文 |
+| POST | /api/messages/recall | `{id, clientId}`，撤回自己两分钟内发出的消息 |
 | GET | /api/messages?since=ID&wait=秒 | 拉取密文，长轮询，最长挂起 30 秒 |
 
 除 health / config / register / login 外，其余接口都要带 `Authorization: Bearer <token>`。数据库只保存 token 的 SHA-256。

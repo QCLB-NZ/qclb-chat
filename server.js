@@ -24,6 +24,7 @@ const CFG = {
   sessionTtlMs: Number(process.env.QCLB_SESSION_DAYS || 7) * 86400_000,
   maxBody: 128 * 1024,
   maxCiphertextB64: 48 * 1024,
+  recallWindowMs: 2 * 60_000,
   longPollMaxSec: 30,
 };
 
@@ -180,13 +181,14 @@ const publicUser = (u) => ({ username: u.username, pubKey: u.pubKey, keyUpdatedA
 /** @type {Set<{u:string, since:number, res:any, timer:any}>} */
 const waiters = new Set();
 
-function messagesFor(username, since, modern, limit = 200) {
+function messagesFor(username, since, modern, recalls, limit = 200) {
   const out = [];
   // messages 按 id 递增，从尾部往前找到 since 之后的部分
   let i = db.messages.length - 1;
   while (i >= 0 && db.messages[i].id > since) i--;
   for (let j = i + 1; j < db.messages.length && out.length < limit; j++) {
     const m = db.messages[j];
+    if (m.recalledId && !recalls) continue;
     if ((modern || !m.group) && includesUser(m, username)) out.push(forUser(m, username));
   }
   return out;
@@ -194,12 +196,13 @@ function messagesFor(username, since, modern, limit = 200) {
 
 function answer(w, force) {
   const sync = w.rev !== null && w.rev !== revision(w.u);
-  const messages = messagesFor(w.u, w.since, w.rev !== null);
+  const messages = messagesFor(w.u, w.since, w.rev !== null, w.recalls);
   if (!force && !sync && !messages.length) return false;
   clearTimeout(w.timer);
   waiters.delete(w);
   try { authUser(w.req); } catch { send(w.res, 401, { error: '登录已过期' }); return true; }
-  send(w.res, 200, { messages, ...(sync ? syncFor(w.u) : {}) });
+  send(w.res, 200, { messages, ...(sync ? syncFor(w.u) : {}),
+    ...(w.recalls ? { serverTime: Date.now(), recallWindowMs: CFG.recallWindowMs } : {}) });
   return true;
 }
 function notify(usernames) {
@@ -223,6 +226,7 @@ const includesUser = (m, u) => m.group
 const forUser = (m, u) => {
   if (!m.group) return m;
   const { boxes, ...rest } = m;
+  if (m.recalledId) return rest;
   if (m.id && m.from === u) rest.recipients = participants(m);
   return { ...rest, box: boxes.find(b => b.to === u) };
 };
@@ -550,7 +554,7 @@ const routes = {
     const { id } = await readJson(req);
     const { username } = authUser(req);
     const m = db.messages.find(x => x.id === id);
-    if (!m || m.from === username || !includesUser(m, username)) throw new HttpError(404, '消息不存在');
+    if (!m || m.recalledId || m.from === username || !includesUser(m, username)) throw new HttpError(404, '消息不存在');
     const thread = m.group || [m.from, m.to].sort().join(':');
     const positions = db.reads[thread] ??= {};
     if (id > (positions[username] || 0)) {
@@ -561,6 +565,32 @@ const routes = {
     return { ok: true };
   },
 
+  'POST /api/messages/recall': async (req) => {
+    const { id, clientId } = await readJson(req);
+    const { username } = authUser(req);
+    const m = db.messages.find(x => (x.recalledId ?? x.id) === id);
+    if (!m || m.from !== username || m.clientId !== clientId || !includesUser(m, username))
+      throw new HttpError(404, '消息不存在或不可撤回');
+    if (m.recalledId) return forUser(m, username);
+    if (Date.now() - m.ts > CFG.recallWindowMs) throw new HttpError(409, '已超过两分钟撤回期限');
+
+    // Keep the original display position, but advance the poll cursor even for clients
+    // that already received the old ciphertext. Never copy keys or file IDs into the event.
+    const event = { id: db.nextId, recalledId: id, from: m.from, ts: m.ts, clientId,
+      ...(m.group ? { group: m.group, version: m.version, boxes: m.boxes.map(({ to }) => ({ to })) } : { to: m.to }) };
+    const messages = db.messages.filter(x => x !== m);
+    messages.push(event);
+    saveNow({ ...db, messages, nextId: db.nextId + 1 });
+    if (m.file && filePattern.test(m.file)) {
+      // An open download can delay physical deletion. The message no longer authorizes
+      // a download and the regular orphan cleanup will retry.
+      try { fs.rmSync(filePath(m.file), { force: true }); }
+      catch (err) { console.error('撤回附件清理失败', err.code); }
+    }
+    notify(participants(event));
+    return forUser(event, username);
+  },
+
   'POST /api/messages': async (req) => {
     const body = await readJson(req);
     const { username: from } = authUser(req);
@@ -569,6 +599,11 @@ const routes = {
       if (typeof clientId !== 'string' || !filePattern.test(clientId)) throw new HttpError(400, '消息编号无效');
       const old = db.messages.find(m => m.from === from && m.clientId === clientId);
       if (old) {
+        if (old.recalledId) {
+          const err = new HttpError(409, '该消息已撤回');
+          err.code = 'MESSAGE_RECALLED';
+          throw err;
+        }
         if (old.ct !== body.ct || old.iv !== body.iv || old.salt !== body.salt ||
             old.to !== to || old.group !== group || old.file !== file ||
             old.version !== version || !isDeepStrictEqual(old.boxes, body.boxes))
@@ -608,7 +643,8 @@ const routes = {
     const { username: u, sessionKey } = authUser(req);
     const since = Math.max(0, Number(url.searchParams.get('since')) || 0);
     const wait = Math.min(CFG.longPollMaxSec, Math.max(0, Number(url.searchParams.get('wait')) || 0));
-    const w = { u, sessionKey, since, req, res, rev: url.searchParams.get('revision') };
+    const w = { u, sessionKey, since, req, res, rev: url.searchParams.get('revision'),
+      recalls: url.searchParams.has('revision') && url.searchParams.get('recalls') === '1' };
     if (answer(w, !wait)) return;
     w.timer = setTimeout(() => answer(w, true), wait * 1000);
     waiters.add(w);
@@ -682,7 +718,7 @@ function housekeeping() {
     db.messages = db.messages.filter((m) => m.ts >= cutoff);
     if (db.messages.length !== before) changed = true;
   }
-  const retained = new Set(db.messages.map(m => m.id));
+  const retained = new Set(db.messages.map(m => m.recalledId ?? m.id));
   for (const [thread, positions] of Object.entries(db.reads)) {
     for (const [name, id] of Object.entries(positions)) {
       if (!retained.has(id) || (thread.startsWith('g:') && !db.groups[thread]?.members.includes(name))) {
