@@ -4,7 +4,7 @@
 // 服务器永远拿不到：消息明文、用户私钥、用户原始口令（客户端只发送 PBKDF2 派生出的认证值）。
 
 import { parentPort, workerData } from 'node:worker_threads';
-import { isDeepStrictEqual } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -78,10 +78,26 @@ const sha256hex = (s) => crypto.createHash('sha256').update(s).digest('hex');
 const b64len = (s) => Buffer.from(s, 'base64').length;
 const isB64 = (s, bytes) => typeof s === 'string' && B64_RE.test(s) && (bytes == null || b64len(s) === bytes);
 
-function hashAuth(authB64, saltB64) {
-  // 客户端已做 PBKDF2(310k)，这里再做一次 scrypt：即使数据库泄露也无法直接拿 auth 值登录
-  return crypto.scryptSync(Buffer.from(authB64, 'base64'), Buffer.from(saltB64, 'base64'), 32,
-    { N: 16384, r: 8, p: 1 }).toString('base64');
+// Keep expensive password checks off the chat event loop. Limit memory and
+// reserve room in Node's default thread pool for attachment and static file I/O.
+const scrypt = promisify(crypto.scrypt);
+let hashing = 0;
+const hashWaiters = [];
+async function hashAuth(authB64, saltB64) {
+  if (hashing < 2) hashing++;
+  else {
+    if (hashWaiters.length >= 8) throw new HttpError(503, '账号验证繁忙，请稍后重试');
+    await new Promise(resolve => hashWaiters.push(resolve));
+  }
+  const input = Buffer.from(authB64, 'base64');
+  try {
+    return await scrypt(input, Buffer.from(saltB64, 'base64'), 32, { N:16384, r:8, p:1 });
+  } finally {
+    input.fill(0);
+    const next = hashWaiters.shift();
+    if (next) next();
+    else hashing--;
+  }
 }
 
 /** 校验并规范化 P-256 公钥 JWK，非法返回 null */
@@ -581,13 +597,14 @@ function deviceName(req) {
   return [platform, browser].filter(Boolean).join(' · ') || '其他客户端';
 }
 
-function reauthenticate(me, auth, status = 403) {
+async function reauthenticate(me, auth, status = 403) {
   const u = db.users[me.username];
   const key = 'reauth:' + me.sessionKey;
   if (limited(key, 8, 600000)) throw new HttpError(429, '尝试次数过多，请稍后再试');
   if (!isB64(auth, 32) || !crypto.timingSafeEqual(
-    Buffer.from(hashAuth(auth, u.salt), 'base64'), Buffer.from(u.hash, 'base64')))
+    await hashAuth(auth, u.salt), Buffer.from(u.hash, 'base64')))
     throw new HttpError(status, '口令验证失败');
+  if (db.users[me.username] !== u) throw new HttpError(409, '验证期间密钥已更换，请重新登录');
   resetLimit(key);
 }
 
@@ -928,7 +945,8 @@ const sessionRoutes = {
     const me = authUser(req);
     const one = typeof id === 'string' && /^[a-f0-9]{32}$/.test(id) && others === undefined;
     if (!one && !(others === true && id === undefined)) throw new HttpError(400, '请选择要退出的其他会话');
-    reauthenticate(me, auth);
+    await reauthenticate(me, auth);
+    authUser(req); // The requesting session may have ended during verification.
     const keys = new Set();
     for (const [key, s] of Object.entries(db.sessions)) {
       if (key === me.sessionKey || s.u !== me.username) continue;
@@ -959,8 +977,11 @@ const routes = {
     if (!pk) throw new HttpError(400, '公钥格式错误（需要 P-256 JWK 公钥）');
     if (Object.hasOwn(db.users, username)) throw new HttpError(409, '用户名已被占用');
     const salt = crypto.randomBytes(16).toString('base64');
+    const hash = (await hashAuth(auth, salt)).toString('base64');
+    // Two registrations can pass the initial check before either hash finishes.
+    if (Object.hasOwn(db.users, username)) throw new HttpError(409, '用户名已被占用');
     const now = Date.now();
-    const user = { username, salt, hash: hashAuth(auth, salt), pubKey: pk, createdAt: now, keyUpdatedAt: now };
+    const user = { username, salt, hash, pubKey: pk, createdAt: now, keyUpdatedAt: now };
     saveNow({ ...db, users: { ...db.users, [username]: user } });
     directoryChanged();
     return { ok: true, user: publicUser(db.users[username]) };
@@ -976,9 +997,10 @@ const routes = {
     const u = validUser(username) && db.users[username];
     // 用户不存在时也做一次 scrypt，避免通过耗时判断用户是否存在
     const salt = u ? u.salt : 'AAAAAAAAAAAAAAAAAAAAAA==';
-    const h = Buffer.from(hashAuth(auth, salt), 'base64');
+    const h = await hashAuth(auth, salt);
     const ok = u && crypto.timingSafeEqual(h, Buffer.from(u.hash, 'base64'));
     if (!ok) throw new HttpError(401, '用户名或口令错误');
+    if (db.users[username] !== u) throw new HttpError(409, '验证期间密钥已更换，请重新登录');
     resetLimit(lk);
     const token = crypto.randomBytes(32).toString('base64url');
     const createdAt = Date.now();
@@ -1006,7 +1028,8 @@ const routes = {
     authUser(req);
     const { auth, pubKey, previous } = await readJson(req);
     const me = authUser(req);
-    reauthenticate(me, auth, 401);
+    await reauthenticate(me, auth, 401);
+    authUser(req);
     const u = db.users[me.username];
     const pk = normalizePubJwk(pubKey);
     if (!pk) throw new HttpError(400, '公钥格式错误');
