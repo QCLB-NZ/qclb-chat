@@ -1,0 +1,145 @@
+// Search only local decrypted messages. Keep the original rows, downloaded files and draft intact.
+const $ = id => document.getElementById(id);
+const pageSize = 40;
+const when = new Intl.DateTimeFormat('zh-CN', { month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit' });
+
+function match(message, pattern) {
+  if (message.recalled || message.bad) return;
+  for (const field of [message.text, message.attachment?.name, message.quote]) {
+    if (!field) continue;
+    const hit = pattern.exec(field);
+    if (hit) return { message, field, at:hit.index, length:hit[0].length };
+  }
+}
+
+function preview({ message, field, at, length }) {
+  const item = document.createElement('button');
+  item.type = 'button';
+  item.dataset.hit = message.id;
+  const info = document.createElement('small');
+  info.textContent = message.from + ' · ' + when.format(message.ts);
+  const text = document.createElement('span');
+  const highlight = document.createElement('mark');
+  highlight.textContent = field.slice(at, at + length);
+  const end = at + length;
+  text.append((at > 30 ? '…' : '') + field.slice(Math.max(0, at - 30), at), highlight,
+    field.slice(end, end + 60) + (field.length > end + 60 ? '…' : ''));
+  item.append(info, text);
+  return item;
+}
+
+export function initMessageSearch({ timeline, messages, active, read }) {
+  const bar = $('message-search'), query = $('query'), hits = $('search-hits');
+  const list = $('messages'), toggle = $('find'), count = $('search-count');
+  const prev = $('search-prev'), next = $('search-next');
+  let results = [], selection = 0, saved = null, located, timer;
+  const open = () => !bar.hidden;
+
+  function clearTarget() {
+    clearTimeout(timer);
+    located?.classList.remove('located');
+    located = null;
+  }
+  function reset() {
+    clearTarget();
+    query.value = '';
+    saved = null;
+    results = [];
+    selection = 0;
+    count.textContent = '';
+    hits.replaceChildren();
+    bar.hidden = hits.hidden = true;
+    list.classList.remove('hidden');
+    toggle.setAttribute('aria-expanded', 'false');
+  }
+  function close(target) {
+    const position = saved;
+    reset();
+    if (target) {
+      const row = list.querySelector('[data-message="' + target.id + '"]');
+      if (row) {
+        const margin = Math.max(12, (list.clientHeight - row.offsetHeight) / 2);
+        timeline.restore({ id:target.id, offset:margin });
+        located = row;
+        row.classList.add('located');
+        row.tabIndex = -1;
+        row.focus({ preventScroll:true });
+        timer = setTimeout(clearTarget, 2400);
+      }
+    } else {
+      timeline.restore(position);
+      toggle.focus({ preventScroll:true });
+    }
+    read();
+  }
+
+  function draw() {
+    const searching = !!query.value.trim();
+    list.classList.toggle('hidden', searching);
+    hits.hidden = !searching;
+    hits.replaceChildren();
+    prev.disabled = next.disabled = results.length < 2;
+    count.textContent = !searching ? '' : results.length ? (selection + 1) + ' / ' + results.length : '0';
+    if (!searching) { timeline.restore(saved); return; }
+    if (!results.length) { hits.textContent = '没有匹配的消息'; return; }
+    const start = Math.floor(selection / pageSize) * pageSize;
+    for (const result of results.slice(start, start + pageSize)) hits.append(preview(result));
+    const chosen = hits.children[selection - start];
+    chosen.setAttribute('aria-current', 'true');
+    chosen.scrollIntoView({ block:'nearest' });
+  }
+  function refresh(preserve = true) {
+    if (!open()) return;
+    const value = query.value.trim();
+    const previous = preserve && results[selection]?.message.id;
+    results = [];
+    if (value) {
+      const pattern = new RegExp(value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'iu');
+      const all = messages();
+      for (let i = all.length - 1; i >= 0; i--) {
+        const result = match(all[i], pattern);
+        if (result) results.push(result);
+      }
+    }
+    selection = Math.max(0, results.findIndex(hit => hit.message.id === previous));
+    draw();
+  }
+  function show() {
+    if (!open()) {
+      clearTarget();
+      saved = timeline.position();
+      bar.hidden = false;
+      toggle.setAttribute('aria-expanded', 'true');
+      for (const player of list.querySelectorAll('audio')) player.pause();
+      refresh();
+    }
+    query.focus();
+    query.select();
+  }
+  function step(offset) {
+    if (!results.length) return;
+    selection = (selection + offset + results.length) % results.length;
+    draw();
+  }
+  toggle.onclick = () => open() ? close() : show();
+  $('search-close').onclick = () => close();
+  query.oninput = () => refresh(false);
+  prev.onclick = () => step(-1);
+  next.onclick = () => step(1);
+  hits.onclick = e => {
+    const id = e.target.closest('[data-hit]')?.dataset.hit;
+    const found = results.find(hit => String(hit.message.id) === id);
+    if (found) close(found.message);
+  };
+  window.addEventListener('keydown', e => {
+    if (e.isComposing || !active() || document.querySelector('dialog[open]')) return;
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') show();
+    else if (open() && e.key === 'Escape') close();
+    else if (e.target === query && e.key === 'ArrowDown') step(1);
+    else if (e.target === query && e.key === 'ArrowUp') step(-1);
+    else if (e.target === query && e.key === 'Enter' && results.length) close(results[selection].message);
+    else return;
+    e.preventDefault();
+  });
+  return { open, close, reset, refresh };
+}

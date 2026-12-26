@@ -2,7 +2,11 @@
 // 渲染一律使用 textContent，不使用 innerHTML，防止 XSS 窃取内存中的私钥。
 import { identityCode, drawCode, readCode } from './verify.js';
 import { parseLink, unpackLink } from './device-link.js';
+import { createInvitation } from './invitations.js';
+import { initGroupInbox } from './group-inbox.js';
 import { groupMembers } from './group-members.js';
+import { initMessageSearch } from './message-search.js';
+import { initTimeline } from './timeline.js';
 import { initContacts } from './contacts.js';
 import { initDevices } from './devices.js';
 import { androidAlerts } from './android-alerts.js';
@@ -18,7 +22,7 @@ import * as Q from './qcrypto.js';
 const $ = (id) => document.getElementById(id);
 const androidShell = /\bQCLBAndroid\/1\b/.test(navigator.userAgent);
 const documents = androidShell ? androidDocuments(window) : null;
-let reminders;
+let reminders, inbox;
 const LS_ID = (u) => `qclb.identity.${u}`;   // 口令封装后的私钥
 const LS_KNOWN = (u) => `qclb.known.${u}`;   // TOFU：已信任的联系人公钥指纹
 const LS_BACKUP = (u) => `qclb.backup.${u}`; // 最近实际验证过的备份指纹
@@ -452,6 +456,7 @@ async function logout(expired = false) {
   const token = S.token;
   S.pollGen++; S.pollAbort?.abort();
   S.token = null;
+  inbox.sync([]);
   if (token && !expired) {
     fetch('/api/logout', { method: 'POST', headers: { Authorization: 'Bearer ' + token } }).catch(() => {});
   }
@@ -519,7 +524,6 @@ const isGroup = name => name?.startsWith('g:');
 const title = name => S.groups.get(name)?.title || name;
 const peers = name => isGroup(name) ? S.groups.get(name).members : [S.me, name];
 const label = m => m.text || m.attachment?.name || '附件';
-const matches = (value, query) => value.toLowerCase().includes(query.trim().toLowerCase());
 const current = token => token && S.token === token;
 function check(token) {
   if (!current(token)) throw new Error('会话已结束');
@@ -618,6 +622,8 @@ async function syncState(r, token, gen) {
     if (editing?.group === name) $('group-dialog').close();
   }
   S.groups = groups;
+  inbox.sync(r.invitations || []);
+  if (editing && $('group-dialog').open) memberControls?.invitations(inbox.outgoing(editing.group));
   if (!S.revision) {
     const stored = await draftStore.restore();
     if (!current(token) || gen !== S.pollGen) return;
@@ -633,6 +639,7 @@ async function syncState(r, token, gen) {
   }
   S.directory = r.directory;
   S.reads = r.reads;
+  timeline.refresh();
   S.revision = r.revision;
   if (S.active) {
     renderConvHead();
@@ -662,8 +669,9 @@ function remember(name, m) {
   list.push(m);
   if (outOfOrder) list.sort((a,b) => a.id - b.id);
   if (name === S.active) {
-    if (outOfOrder) renderMessages();
+    if (outOfOrder) renderMessages(timeline.position());
     else appendMessage(m, true);
+    messageSearch.refresh();
   }
 }
 
@@ -736,13 +744,15 @@ function unread(name) {
   }
   return count;
 }
-function nearBottom() {
-  const ol = $('messages');
-  return ol.scrollHeight - ol.scrollTop - ol.clientHeight < 65;
-}
+const searching = () => messageSearch.open();
+const timeline = initTimeline({ unread:() => unread(S.active), read:markRead, searching });
+const messageSearch = initMessageSearch({
+  timeline, messages:() => S.msgs.get(S.active) || [], active:() => !!S.active, read:markRead,
+});
 function markRead() {
   const name = S.active;
-  if (!name || !S.ready || document.hidden || $('query').value || !nearBottom()) return;
+  if (!name || !S.ready || document.hidden || searching() || document.querySelector('dialog[open]') ||
+      !$('messages').clientHeight || !timeline.atEnd()) return;
   const last = (S.msgs.get(name) || []).findLast(m => m.from !== S.me && !m.bad && !m.recalled);
   if (!last || last.id <= (S.reads[name]?.[S.me] || 0) || S.reading.has(name)) return;
   const token = S.token;
@@ -751,7 +761,7 @@ function markRead() {
     if (!current(token)) return;
     const read = S.reads[name] ??= {};
     read[S.me] = Math.max(last.id, read[S.me] || 0);
-    S.reading.delete(name); renderContacts(); markRead();
+    S.reading.delete(name); renderContacts(); timeline.refresh(); markRead();
   }).catch(() => { if (current(token)) S.reading.delete(name); });
 }
 const sentMessages = new WeakMap();
@@ -854,8 +864,10 @@ function openConv(name, push = true) {
   $('conv-empty').classList.add('hidden');
   $('conv-box').classList.remove('hidden');
   $('chat-view').classList.add('in-conv');
-  $('query').value = ''; $('query').classList.add('hidden');
-  renderConvHead(); renderDraft(); renderMessages();
+  messageSearch.reset();
+  const last = S.reads[name]?.[S.me] || 0;
+  const first = S.msgs.get(name)?.find(m => m.id > last && m.from !== S.me && !m.recalled);
+  renderConvHead(); renderDraft(); renderMessages(first && { id:first.id, offset:12 });
   renderContacts(); markRead();
   if (!$('send-text').disabled && !matchMedia('(pointer: coarse)').matches) $('send-text').focus();
 }
@@ -871,7 +883,8 @@ function closeConv() {
   $('conv-empty').classList.remove('hidden');
   clearUrls();
   $('messages').replaceChildren(); $('queue').replaceChildren();
-  $('send-text').value = ''; $('query').value = '';
+  timeline.end();
+  $('send-text').value = ''; messageSearch.reset();
   $('draft-state').textContent = '';
   renderContacts();
 }
@@ -920,7 +933,7 @@ function openReactions(m) {
 }
 function drawReactions(row, m) {
   const el = row.querySelector('.reactions');
-  const follow = nearBottom();
+  const saved = row.isConnected && timeline.position();
   el.replaceChildren();
   for (const [emoji, names] of counts(m)) {
     const chip = button(emoji + ' ' + names.length, () => openReactions(m));
@@ -928,7 +941,7 @@ function drawReactions(row, m) {
     chip.setAttribute('aria-pressed', String(names.includes(S.me)));
     el.append(chip);
   }
-  if (row.isConnected && follow) $('messages').scrollTop = $('messages').scrollHeight;
+  if (row.isConnected) timeline.restore(saved);
 }
 function applyRecall(name, event) {
   const { recalledId:id, from, ts, clientId } = event;
@@ -963,9 +976,11 @@ function applyRecall(name, event) {
     if (S.active === name) {
       const row = $('messages').querySelector('[data-message="' + id + '"]');
       if (row) {
+        const saved = timeline.position();
         releaseMedia(row, id);
-        if ($('query').value) row.remove();
-        else showRecall(row, notice);
+        showRecall(row, notice);
+        timeline.restore(saved);
+        messageSearch.refresh();
       }
     }
   }
@@ -998,23 +1013,21 @@ function expireControls() {
   }
   if (pending) recallTimer = setTimeout(expireControls, 1000);
 }
-function renderMessages() {
+function renderMessages(saved) {
   clearUrls();
   const ol = $('messages');
   ol.replaceChildren();
-  ol.classList.toggle('searching', !!$('query').value);
   for (const m of S.msgs.get(S.active) || []) appendMessage(m, false);
-  ol.scrollTop = ol.scrollHeight;
+  timeline.restore(saved);
 }
 function appendMessage(m, scroll) {
-  if (m.recalled && $('query').value) return;
-  if (!matches(m.text + ' ' + (m.attachment?.name || ''), $('query').value)) return;
-  const ol = $('messages'), follow = nearBottom();
+  const ol = $('messages'), follow = scroll && timeline.atEnd();
   const li = document.createElement('li');
   li.dataset.message = m.id;
   if (m.recalled) {
     showRecall(li, m);
     ol.append(li);
+    if (follow) timeline.end();
     return;
   }
   const mine = m.from === S.me;
@@ -1053,7 +1066,8 @@ function appendMessage(m, scroll) {
   li.append(b, reactions, meta);
   if (m.reactions) drawReactions(li, m);
   ol.append(li);
-  if (scroll && (follow || mine)) ol.scrollTop = ol.scrollHeight;
+  if (follow) timeline.end();
+  else if (scroll) timeline.refresh();
 }
 
 const urls = new Map();
@@ -1092,8 +1106,8 @@ function addAttachment(b, m) {
       if (preview) {
         const img = document.createElement('img');
         img.alt = a.name; img.src = url;
-        const follow = nearBottom();
-        img.onload = () => { if (follow && b.isConnected) $('messages').scrollTop = $('messages').scrollHeight; };
+        const follow = timeline.atEnd();
+        img.onload = () => { if (follow && b.isConnected && $('jump-latest').hidden && !searching()) timeline.end(); };
         b.insertBefore(img,btn);
       } else if (audio) {
         const player = document.createElement('audio');
@@ -1230,6 +1244,8 @@ function enqueue(name, content) {
   queue.push(job); S.queue.set(name,queue);
   if (!job.reaction) {
     draftStore.forget(name);
+    if (searching()) messageSearch.close();
+    timeline.end();
     S.drafts.delete(name); renderDraft();
     $('send-text').focus();
   }
@@ -1312,6 +1328,33 @@ async function setGroupMute(group, member, muted) {
   }
   if (current(token)) pollLoop();
 }
+let sendingInvite = false;
+async function inviteMember(name) {
+  const g = editing, token = S.token;
+  if (sendingInvite || !g || g.from !== S.me || g.invalid) return;
+  if ($('group-title').value.trim() !== g.title ||
+      JSON.stringify(memberControls.members()) !== JSON.stringify(g.members) ||
+      JSON.stringify(memberControls.admins()) !== JSON.stringify(g.admins || [])) {
+    $('group-error').textContent = '请先保存或取消当前群资料改动，再邀请成员。';
+    return;
+  }
+  if (!confirm('邀请 ' + name + ' 加入「' + g.title + '」？对方可查看群名，接受后才能加入。')) return;
+  sendingInvite = true;
+  $('group-error').textContent = '正在发送加密邀请…';
+  try {
+    const keys = checkedKeys([...g.members, name]);
+    const proposal = await createInvitation(g, name, getBase, keys);
+    check(token);
+    await api('POST', '/api/groups/invites', proposal, AbortSignal.timeout(15000));
+    if (!current(token)) return;
+    if (editing === g) $('group-error').textContent = '已邀请 ' + name + '，可在会话列表的「群邀请」中撤回。';
+  } catch (err) {
+    if (current(token) && editing === g) $('group-error').textContent = err.message;
+  } finally {
+    sendingInvite = false;
+    if (current(token)) pollLoop();
+  }
+}
 function groupDialog(g) {
   editing = g;
   const editable = !g || g.from === S.me;
@@ -1326,8 +1369,11 @@ function groupDialog(g) {
     '管理员可以禁言普通成员。任免需保存，禁言和解禁立即生效。' :
     enabled && g?.admins?.includes(S.me) && !g.invalid ? '你是管理员，可立即禁言或解禁普通成员。' : '';
   if (g?.invalid && editable) $('group-policy').textContent = '群资料无法验证，请重新确认群名、成员及管理员。';
+  const invite = S.config.groupInvites && g && !g.invalid && editable;
+  $('group-invite-tip').hidden = !invite;
   memberControls = groupMembers({ list:$('members'), group:g, names:S.users.keys(), me:S.me,
-    enabled, onMute:setGroupMute });
+    enabled, onMute:setGroupMute, onInvite:invite ? inviteMember : null });
+  if (invite) memberControls.invitations(inbox.outgoing(g.group));
   $('group-dialog').showModal();
 }
 async function leaveGroup() {
@@ -1471,6 +1517,13 @@ async function init() {
     $('auth-submit').disabled = true;
     return;
   }
+  inbox = initGroupInbox({ api, title, checkedKeys, getBase, account:() => ({ token:S.token, me:S.me }),
+    refresh(group) {
+      if (group && S.groups.has(group)) openConv(group);
+      else if (group) S.nextGroup = group;
+      pollLoop();
+    },
+  });
   if (androidShell) reminders = androidAlerts({
     page:window, panel:$('alerts'), toggle:$('alerts-toggle'), status:$('alerts-state'),
     preferences:() => S.preferences, signedIn:() => !!(S.token && S.me),
@@ -1558,24 +1611,12 @@ async function init() {
     pollLoop();
     markRead();
   });
-  // 软键盘弹出时保持消息列表贴底
-  window.visualViewport?.addEventListener('resize', () => {
-    const ol = $('messages');
-    if (S.active) ol.scrollTop = ol.scrollHeight;
-  });
   $('send-text').oninput = () => updateDraft({ text:$('send-text').value });
-  $('messages').onscroll = markRead;
   $('create-group').onclick = () => groupDialog(null);
   $('group-edit').onclick = () => groupDialog(S.groups.get(S.active));
   $('group-cancel').onclick = () => $('group-dialog').close();
   $('group-leave').onclick = leaveGroup;
   $('group-form').onsubmit = saveGroup;
-  $('find').onclick = () => {
-    $('query').value = '';
-    if (!$('query').classList.toggle('hidden')) $('query').focus();
-    renderMessages(); markRead();
-  };
-  $('query').oninput = () => { renderMessages(); markRead(); };
   cancelVoice = initVoice({ attach:file => updateDraft({ file }), toast });
   $('reaction-close').onclick = $('reaction-dialog').oncancel = closeReactions;
   $('attach').onclick = () => $('file').click();
