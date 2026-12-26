@@ -10,8 +10,7 @@ import * as Q from '../public/qcrypto.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qclb-test-'));
-const PORT = 18000 + Math.floor(Math.random() * 1000);
-const BASE = `http://127.0.0.1:${PORT}`;
+let BASE;
 const INVITE = 'test-invite-123';
 
 let passed = 0, failed = 0;
@@ -34,12 +33,18 @@ const dbFile = path.join(dataDir, 'db.json');
 async function start() {
   server = spawn(process.execPath, ['server.js'], {
     cwd: root,
-    env: { ...process.env, HOST: '127.0.0.1', PORT: String(PORT), QCLB_DATA_DIR: dataDir,
+    env: { ...process.env, HOST: '127.0.0.1', PORT: '0', QCLB_DATA_DIR: dataDir,
       QCLB_INVITE: INVITE, QCLB_RETENTION_DAYS: '30' },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
   await new Promise((resolve, reject) => {
-    server.stdout.on('data', d => { if (String(d).includes('listening')) resolve(); });
+    let output = '';
+    server.stdout.on('data', d => {
+      output += d;
+      const match = output.match(/listening on (http:\/\/127\.0\.0\.1:\d+) /);
+      if (match) { BASE = match[1]; resolve(); }
+    });
+    server.once('error', reject);
     server.once('exit', c => reject(new Error('server exited ' + c)));
   });
 }
@@ -50,7 +55,6 @@ async function stop() {
     server.kill();
   });
 }
-await start();
 
 // 模拟一个客户端
 async function makeClient(username, password) {
@@ -65,6 +69,7 @@ const SECRET_2 = '收到，绝密回复 ZZ-9 🔐';
 const PASSWORDS = ['alice-pass-very-secret', 'bob-pass-very-secret', 'carol-pass-very-secret'];
 
 try {
+  await start();
   console.log('\n[1] 注册');
   const alice = await makeClient('alice', PASSWORDS[0]);
   const bob = await makeClient('bob', PASSWORDS[1]);

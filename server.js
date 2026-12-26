@@ -574,6 +574,6 @@ runHousekeeping();
 setInterval(runHousekeeping, 3600_000).unref();
 
 server.listen(CFG.port, CFG.host, () => {
-  console.log(`[qclb-chat] listening on http://${CFG.host}:${CFG.port}  data=${CFG.dataDir}` +
+  console.log(`[qclb-chat] listening on http://${CFG.host}:${server.address().port}  data=${CFG.dataDir}` +
     (CFG.invite ? '  (注册需要邀请码)' : ''));
 });

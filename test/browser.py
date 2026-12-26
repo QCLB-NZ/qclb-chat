@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import traceback
 from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
 
@@ -20,6 +21,7 @@ def contact(page, name):
 
 def send(page, text):
     page.fill('#send-text', text)
+    expect(page.locator('#send-text')).to_have_value(text)
     page.click('#send-btn')
     expect(page.locator('.mine .bubble').last).to_contain_text(text)
 
@@ -30,7 +32,7 @@ def run(browser, url, data):
     def register(name, width):
         context = browser.new_context(viewport={'width': width, 'height': 760}, service_workers='allow')
         page = context.new_page()
-        page.set_default_timeout(7000)
+        page.set_default_timeout(12000)
         page.on('pageerror', lambda e: errors.append(str(e)))
         page.goto(url)
         page.click('#tab-register')
@@ -40,11 +42,18 @@ def run(browser, url, data):
         page.click('#auth-submit')
         expect(page.locator('#connection')).to_contain_text('已连接')
         page.evaluate("""async () => {
-            if (!navigator.serviceWorker.controller) await new Promise(resolve =>
-                navigator.serviceWorker.addEventListener("controllerchange", resolve, {once:true}));
+            if (navigator.serviceWorker.controller) return;
+            await new Promise((resolve, reject) => {
+                const t = setTimeout(() => reject(new Error('Service worker did not activate')), 12000);
+                navigator.serviceWorker.addEventListener('controllerchange', () => {
+                    clearTimeout(t);
+                    resolve();
+                }, {once:true});
+            });
         }""")
         return page
 
+    expect.set_options(timeout=10000)
     a, b, c = register('alice', 1150), register('bob', 390), register('carol', 1024)
     contact(a, 'bob')
     a.fill('#send-text', 'private draft')
@@ -224,7 +233,7 @@ def run(browser, url, data):
     assert raw and 'private text' not in raw and 'after rejoin' not in raw
     a.click('#btn-logout')
     a.context.set_offline(True)
-    a.reload()
+    a.reload(wait_until='domcontentloaded')
     a.fill('#f-username', 'alice')
     a.fill('#f-password', password)
     a.click('#offline-read')
@@ -266,13 +275,26 @@ def run(browser, url, data):
 
 
 with tempfile.TemporaryDirectory() as data, sync_playwright() as pw:
-    env = dict(os.environ, QCLB_DATA_DIR=data, QCLB_INVITE='', PORT='18787', HOST='127.0.0.1')
+    env = dict(os.environ, QCLB_DATA_DIR=data, QCLB_INVITE='', PORT='0', HOST='127.0.0.1')
     server = subprocess.Popen(['node','server.js'],cwd=root,env=env,stdout=subprocess.PIPE)
     try:
-        assert b'listening' in server.stdout.readline()
-        browser = pw.chromium.launch(executable_path=shutil.which('chromium'))
-        run(browser, 'http://127.0.0.1:18787', data)
-        browser.close()
+        match = re.search(rb'listening on (http://127\.0\.0\.1:\d+) ', server.stdout.readline())
+        assert match, 'Local test server failed to start'
+        # CI installs the matching Playwright browser. Use system Chromium only for local runs.
+        binary = os.getenv('QCLB_TEST_CHROMIUM') or (None if os.getenv('CI') else shutil.which('chromium'))
+        browser = pw.chromium.launch(executable_path=binary)
+        print(f'Chromium {browser.version}', flush=True)
+        try:
+            run(browser, match[1].decode(), data)
+        except Exception as exc:
+            if os.getenv('GITHUB_ACTIONS'):
+                frames = traceback.extract_tb(exc.__traceback__)
+                line = next(frame.lineno for frame in reversed(frames) if frame.filename == __file__)
+                # Keep Actions annotations useful without publishing page contents or tokens.
+                print(f'::error file=test/browser.py,line={line}::{type(exc).__name__} during browser regression')
+            raise
+        finally:
+            browser.close()
     finally:
         server.terminate()
         server.wait()
