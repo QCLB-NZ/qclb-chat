@@ -2,6 +2,11 @@
 // 渲染一律使用 textContent，不使用 innerHTML，防止 XSS 窃取内存中的私钥。
 import { identityCode, drawCode, readCode } from './verify.js';
 import { parseLink, unpackLink } from './device-link.js';
+import { createInvitation } from './invitations.js';
+import { initGroupInbox } from './group-inbox.js';
+import { groupMembers } from './group-members.js';
+import { initMessageSearch } from './message-search.js';
+import { initTimeline } from './timeline.js';
 import { initContacts } from './contacts.js';
 import { initDevices } from './devices.js';
 import { androidAlerts } from './android-alerts.js';
@@ -17,7 +22,7 @@ import * as Q from './qcrypto.js';
 const $ = (id) => document.getElementById(id);
 const androidShell = /\bQCLBAndroid\/1\b/.test(navigator.userAgent);
 const documents = androidShell ? androidDocuments(window) : null;
-let reminders;
+let reminders, inbox;
 const LS_ID = (u) => `qclb.identity.${u}`;   // 口令封装后的私钥
 const LS_KNOWN = (u) => `qclb.known.${u}`;   // TOFU：已信任的联系人公钥指纹
 const LS_BACKUP = (u) => `qclb.backup.${u}`; // 最近实际验证过的备份指纹
@@ -451,6 +456,7 @@ async function logout(expired = false) {
   const token = S.token;
   S.pollGen++; S.pollAbort?.abort();
   S.token = null;
+  inbox.sync([]);
   if (token && !expired) {
     fetch('/api/logout', { method: 'POST', headers: { Authorization: 'Bearer ' + token } }).catch(() => {});
   }
@@ -458,7 +464,7 @@ async function logout(expired = false) {
   [S.users, S.bases, S.msgs, S.groups, S.queue, S.reading, S.drafts].forEach((m) => m.clear());
   S.seen.clear();
   Object.assign(S, { reads:{}, revision:'', directory:'', ready:false, nextGroup:null, recallWindowMs:0, clockOffset:0 });
-  $('group-dialog').close(); editing = null;
+  $('group-dialog').close(); editing = memberControls = null;
   for (const id of ['group-title','contact-filter','file']) $(id).value = '';
   for (const id of ['members','draft-summary','me-name','me-fp','peer-name','peer-fp']) $(id).replaceChildren();
   closeConv();
@@ -518,7 +524,6 @@ const isGroup = name => name?.startsWith('g:');
 const title = name => S.groups.get(name)?.title || name;
 const peers = name => isGroup(name) ? S.groups.get(name).members : [S.me, name];
 const label = m => m.text || m.attachment?.name || '附件';
-const matches = (value, query) => value.toLowerCase().includes(query.trim().toLowerCase());
 const current = token => token && S.token === token;
 function check(token) {
   if (!current(token)) throw new Error('会话已结束');
@@ -595,6 +600,16 @@ async function syncState(r, token, gen) {
       $('group-dialog').close();
       toast('群成员已更新，请重新打开群资料');
     }
+    if (next?.version === previous.version && editing?.group === name && $('group-dialog').open)
+      memberControls?.sync(next);
+    if (next?.muted?.includes(S.me) && !previous.muted?.includes(S.me)) {
+      for (const job of S.queue.get(name) || []) {
+        clearTimeout(job.retryTimer);
+        job.retryOnline = false;
+        job.error = '你已被本群禁言';
+        job.uploadAbort?.abort(new Error(job.error));
+      }
+    }
     if (next && (next.joined?.[S.me] ?? 1) === (previous.joined?.[S.me] ?? 1)) continue;
     if (S.active === name) closeConv();
     for (const job of S.queue.get(name) || []) abandon(job);
@@ -607,6 +622,8 @@ async function syncState(r, token, gen) {
     if (editing?.group === name) $('group-dialog').close();
   }
   S.groups = groups;
+  inbox.sync(r.invitations || []);
+  if (editing && $('group-dialog').open) memberControls?.invitations(inbox.outgoing(editing.group));
   if (!S.revision) {
     const stored = await draftStore.restore();
     if (!current(token) || gen !== S.pollGen) return;
@@ -622,6 +639,7 @@ async function syncState(r, token, gen) {
   }
   S.directory = r.directory;
   S.reads = r.reads;
+  timeline.refresh();
   S.revision = r.revision;
   if (S.active) {
     renderConvHead();
@@ -651,8 +669,9 @@ function remember(name, m) {
   list.push(m);
   if (outOfOrder) list.sort((a,b) => a.id - b.id);
   if (name === S.active) {
-    if (outOfOrder) renderMessages();
+    if (outOfOrder) renderMessages(timeline.position());
     else appendMessage(m, true);
+    messageSearch.refresh();
   }
 }
 
@@ -725,13 +744,15 @@ function unread(name) {
   }
   return count;
 }
-function nearBottom() {
-  const ol = $('messages');
-  return ol.scrollHeight - ol.scrollTop - ol.clientHeight < 65;
-}
+const searching = () => messageSearch.open();
+const timeline = initTimeline({ unread:() => unread(S.active), read:markRead, searching });
+const messageSearch = initMessageSearch({
+  timeline, messages:() => S.msgs.get(S.active) || [], active:() => !!S.active, read:markRead,
+});
 function markRead() {
   const name = S.active;
-  if (!name || !S.ready || document.hidden || $('query').value || !nearBottom()) return;
+  if (!name || !S.ready || document.hidden || searching() || document.querySelector('dialog[open]') ||
+      !$('messages').clientHeight || !timeline.atEnd()) return;
   const last = (S.msgs.get(name) || []).findLast(m => m.from !== S.me && !m.bad && !m.recalled);
   if (!last || last.id <= (S.reads[name]?.[S.me] || 0) || S.reading.has(name)) return;
   const token = S.token;
@@ -740,7 +761,7 @@ function markRead() {
     if (!current(token)) return;
     const read = S.reads[name] ??= {};
     read[S.me] = Math.max(last.id, read[S.me] || 0);
-    S.reading.delete(name); renderContacts(); markRead();
+    S.reading.delete(name); renderContacts(); timeline.refresh(); markRead();
   }).catch(() => { if (current(token)) S.reading.delete(name); });
 }
 const sentMessages = new WeakMap();
@@ -819,17 +840,19 @@ function renderConvHead() {
   $('group-edit').classList.toggle('hidden', !g);
   const changed = peers(name).filter(n => n !== S.me && S.users.get(n)?.keyChanged);
   const alone = g?.members.length === 1;
-  const disabled = !!g?.invalid || !!changed.length || alone;
+  const muted = !!g?.muted?.includes(S.me);
+  const disabled = !!g?.invalid || !!changed.length || alone || muted;
   $('key-warn').classList.toggle('hidden', !disabled);
   $('btn-trust').classList.toggle('hidden', !!g);
   $('key-warn').firstChild.textContent = g?.invalid ? '群资料无法验证，请联系群主更新。' :
     alone ? '群里只剩你了，请先添加其他成员。' :
+    muted ? '你已被本群禁言，仍可阅读消息。' :
     g ? '请先在单聊核对以下成员的新指纹：' + changed.join('、') : '对方公钥已变更，请通过其他渠道核对指纹。';
   for (const id of ['send-text','send-btn','attach']) $(id).disabled = disabled;
   if (disabled) cancelVoice?.();
   if (disabled || !canReact(reactionTarget, g)) closeReactions();
   $('voice').disabled = disabled || !!S.drafts.get(name)?.file;
-  $('send-text').placeholder = disabled ? '核对密钥后才能发送' : '输入消息';
+  $('send-text').placeholder = muted ? '已禁言' : alone ? '请添加成员' : disabled ? '核对密钥后才能发送' : '输入消息';
   renderQueue();
 }
 function openConv(name, push = true) {
@@ -841,8 +864,10 @@ function openConv(name, push = true) {
   $('conv-empty').classList.add('hidden');
   $('conv-box').classList.remove('hidden');
   $('chat-view').classList.add('in-conv');
-  $('query').value = ''; $('query').classList.add('hidden');
-  renderConvHead(); renderDraft(); renderMessages();
+  messageSearch.reset();
+  const last = S.reads[name]?.[S.me] || 0;
+  const first = S.msgs.get(name)?.find(m => m.id > last && m.from !== S.me && !m.recalled);
+  renderConvHead(); renderDraft(); renderMessages(first && { id:first.id, offset:12 });
   renderContacts(); markRead();
   if (!$('send-text').disabled && !matchMedia('(pointer: coarse)').matches) $('send-text').focus();
 }
@@ -858,7 +883,8 @@ function closeConv() {
   $('conv-empty').classList.remove('hidden');
   clearUrls();
   $('messages').replaceChildren(); $('queue').replaceChildren();
-  $('send-text').value = ''; $('query').value = '';
+  timeline.end();
+  $('send-text').value = ''; messageSearch.reset();
   $('draft-state').textContent = '';
   renderContacts();
 }
@@ -898,6 +924,7 @@ function drawPicker() {
   }
 }
 function openReactions(m) {
+  if (S.groups.get(S.active)?.muted?.includes(S.me)) return toast('你已被本群禁言');
   if ($('send-btn').disabled) return toast('请先核对会话密钥');
   if (!canReact(m, S.groups.get(S.active))) return toast('新成员无法查看这条历史消息，不能发送回应');
   reactionTarget = m;
@@ -906,7 +933,7 @@ function openReactions(m) {
 }
 function drawReactions(row, m) {
   const el = row.querySelector('.reactions');
-  const follow = nearBottom();
+  const saved = row.isConnected && timeline.position();
   el.replaceChildren();
   for (const [emoji, names] of counts(m)) {
     const chip = button(emoji + ' ' + names.length, () => openReactions(m));
@@ -914,7 +941,7 @@ function drawReactions(row, m) {
     chip.setAttribute('aria-pressed', String(names.includes(S.me)));
     el.append(chip);
   }
-  if (row.isConnected && follow) $('messages').scrollTop = $('messages').scrollHeight;
+  if (row.isConnected) timeline.restore(saved);
 }
 function applyRecall(name, event) {
   const { recalledId:id, from, ts, clientId } = event;
@@ -949,9 +976,11 @@ function applyRecall(name, event) {
     if (S.active === name) {
       const row = $('messages').querySelector('[data-message="' + id + '"]');
       if (row) {
+        const saved = timeline.position();
         releaseMedia(row, id);
-        if ($('query').value) row.remove();
-        else showRecall(row, notice);
+        showRecall(row, notice);
+        timeline.restore(saved);
+        messageSearch.refresh();
       }
     }
   }
@@ -984,23 +1013,21 @@ function expireControls() {
   }
   if (pending) recallTimer = setTimeout(expireControls, 1000);
 }
-function renderMessages() {
+function renderMessages(saved) {
   clearUrls();
   const ol = $('messages');
   ol.replaceChildren();
-  ol.classList.toggle('searching', !!$('query').value);
   for (const m of S.msgs.get(S.active) || []) appendMessage(m, false);
-  ol.scrollTop = ol.scrollHeight;
+  timeline.restore(saved);
 }
 function appendMessage(m, scroll) {
-  if (m.recalled && $('query').value) return;
-  if (!matches(m.text + ' ' + (m.attachment?.name || ''), $('query').value)) return;
-  const ol = $('messages'), follow = nearBottom();
+  const ol = $('messages'), follow = scroll && timeline.atEnd();
   const li = document.createElement('li');
   li.dataset.message = m.id;
   if (m.recalled) {
     showRecall(li, m);
     ol.append(li);
+    if (follow) timeline.end();
     return;
   }
   const mine = m.from === S.me;
@@ -1021,6 +1048,7 @@ function appendMessage(m, scroll) {
     state.textContent = receipt(m); meta.append(state);
   }
   if (!m.bad) meta.append(button('回复', () => {
+    if (S.groups.get(S.active)?.muted?.includes(S.me)) return toast('你已被本群禁言');
     updateDraft({ quote: m.from + '：' + label(m).slice(0,160), quoteId:m.id });
     $('send-text').focus();
   }));
@@ -1038,7 +1066,8 @@ function appendMessage(m, scroll) {
   li.append(b, reactions, meta);
   if (m.reactions) drawReactions(li, m);
   ol.append(li);
-  if (scroll && (follow || mine)) ol.scrollTop = ol.scrollHeight;
+  if (follow) timeline.end();
+  else if (scroll) timeline.refresh();
 }
 
 const urls = new Map();
@@ -1077,8 +1106,8 @@ function addAttachment(b, m) {
       if (preview) {
         const img = document.createElement('img');
         img.alt = a.name; img.src = url;
-        const follow = nearBottom();
-        img.onload = () => { if (follow && b.isConnected) $('messages').scrollTop = $('messages').scrollHeight; };
+        const follow = timeline.atEnd();
+        img.onload = () => { if (follow && b.isConnected && $('jump-latest').hidden && !searching()) timeline.end(); };
         b.insertBefore(img,btn);
       } else if (audio) {
         const player = document.createElement('audio');
@@ -1152,7 +1181,9 @@ function renderQueue() {
     }
     if (job.error) {
       info.className = 'failed';
-      line.append(button('重试', () => { job.retries = 0; transmit(job); }), button('放弃', () => abandon(job)));
+      const retry = button('重试', () => { job.retries = 0; transmit(job); });
+      retry.disabled = !!S.groups.get(job.name)?.muted?.includes(S.me);
+      line.append(retry, button('放弃', () => abandon(job)));
     } else if (job.uploadAbort) line.append(button('取消上传', () => abandon(job)));
     el.append(line);
   }
@@ -1213,6 +1244,8 @@ function enqueue(name, content) {
   queue.push(job); S.queue.set(name,queue);
   if (!job.reaction) {
     draftStore.forget(name);
+    if (searching()) messageSearch.close();
+    timeline.end();
     S.drafts.delete(name); renderDraft();
     $('send-text').focus();
   }
@@ -1226,6 +1259,7 @@ async function transmit(job, refreshUpload = true) {
   try {
     check(token);
     const group = S.groups.get(name);
+    if (group?.muted?.includes(S.me)) throw new Error('你已被本群禁言');
     if (version !== group?.version || JSON.stringify(keys) !== JSON.stringify(checkedKeys(peers(name))))
       throw new Error('会话已变更，请重新发送');
     if (!job.body) {
@@ -1242,6 +1276,7 @@ async function transmit(job, refreshUpload = true) {
     }
     check(token);
     if (!S.queue.get(name)?.includes(job)) return;
+    if (S.groups.get(name)?.muted?.includes(S.me)) throw new Error('你已被本群禁言');
     const result = await api('POST','/api/messages',job.body,AbortSignal.timeout(30000));
     if (!current(token) || (group && (!S.groups.has(name) ||
         S.groups.get(name).joined?.[from] > version))) return;
@@ -1272,14 +1307,54 @@ async function transmit(job, refreshUpload = true) {
       job.retryTimer = setTimeout(() => transmit(job), delay);
     }
     job.error = e.message || '发送失败';
-    if (current(token) && e.status === 409 && !chunkRetry) pollLoop();
+    if (current(token) && (e.code === 'GROUP_MUTED' || (e.status === 409 && !chunkRetry))) pollLoop();
   } finally {
     job.busy = false;
     if (current(token) && S.active === name) renderQueue();
   }
 }
 
-let editing;
+let editing, memberControls;
+async function setGroupMute(group, member, muted) {
+  const token = S.token;
+  if (!confirm((muted ? '立即禁言 ' : '立即解除禁言 ') + member + '？此操作无需保存群资料。')) return;
+  $('group-error').textContent = '';
+  try {
+    await api('PUT', '/api/groups/mute', {
+      group:group.group, version:group.version, moderationVersion:group.moderationVersion || 0, member, muted,
+    }, AbortSignal.timeout(15000));
+  } catch (error) {
+    if (current(token) && editing?.group === group.group) $('group-error').textContent = error.message;
+  }
+  if (current(token)) pollLoop();
+}
+let sendingInvite = false;
+async function inviteMember(name) {
+  const g = editing, token = S.token;
+  if (sendingInvite || !g || g.from !== S.me || g.invalid) return;
+  if ($('group-title').value.trim() !== g.title ||
+      JSON.stringify(memberControls.members()) !== JSON.stringify(g.members) ||
+      JSON.stringify(memberControls.admins()) !== JSON.stringify(g.admins || [])) {
+    $('group-error').textContent = '请先保存或取消当前群资料改动，再邀请成员。';
+    return;
+  }
+  if (!confirm('邀请 ' + name + ' 加入「' + g.title + '」？对方可查看群名，接受后才能加入。')) return;
+  sendingInvite = true;
+  $('group-error').textContent = '正在发送加密邀请…';
+  try {
+    const keys = checkedKeys([...g.members, name]);
+    const proposal = await createInvitation(g, name, getBase, keys);
+    check(token);
+    await api('POST', '/api/groups/invites', proposal, AbortSignal.timeout(15000));
+    if (!current(token)) return;
+    if (editing === g) $('group-error').textContent = '已邀请 ' + name + '，可在会话列表的「群邀请」中撤回。';
+  } catch (err) {
+    if (current(token) && editing === g) $('group-error').textContent = err.message;
+  } finally {
+    sendingInvite = false;
+    if (current(token)) pollLoop();
+  }
+}
 function groupDialog(g) {
   editing = g;
   const editable = !g || g.from === S.me;
@@ -1289,17 +1364,16 @@ function groupDialog(g) {
   $('group-error').textContent = '';
   $('group-save').hidden = !editable;
   $('group-leave').hidden = editable || !S.config.groupLeave;
-  $('members').replaceChildren();
-  for (const name of S.users.keys()) {
-    if (!editable && !g.members.includes(name)) continue;
-    const label = document.createElement('label');
-    const box = document.createElement('input');
-    box.type = 'checkbox'; box.value = name;
-    box.checked = name === S.me || !!g?.members.includes(name);
-    box.disabled = !editable || name === S.me;
-    label.append(box, name, name === (g?.from || S.me) ? '（群主）' : '');
-    $('members').append(label);
-  }
+  const enabled = !!S.config.groupModeration;
+  $('group-policy').textContent = enabled && editable ?
+    '管理员可以禁言普通成员。任免需保存，禁言和解禁立即生效。' :
+    enabled && g?.admins?.includes(S.me) && !g.invalid ? '你是管理员，可立即禁言或解禁普通成员。' : '';
+  if (g?.invalid && editable) $('group-policy').textContent = '群资料无法验证，请重新确认群名、成员及管理员。';
+  const invite = S.config.groupInvites && g && !g.invalid && editable;
+  $('group-invite-tip').hidden = !invite;
+  memberControls = groupMembers({ list:$('members'), group:g, names:S.users.keys(), me:S.me,
+    enabled, onMute:setGroupMute, onInvite:invite ? inviteMember : null });
+  if (invite) memberControls.invitations(inbox.outgoing(g.group));
   $('group-dialog').showModal();
 }
 async function leaveGroup() {
@@ -1328,7 +1402,8 @@ async function saveGroup(event) {
   event.preventDefault();
   if (editing && editing.from !== S.me) return;
   const token = S.token;
-  const members = [...$('members').querySelectorAll(':checked')].map(el => el.value).sort();
+  const members = memberControls.members();
+  const admins = S.config.groupModeration ? memberControls.admins() : undefined;
   const name = $('group-title').value.trim();
   const group = editing?.group || 'g:' + crypto.randomUUID();
   const meta = { from:S.me, group, members, version:(editing?.version || 0)+1 };
@@ -1336,9 +1411,9 @@ async function saveGroup(event) {
   try {
     if (!name || members.length < 2 || members.length > 24) throw new Error('请输入群名并选择 2–24 位成员');
     const keys = checkedKeys(members);
-    const sealed = await Q.sealGroup(meta,members,getBase,{ title:name });
+    const sealed = await Q.sealGroup(meta,members,getBase,{ title:name, admins });
     check(token);
-    await api('PUT','/api/groups',{ ...meta, ...sealed, keys });
+    await api('PUT','/api/groups',{ ...meta, ...sealed, keys, admins }, AbortSignal.timeout(15000));
     check(token);
     $('group-dialog').close();
     if (S.groups.get(group)?.version === meta.version) openConv(group);
@@ -1442,6 +1517,13 @@ async function init() {
     $('auth-submit').disabled = true;
     return;
   }
+  inbox = initGroupInbox({ api, title, checkedKeys, getBase, account:() => ({ token:S.token, me:S.me }),
+    refresh(group) {
+      if (group && S.groups.has(group)) openConv(group);
+      else if (group) S.nextGroup = group;
+      pollLoop();
+    },
+  });
   if (androidShell) reminders = androidAlerts({
     page:window, panel:$('alerts'), toggle:$('alerts-toggle'), status:$('alerts-state'),
     preferences:() => S.preferences, signedIn:() => !!(S.token && S.me),
@@ -1529,24 +1611,12 @@ async function init() {
     pollLoop();
     markRead();
   });
-  // 软键盘弹出时保持消息列表贴底
-  window.visualViewport?.addEventListener('resize', () => {
-    const ol = $('messages');
-    if (S.active) ol.scrollTop = ol.scrollHeight;
-  });
   $('send-text').oninput = () => updateDraft({ text:$('send-text').value });
-  $('messages').onscroll = markRead;
   $('create-group').onclick = () => groupDialog(null);
   $('group-edit').onclick = () => groupDialog(S.groups.get(S.active));
   $('group-cancel').onclick = () => $('group-dialog').close();
   $('group-leave').onclick = leaveGroup;
   $('group-form').onsubmit = saveGroup;
-  $('find').onclick = () => {
-    $('query').value = '';
-    if (!$('query').classList.toggle('hidden')) $('query').focus();
-    renderMessages(); markRead();
-  };
-  $('query').oninput = () => { renderMessages(); markRead(); };
   cancelVoice = initVoice({ attach:file => updateDraft({ file }), toast });
   $('reaction-close').onclick = $('reaction-dialog').oncancel = closeReactions;
   $('attach').onclick = () => $('file').click();
