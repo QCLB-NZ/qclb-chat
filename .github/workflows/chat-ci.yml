@@ -42,6 +42,11 @@ jobs:
       - name: Run protocol and API tests from the source tree
         if: matrix.node == 22
         run: npm test
+      - name: Reproduce the pinned experimental MLS bundle
+        if: matrix.node == 24
+        run: |
+          npm ci --prefix tools/mls-vendor --ignore-scripts --no-audit --no-fund
+          npm run check --prefix tools/mls-vendor
       - name: Verify reproducibility and test the extracted distribution
         if: matrix.node == 24
         run: |
