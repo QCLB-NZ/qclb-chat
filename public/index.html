@@ -61,6 +61,7 @@
       <div id="conv-box" class="conv-box hidden">
         <header class="conv-head">
           <div class="heading"><button id="btn-back" class="back" type="button">←</button> <strong id="peer-name"></strong>
+            <button id="verify" type="button" class="hidden">核验</button>
             <button id="group-edit" class="hidden">群成员</button>
             <button id="find">搜索</button></div>
           <div class="fp"><code id="peer-fp"></code></div>
@@ -83,6 +84,21 @@
     </main>
   </section>
 
+  <dialog id="verify-dialog" aria-labelledby="verify-title">
+    <h2 id="verify-title"></h2>
+    <p>请双方打开同一单聊的「核验」。向对方展示此码，再拍摄或选择对方的二维码。</p>
+    <canvas id="verify-code" aria-label="本机生成的双方身份核验码"></canvas>
+    <p class="muted">仅在本机识别。请当面核对，或通过已确认身份的其他渠道获取图片。</p>
+    <div class="tools">
+      <button type="button" id="verify-photo">拍照</button>
+      <button type="button" id="verify-pick">选择图片</button>
+      <button type="button" id="verify-close">关闭</button>
+    </div>
+    <input hidden type="file" id="verify-camera" capture="environment" accept="image/*">
+    <input hidden type="file" id="verify-file" accept="image/png,image/jpeg,image/webp">
+    <p id="verify-status" role="status"></p>
+    <button type="button" id="verify-accept" class="primary hidden">确认已核对，信任新密钥</button>
+  </dialog>
   <dialog id="group-dialog">
     <form id="group-form">
       <h2 id="group-heading">创建加密群聊</h2>

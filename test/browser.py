@@ -1,5 +1,6 @@
 """Optional integration test: Python Playwright and Chromium, no production accounts."""
 import base64
+import re
 import os
 import shutil
 import subprocess
@@ -13,7 +14,7 @@ png = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4
 
 
 def contact(page, name):
-    page.locator('#contacts li').filter(has_text=name).first.click()
+    page.locator('#contacts li').filter(has_text=re.compile(r'^(?:群 · )?' + re.escape(name))).first.click()
 
 
 def send(page, text):
@@ -55,6 +56,21 @@ def run(browser, url, data):
     contact(b, 'alice')
     expect(b.locator('.bubble')).to_have_text('private text')
     expect(a.locator('[data-sent]')).to_have_text('已读')
+    a.click('#verify')
+    b.click('#verify')
+    def scan(page, source):
+        png_data = source.locator('#verify-code').screenshot()
+        page.set_input_files('#verify-file', {'name':'code.png','mimeType':'image/png','buffer':png_data})
+    scan(a, a)
+    expect(a.locator('#verify-status')).to_contain_text('核验不通过')
+    scan(a, b)
+    expect(a.locator('#verify-status')).to_have_text('双方账号和指纹一致')
+    scan(b, a)
+    expect(b.locator('#verify-status')).to_have_text('双方账号和指纹一致')
+    expect(b.locator('#verify-accept')).to_be_hidden()
+    a.keyboard.press('Escape')
+    b.click('#verify-close')
+    print('QR mobile/desktop and self-code rejection OK', flush=True)
     b.click('.meta button')
     send(b, 'reply 🙂')
     expect(a.locator('blockquote')).to_contain_text('private text')
@@ -155,6 +171,12 @@ def run(browser, url, data):
     expect(a.locator('[data-sent]').last).to_have_text('2 人已读')
     expect(a.locator('[data-sent]').first).to_have_text('已发送')
     a.click('#btn-logout')
+    # Simulate a previously pinned key differing from the current directory.
+    a.evaluate("""() => {
+        const known = JSON.parse(localStorage['qclb.known.alice']);
+        known.bob = 'previous fingerprint';
+        localStorage['qclb.known.alice'] = JSON.stringify(known);
+    }""")
     a.fill('#f-username','alice')
     a.fill('#f-password',password)
     a.click('#auth-submit')
@@ -162,10 +184,30 @@ def run(browser, url, data):
     expect(a.locator('.bubble').last).to_have_text('after rejoin')
     expect(a.locator('[data-sent]').first).to_have_text('已发送')
     expect(a.locator('.badge')).to_have_count(0)
+    expect(a.locator('#send-btn')).to_be_disabled()
+    expect(a.locator('#verify')).to_be_hidden()
+    contact(a, 'bob')
+    b.click('#btn-back')
+    contact(b, 'alice')
+    a.click('#verify')
+    b.click('#verify')
+    scan(a, b)
+    expect(a.locator('#verify-accept')).to_be_visible()
+    expect(a.locator('#send-btn')).to_be_disabled()
+    scan(a, a)
+    expect(a.locator('#verify-status')).to_contain_text('核验不通过')
+    expect(a.locator('#verify-accept')).to_be_hidden()
+    scan(a, b)
+    a.click('#verify-accept')
+    b.click('#verify-close')
+    expect(a.locator('#send-btn')).to_be_enabled()
+    contact(a, 'Secret team')
+    expect(a.locator('#send-btn')).to_be_enabled()
+    print('QR explicit key confirmation OK')
     assert a.evaluate('''async () => {
-        const cache = await caches.open('qclb-shell-v2');
+        const cache = await caches.open('qclb-shell-v3');
         const urls = (await cache.keys()).map(r => new URL(r.url).pathname);
-        return urls.includes('/app.js') && !urls.some(u => u.startsWith('/api/'));
+        return ['/app.js','/verify.js','/vendor/jsQR.js','/vendor/qrcode.js'].every(u => urls.includes(u)) && !urls.some(u => u.startsWith('/api/'));
     }''')
     assert not errors, errors
     for f in Path(data).rglob('*'):

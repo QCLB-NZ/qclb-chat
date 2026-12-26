@@ -1,5 +1,6 @@
 // QCLB 前端：UI、状态、长轮询。所有加密运算在 qcrypto.js 中完成。
 // 渲染一律使用 textContent，不使用 innerHTML，防止 XSS 窃取内存中的私钥。
+import { identityCode, drawCode, readCode } from './verify.js';
 import * as Q from './qcrypto.js';
 
 const $ = (id) => document.getElementById(id);
@@ -459,6 +460,8 @@ function renderConvHead() {
   const name = S.active, g = S.groups.get(name);
   $('peer-name').textContent = title(name);
   $('peer-fp').textContent = g ? g.members.length + ' 位成员 · 群主 ' + g.from : '对方指纹 ' + S.users.get(name).fp;
+  $('verify').classList.toggle('hidden', !!g);
+  if (verification && !stillCurrent(verification)) closeVerification();
   $('group-edit').classList.toggle('hidden', !g);
   const changed = peers(name).filter(n => n !== S.me && S.users.get(n)?.keyChanged);
   const disabled = !!g?.invalid || !!changed.length;
@@ -482,6 +485,7 @@ function openConv(name, push = true) {
   if (!$('send-text').disabled && !matchMedia('(pointer: coarse)').matches) $('send-text').focus();
 }
 function closeConv() {
+  closeVerification();
   S.active = null;
   $('chat-view').classList.remove('in-conv');
   $('conv-box').classList.add('hidden');
@@ -732,9 +736,61 @@ async function saveGroup(event) {
     if (current(token)) $('group-error').textContent = e.message;
   } finally { $('group-save').disabled = false; }
 }
+let verification;
+function stillCurrent(v) {
+  return v && verification === v && current(v.token) && S.active === v.peer &&
+    S.users.get(v.peer)?.fp === v.fp && $('verify-dialog').open;
+}
+function closeVerification() {
+  verification = null;
+  $('verify-dialog').close();
+  $('verify-code').width = 0;
+  $('verify-title').textContent = $('verify-status').textContent = '';
+  $('verify-accept').classList.add('hidden');
+}
+function openVerification() {
+  const peer = S.active;
+  const user = S.users.get(peer);
+  if (!user || peer === S.me) return;
+  verification = { peer, fp:user.fp, token:S.token, attempt:0, matched:false };
+  $('verify-title').textContent = '与 ' + peer + ' 核验身份';
+  drawCode($('verify-code'), identityCode(S.me, S.myFp, peer, user.fp));
+  $('verify-dialog').showModal();
+}
+async function scanVerification(event) {
+  const v = verification;
+  const file = event.target.files[0];
+  event.target.value = '';
+  if (!file || !stillCurrent(v)) return;
+  const attempt = ++v.attempt;
+  v.matched = false;
+  $('verify-accept').classList.add('hidden');
+  $('verify-status').textContent = '正在本机识别…';
+  try {
+    const code = await readCode(file);
+    if (!stillCurrent(v) || attempt !== v.attempt) return;
+    v.matched = code === identityCode(v.peer, v.fp, S.me, S.myFp);
+    $('verify-status').textContent = v.matched ? '双方账号和指纹一致' :
+      '核验不通过。请确认是对方展示的本次会话二维码，暂勿发送敏感信息。';
+    if (v.matched && S.users.get(v.peer).keyChanged) $('verify-accept').classList.remove('hidden');
+  } catch (err) {
+    if (stillCurrent(v) && attempt === v.attempt)
+      $('verify-status').textContent = err.name === 'Error' ? err.message : '图片无法读取，请重新选择';
+  }
+}
+function acceptVerification() {
+  if (!stillCurrent(verification) || !verification.matched) return;
+  closeVerification();
+  trustCurrentPeer();
+}
+
 function onTrust() {
   const u = S.users.get(S.active);
   if (!u || !confirm('已线下核对 ' + S.active + ' 的新指纹？\n' + u.fp)) return;
+  trustCurrentPeer();
+}
+function trustCurrentPeer() {
+  const u = S.users.get(S.active);
   S.known[S.active] = u.fp; saveKnown();
   u.keyChanged = false;
   renderConvHead(); renderContacts();
@@ -767,6 +823,13 @@ async function init() {
   $('f-import').addEventListener('change', onImport);
   $('btn-logout').addEventListener('click', () => logout(false));
   $('btn-export').addEventListener('click', onExport);
+  $('verify').onclick = openVerification;
+  $('verify-close').onclick = closeVerification;
+  $('verify-dialog').oncancel = closeVerification;
+  $('verify-photo').onclick = () => $('verify-camera').click();
+  $('verify-pick').onclick = () => $('verify-file').click();
+  $('verify-camera').onchange = $('verify-file').onchange = scanVerification;
+  $('verify-accept').onclick = acceptVerification;
   $('btn-trust').addEventListener('click', onTrust);
   $('btn-back').addEventListener('click', () => { if (history.state?.conv) history.back(); else closeConv(); });
   window.addEventListener('popstate', () => { if (S.active) closeConv(); });
