@@ -1,0 +1,76 @@
+name: Android WebView
+
+on:
+  pull_request:
+    paths:
+      - 'android/app/**'
+      - 'android/build.gradle'
+      - '.github/workflows/android-smoke.yml'
+      - 'public/android-*.js'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    name: Offline WebView on Android 15
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+          cache-read-only: true
+      - name: Assemble client and isolated instrumentation
+        run: gradle -p android --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest
+      - name: Boot a disposable emulator and test bundled WebView
+        run: |
+          set -euo pipefail
+          trap 'echo "::error::Emulator setup or test failed at shell line $LINENO"' ERR
+          export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          if [[ ! -w /dev/kvm ]]; then
+            sudo chgrp "$(id -gn)" /dev/kvm
+            sudo chmod g+rw /dev/kvm
+          fi
+          image='system-images;android-35;google_apis;x86_64'
+          sdkmanager --install "emulator" "platform-tools" "$image"
+          echo no | avdmanager create avd -n qclb -k "$image" --force
+          emulator -avd qclb -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader_indirect -accel on -no-metrics > "$RUNNER_TEMP/avd.log" 2>&1 &
+          avd_pid=$!
+          trap 'kill "$avd_pid" 2>/dev/null || true' EXIT
+          for attempt in {1..120}; do
+            if ! kill -0 "$avd_pid" 2>/dev/null; then
+              tail -40 "$RUNNER_TEMP/avd.log"
+              echo "::error::Android emulator exited before startup"
+              exit 1
+            fi
+            if [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; then break; fi
+            sleep 2
+          done
+          if [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" != 1 ]]; then
+            echo "::error::Android did not finish booting"
+            exit 1
+          fi
+          adb shell input keyevent 82
+          adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+          adb install -r android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          adb shell pm grant com.qclb.chat.debug android.permission.RECORD_AUDIO
+          report="$RUNNER_TEMP/smoke.log"
+          timeout 150 adb shell am instrument -w com.qclb.chat.debug.test/com.qclb.chat.WebViewSmoke | tr -d '\r' | tee "$report"
+          if ! grep -Fxq 'INSTRUMENTATION_RESULT: qclb=OK' "$report"; then
+            stage=$(grep -Eo 'qclb=[a-zA-Z0-9. _-]+' "$report" | head -1 || true)
+            echo "::error::WebView regression at ${stage:-instrumentation startup}"
+            exit 1
+          fi

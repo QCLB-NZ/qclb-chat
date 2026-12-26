@@ -29,7 +29,7 @@ import java.io.InputStream;
 import java.util.HashMap;
 import java.util.Map;
 
-public final class MainActivity extends Activity {
+public class MainActivity extends Activity {
     private static final int PICK_FILE = 501;
     private static final int RECORD_AUDIO = 503;
     private PermissionRequest audio;
@@ -119,7 +119,7 @@ public final class MainActivity extends Activity {
 
             @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 String file = ShellPolicy.route(request.getUrl().toString(), request.getMethod(), request.isForMainFrame());
-                if (ShellPolicy.API.equals(file)) return null;
+                if (ShellPolicy.API.equals(file)) return apiResponse(request);
                 if (ShellPolicy.BLOCK.equals(file)) return unavailable();
                 try {
                     InputStream bytes = getAssets().open(file);
@@ -203,6 +203,9 @@ public final class MainActivity extends Activity {
         }
         finishPicker(accepted ? uri : null);
     }
+
+    // Returning null delegates API fetches to WebView. Instrumentation supplies an offline fixture.
+    WebResourceResponse apiResponse(WebResourceRequest request) { return null; }
 
     private static WebResourceResponse unavailable() {
         return new WebResourceResponse("text/plain", "UTF-8", 404, "Unavailable",

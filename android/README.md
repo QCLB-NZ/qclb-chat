@@ -20,3 +20,15 @@ python3 android/check-assets.py android/app/build/outputs/apk/debug/app-debug.ap
 支持录音的系统 WebView 会显示语音入口。点录音后才申请麦克风权限，拒绝不会影响文字或附件。录制最长 60 秒，可试听和取消。选择使用并点发送后，才会按加密附件流程上传。录音中或等待授权时切到后台会取消本次录音。应用不申请相机或后台录音权限。
 
 原生后台提醒仍需单独接入。请勿使用此阶段的 APK 注册需要长期保存密钥的账号。正式分发需要独立的签名与真机验证，仓库不存放签名密钥。
+
+## Android 15 模拟器回归
+
+Android WebView 工作流在一次性模拟器里运行独立的测试 APK。测试 Activity 拦截全部 API，在内存中模拟一次注册和登录，验证内置脚本、WebCrypto、系统保存窗口的请求与取消、音频权限范围和退出。系统另存为窗口在测试中由回调替身模拟。测试不会把账号、口令或网络地址写入测试报告。不要在有个人数据的设备上运行此测试。
+
+测试入口位于 `src/androidTest`，不会装入交付用户的 APK。Android SDK 35 环境可用以下命令构建两份包。
+
+```sh
+gradle -p android :app:assembleDebug :app:assembleDebugAndroidTest
+```
+
+真机验收还应包含系统文档提供程序实际读写、首次授权与拒绝权限、麦克风录音质量和锁屏行为。
