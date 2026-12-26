@@ -363,7 +363,10 @@ with tempfile.TemporaryDirectory() as data, sync_playwright() as pw:
         assert match, 'Local test server failed to start'
         # CI installs the matching Playwright browser. Use system Chromium only for local runs.
         binary = os.getenv('QCLB_TEST_CHROMIUM') or (None if os.getenv('CI') else shutil.which('chromium'))
-        browser = pw.chromium.launch(executable_path=binary, args=['--use-fake-device-for-media-stream'])
+        # Use the full headless browser on both paths. The standalone headless shell
+        # does not have the same permission and fake capture behavior.
+        browser = pw.chromium.launch(executable_path=binary, channel=None if binary else 'chromium',
+                                     args=['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'])
         print(f'Chromium {browser.version}', flush=True)
         try:
             url = match[1].decode()

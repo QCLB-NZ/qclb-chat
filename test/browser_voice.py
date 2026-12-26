@@ -15,25 +15,23 @@ def test_voice(sender, recipient, url):
         const get = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
         window.latePermission = new Promise(resolve => { window.grantLate = resolve; });
         navigator.mediaDevices.getUserMedia = async opts => {
-            await window.latePermission;
-            const stream = await get(opts);
+            window.testDevice = get(opts);
+            const stream = await window.testDevice;
             window.testTrack = stream.getAudioTracks()[0];
+            await window.latePermission;
             return stream;
         };
     }''')
     sender.fill('#send-text', 'voice caption')
     sender.click('#voice')
     expect(sender.locator('#voice-stop')).to_be_disabled()
+    # Resolve device acquisition separately from handing the stream to the app.
+    # A missing test device must fail here instead of looking like a leaked microphone.
+    sender.evaluate("async () => { await window.testDevice; }")
+    assert sender.evaluate('testTrack.readyState') == 'live'
     sender.click('#voice-cancel')
-    sender.evaluate("grantLate()")
-    # Even an approval delivered after cancellation must release the device.
-    sender.evaluate('''async () => {
-        for (let i = 0; i < 100; i++) {
-            if (window.testTrack?.readyState === 'ended') return;
-            await new Promise(r => setTimeout(r, 50));
-        }
-        throw new Error('microphone remained active after cancellation');
-    }''')
+    sender.evaluate('grantLate()')
+    assert sender.evaluate('testTrack.readyState') == 'ended'
     sender.click('#voice')
     expect(sender.locator('#voice-stop')).to_be_enabled()
     sender.keyboard.press('Escape')
