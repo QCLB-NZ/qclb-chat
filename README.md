@@ -185,8 +185,8 @@ Chat CI 会检查所有目标分支的 PR 和合入 main 的提交。新增客�
 | QCLB_EXPERIMENTAL_MLS | 0 | 设为 1 仅用于隔离环境验证[临时会话中转](docs/CHAT-API.md#实验性双端临时中转)，请保持生产关闭 |
 | QCLB_TRUST_PROXY | 0 | 部署在 nginx 后面时设为 1，限流按 X-Real-IP 统计 |
 | QCLB_MAX_FILE_MIB | 8 | 单文件明文上限，可设 8–64 的整数。超过 8 MiB 要求双方支持[分块加密](docs/CHAT-API.md#大文件分块加密)，请先阅读[升级说明](docs/CHAT-UPGRADE.md#大文件兼容性) |
-| QCLB_RETENTION_DAYS | 30 | 密文保留天数，0 表示永久保留 |
-| QCLB_SESSION_DAYS | 7 | 登录会话有效期（天） |
+| QCLB_RETENTION_DAYS | 30 | 密文保留天数，正数或 0，0 表示永久保留 |
+| QCLB_SESSION_DAYS | 7 | 新登录会话有效期（天），须为正数，支持小数，详见[期限设置](docs/CHAT-UPGRADE.md#保留期限与登录有效期) |
 | QCLB_DATA_DIR | ./data | 含 db.json、attachments/ 和 upload-progress/ 的数据目录，须在 public/ 之外 |
 | QCLB_REQUIRE_DB | 0 | 已有服务建议设为 1，缺少 db.json 时停止启动，详见[数据目录检查](docs/CHAT-UPGRADE.md#启动时的数据目录检查) |
 

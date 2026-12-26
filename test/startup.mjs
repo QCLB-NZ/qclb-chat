@@ -146,3 +146,22 @@ test('static files stay within the web directory', { skip:process.platform === '
     await exit;
   }
 });
+
+test('invalid time limits and port fail before startup can touch stored messages', t => {
+  const dir = temporary(t);
+  const db = path.join(dir, 'db.json');
+  const bytes = JSON.stringify({ users:{ alice:{}, bob:{} }, sessions:{},
+    messages:[{ id:1, from:'alice', to:'bob', ts:1 }], nextId:2 });
+  fs.writeFileSync(db, bytes);
+  for (const [name, inputs] of [
+    ['QCLB_RETENTION_DAYS', ['-1', ' ', 'null', 'Infinity', '1e-1000', '0x10']],
+    ['QCLB_SESSION_DAYS', ['0', 'private-test-value', '1e300', '-7', '', '1e-12']],
+    ['PORT', ['65536', 'NaN', '1.2']],
+  ]) {
+    for (const input of inputs) {
+      refused(dir, new RegExp(name), { [name]:input });
+      assert.deepEqual(fs.readdirSync(dir), ['db.json']);
+      assert.equal(fs.readFileSync(db, 'utf8'), bytes);
+    }
+  }
+});

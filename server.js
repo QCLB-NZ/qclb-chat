@@ -14,6 +14,15 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 // ---------------- 配置（环境变量） ----------------
+function daysSetting(name, fallback, allowZero = false) {
+  const input = (process.env[name] ?? String(fallback)).trim();
+  if (allowZero && /^0+(?:\.0+)?$/.test(input)) return 0;
+  const days = Number(input), ms = days * 86400_000;
+  if (!/^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(input) ||
+      !Number.isFinite(ms) || ms < 1 || Date.now() + ms > 8.64e15)
+    throw new Error(name + ' 天数无效，请检查配置');
+  return days;
+}
 const CFG = {
   host: process.env.HOST || '127.0.0.1',
   port: Number(process.env.PORT || 8787),
@@ -22,14 +31,17 @@ const CFG = {
   publicDir: path.join(__dirname, 'public'),
   invite: process.env.QCLB_INVITE || '',               // 非空则注册需要邀请码
   trustProxy: process.env.QCLB_TRUST_PROXY === '1',     // 在 nginx 后面时设为 1，读取 X-Real-IP
-  retentionDays: Number(process.env.QCLB_RETENTION_DAYS || 30),
-  sessionTtlMs: Number(process.env.QCLB_SESSION_DAYS || 7) * 86400_000,
+  retentionDays: daysSetting('QCLB_RETENTION_DAYS', 30, true),
+  sessionTtlMs: Math.floor(daysSetting('QCLB_SESSION_DAYS', 7) * 86400_000),
   maxBody: 128 * 1024,
   maxCiphertextB64: 48 * 1024,
   recallWindowMs: 2 * 60_000,
   longPollMaxSec: 30,
   experimentalMls: process.env.QCLB_EXPERIMENTAL_MLS === '1',
 };
+
+if (!Number.isInteger(CFG.port) || CFG.port < 0 || CFG.port > 65535)
+  throw new Error('PORT 端口号无效，请检查配置');
 
 // ---------------- 存储 ----------------
 const DB_FILE = path.join(CFG.dataDir, 'db.json');
@@ -242,12 +254,16 @@ function readJson(req) {
   });
 }
 
+function activeSession(session, now = Date.now()) {
+  return Number.isFinite(session?.exp) && session.exp > now && session.exp <= 8.64e15 && validUser(session.u);
+}
+
 function authUser(req) {
   const m = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization || '');
   if (!m) throw new HttpError(401, '未登录');
   const key = sha256hex(m[1]); // 数据库里只存 token 的哈希
   const s = db.sessions[key];
-  if (!s || s.exp <= Date.now() || !validUser(s.u)) {
+  if (!activeSession(s)) {
     if (s) { delete db.sessions[key]; save(); }
     throw new HttpError(401, '登录已过期');
   }
@@ -591,7 +607,7 @@ function activeLink(id) {
   const entry = deviceLinks.get(id);
   if (!entry) return;
   const session = db.sessions[entry.owner];
-  if (!session || session.exp <= Date.now() || entry.expiresAt <= Date.now()) {
+  if (!activeSession(session) || entry.expiresAt <= Date.now()) {
     removeLink(id);
     return;
   }
@@ -695,7 +711,7 @@ function closeAlert(lease) {
 }
 function liveAlert(lease) {
   const session = lease && db.sessions[lease.sessionKey];
-  if (session && session.u === lease.username && session.exp > Date.now() &&
+  if (activeSession(session) && session.u === lease.username &&
       lease.expiresAt > Date.now() && alertLeases.get(lease.key) === lease) return true;
   closeAlert(lease);
   return false;
@@ -991,7 +1007,7 @@ const sessionRoutes = {
     const now = Date.now();
     const sessions = [];
     for (const [key, s] of Object.entries(db.sessions)) {
-      if (s.u !== me.username || s.exp <= now) continue;
+      if (!activeSession(s, now) || s.u !== me.username) continue;
       sessions.push({ id: sessionHandle(key), current: key === me.sessionKey,
         device: s.device || '旧版客户端', createdAt: s.createdAt || null, expiresAt: s.exp });
     }
@@ -1352,7 +1368,7 @@ const server = http.createServer(async (req, res) => {
 function housekeeping() {
   const now = Date.now();
   let changed = false;
-  for (const [k, s] of Object.entries(db.sessions)) if (s.exp < now) { delete db.sessions[k]; changed = true; }
+  for (const [k, s] of Object.entries(db.sessions)) if (!activeSession(s, now)) { delete db.sessions[k]; changed = true; }
   const expired = new Set();
   if (CFG.retentionDays > 0) {
     const cutoff = now - CFG.retentionDays * 86400_000;
