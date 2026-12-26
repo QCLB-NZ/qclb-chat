@@ -13,7 +13,7 @@ test('local demo replies under the current identity, stays isolated and cleans u
   const root = mkdtempSync(join(tmpdir(), 'qclb-isolated-demo-'));
   const service = fork(new URL('../tools/demo.mjs', import.meta.url), [], {
     execArgv:[], silent:true, env:{ ...process.env, TMPDIR:root, TEMP:root, TMP:root,
-      QCLB_DATA_DIR:join(root, 'must-not-use'), QCLB_INVITE:'must-not-use', PORT:'1' },
+      QCLB_DATA_DIR:join(root, 'must-not-use'), QCLB_INVITE:'must-not-use', QCLB_EXPERIMENTAL_MLS:'1', PORT:'1' },
   });
   const exit = once(service, 'exit');
   t.after(async () => {
@@ -38,6 +38,7 @@ test('local demo replies under the current identity, stays isolated and cleans u
     assert.equal(res.status, 200);
     return res.json();
   }
+  assert.equal((await request('config')).experimentalMls, false);
   const username = 'tester', demo = 'local.demo';
   const auth = await Q.deriveAuth(username, randomUUID());
   const identity = await Q.generateIdentity();

@@ -249,6 +249,7 @@ def run(browser, url, data):
     test_search(a, b, send)
     for page in (a, b):
         page.click('#conversation-settings')
+        expect(page.locator('#live-start')).to_be_hidden()
         page.check('#pref-pin')
         page.check('#pref-mute')
         page.check('#pref-private')
@@ -599,7 +600,7 @@ def run(browser, url, data):
 
 
 with tempfile.TemporaryDirectory() as data, sync_playwright() as pw:
-    env = dict(os.environ, QCLB_DATA_DIR=data, QCLB_INVITE='', PORT='0', HOST='127.0.0.1')
+    env = dict(os.environ, QCLB_DATA_DIR=data, QCLB_EXPERIMENTAL_MLS='0', QCLB_INVITE='', PORT='0', HOST='127.0.0.1')
     server = subprocess.Popen(['node','server.js'],cwd=root,env=env,stdout=subprocess.PIPE)
     try:
         match = re.search(rb'listening on (http://127\.0\.0\.1:\d+) ', server.stdout.readline())

@@ -27,6 +27,7 @@ const CFG = {
   maxCiphertextB64: 48 * 1024,
   recallWindowMs: 2 * 60_000,
   longPollMaxSec: 30,
+  experimentalMls: process.env.QCLB_EXPERIMENTAL_MLS === '1',
 };
 
 // ---------------- 存储 ----------------
@@ -206,11 +207,12 @@ function messagesFor(username, since, modern, recalls, limit = 200) {
 function answer(w, force) {
   const sync = w.rev !== null && w.rev !== revision(w.u);
   const messages = messagesFor(w.u, w.since, w.rev !== null, w.recalls);
-  if (!force && !sync && !messages.length) return false;
+  const live = liveView(w);
+  if (!force && !sync && !messages.length && !live) return false;
   clearTimeout(w.timer);
   waiters.delete(w);
   try { authUser(w.req); } catch { send(w.res, 401, { error: '登录已过期' }); return true; }
-  send(w.res, 200, { messages, ...(sync ? syncFor(w.u) : {}),
+  send(w.res, 200, { messages, ...(live ? { live } : {}), ...(sync ? syncFor(w.u) : {}),
     ...(w.recalls ? { serverTime: Date.now(), recallWindowMs: CFG.recallWindowMs } : {}) });
   return true;
 }
@@ -304,16 +306,93 @@ const uploads = new Map();
 const uploadTTL = 3600_000;
 const fileLimit = 8 * 1024 * 1024 + 16;
 const chunkSize = 512 * 1024;
+const configuredMiB = Number(process.env.QCLB_MAX_FILE_MIB || 8);
+const maxAttachmentBytes = (Number.isInteger(configuredMiB) && configuredMiB >= 8 && configuredMiB <= 64
+  ? configuredMiB : 8) * 1024 * 1024;
+const segmentedPlainSize = size => size - 16 * Math.ceil(size / chunkSize);
+function validUploadSize(size, fileVersion) {
+  if (!Number.isSafeInteger(size) || size < 16) return false;
+  if (fileVersion === undefined) return size <= fileLimit;
+  if (fileVersion !== 2) return false;
+  // Each segment occupies at most one transport chunk, including its GCM tag.
+  const count = Math.ceil(size / chunkSize);
+  const plain = segmentedPlainSize(size);
+  return plain > fileLimit - 16 && plain <= maxAttachmentBytes && size - (count-1) * chunkSize > 16;
+}
 const filePath = id => path.join(fileDir, id);
+// Keep small per-upload checkpoints separate from db.json. Never checkpoint a file
+// handle, a credential, the original filename, or any decryption material.
+const progressDir = path.join(CFG.dataDir, 'upload-progress');
+fs.mkdirSync(progressDir, { recursive:true, mode:0o700 });
+const progressFile = id => path.join(progressDir, id + '.json');
+function removeCheckpoint(file) {
+  try { fs.unlinkSync(file); }
+  catch (err) { if (err.code !== 'ENOENT') console.error('上传进度清理失败', err.code); }
+}
+function checkpoint(id, { username, clientId, size, at, fileVersion }, offset) {
+  const target = progressFile(id), tmp = target + '.tmp';
+  const value = JSON.stringify({ version:1, username, clientId, size, at, offset, fileVersion });
+  try {
+    fs.writeFileSync(tmp, value, { flag:'wx', mode:0o600, flush:true });
+    fs.renameSync(tmp, target);
+  } catch (error) {
+    removeCheckpoint(tmp);
+    throw error;
+  }
+}
+function forgetUpload(id) {
+  if (uploads.get(id)?.clientId) removeCheckpoint(progressFile(id));
+  uploads.delete(id);
+}
+function resumeUploads() {
+  // A process may have stopped just after committing a message or a recall.
+  // Linked files always take precedence over leftover upload state.
+  const linked = new Set(db.messages.map(m => m.file).filter(Boolean));
+  const committed = new Set(db.messages.filter(m => m.clientId).map(m => m.from + ':' + m.clientId));
+  for (const name of fs.readdirSync(progressDir)) {
+    const match = /^([a-f0-9-]{36})\.json(\.tmp)?$/.exec(name);
+    if (!match) continue;
+    const id = match[1], file = path.join(progressDir, name);
+    if (match[2] || linked.has(id)) { removeCheckpoint(file); continue; }
+    try {
+      const info = fs.lstatSync(file);
+      if (!info.isFile() || info.size > 2048) throw new Error();
+      const { version, username, clientId, size, at, offset, fileVersion } = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const upload = fs.lstatSync(filePath(id));
+      if (version !== 1 || !validUser(username) || typeof clientId !== 'string' || !filePattern.test(clientId) ||
+          !validUploadSize(size, fileVersion) ||
+          !Number.isSafeInteger(at) || at < 0 || at > Date.now() ||
+          !Number.isSafeInteger(offset) || offset < 0 || offset > size || (offset !== size && offset % chunkSize) ||
+          !upload.isFile() || upload.size < offset || upload.size > size ||
+          committed.has(username + ':' + clientId)) throw new Error();
+      // A crash during the next write can leave an unconfirmed tail.
+      if (upload.size > offset) fs.truncateSync(filePath(id), offset);
+      uploads.set(id, { username, clientId, size, at, offset, fileVersion });
+    } catch {
+      // An invalid record must never authorize binding, cancelling, or writing a file.
+      removeCheckpoint(file);
+    }
+  }
+}
+resumeUploads();
+
 function uploadError(code, message) {
   return Object.assign(new HttpError(409, message), { code });
 }
-function checkUpload(username, size) {
-  if (!Number.isSafeInteger(size) || size < 16 || size > fileLimit)
-    throw new HttpError(413, '附件最大 8 MiB');
+function checkUpload(username, size, fileVersion) {
+  if (!validUploadSize(size, fileVersion))
+    throw new HttpError(413, fileVersion === 2 ? '分块附件大小无效或超过上限' : '普通附件最大 8 MiB');
+  if (fileVersion === 2) {
+    let reserved = segmentedPlainSize(size);
+    for (const upload of uploads.values()) {
+      if (upload.username === username && upload.fileVersion === 2 && Date.now() - upload.at < uploadTTL)
+        reserved += segmentedPlainSize(upload.size);
+    }
+    if (reserved > 256 * 1024 * 1024) throw new HttpError(429, '待发送大文件过多');
+  }
   if (limited('files:' + username, 30, uploadTTL)) throw new HttpError(429, '上传过于频繁');
 }
-const progress = (id, u) => ({ id, offset:u.offset, size:u.size, chunkSize, busy:!!u.busy });
+const progress = (id, u) => ({ id, offset:u.offset, size:u.size, chunkSize, busy:!!u.busy, fileVersion:u.fileVersion });
 function activeUpload(req, url) {
   const { username } = authUser(req);
   const id = url.searchParams.get('id'), u = uploads.get(id);
@@ -326,19 +405,21 @@ const attachmentRoutes = {
   // A repeated start after a lost response returns the committed byte offset.
   // The client keeps the original ciphertext for this clientId across retries.
   'POST /api/files/upload': async req => {
-    const { clientId, size } = await readJson(req);
+    const { clientId, size, fileVersion } = await readJson(req);
     const { username } = authUser(req);
     if (typeof clientId !== 'string' || !filePattern.test(clientId)) throw new HttpError(400, '消息编号无效');
     for (const [id, u] of uploads) {
       if (u.clientId !== clientId || u.username !== username || Date.now() - u.at >= uploadTTL) continue;
-      if (!fs.existsSync(filePath(id))) { uploads.delete(id); continue; }
-      if (size !== u.size) throw new HttpError(409, '附件大小已变化');
+      if (!fs.existsSync(filePath(id))) { forgetUpload(id); continue; }
+      if (size !== u.size || u.fileVersion !== fileVersion) throw new HttpError(409, '附件大小或格式已变化');
       return progress(id, u);
     }
-    checkUpload(username, size);
+    checkUpload(username, size, fileVersion);
     const id = crypto.randomUUID();
     fs.writeFileSync(filePath(id), '', { flag:'wx' });
-    const u = { username, clientId, size, offset:0, at:Date.now() };
+    const u = { username, clientId, size, fileVersion, offset:0, at:Date.now() };
+    try { checkpoint(id, u, 0); }
+    catch (err) { fs.rmSync(filePath(id), { force:true }); throw err; }
     uploads.set(id, u);
     return progress(id, u);
   },
@@ -363,10 +444,13 @@ const attachmentRoutes = {
             written += bytesWritten;
           }
         }
+        if (written === length) await handle.sync();
       } finally { await handle.close(); }
       // A partial or interrupted write is overwritten from the last committed offset.
       if (written !== length) throw new HttpError(400, '分片不完整');
       authUser(req);
+      if (Date.now() - u.at >= uploadTTL) throw uploadError('UPLOAD_EXPIRED', '上传已过期');
+      checkpoint(id, u, u.offset + written);
       u.offset += written;
     } finally { u.busy = false; }
     return progress(id, u);
@@ -374,7 +458,7 @@ const attachmentRoutes = {
   'DELETE /api/files/upload': async (req, res, url) => {
     const { id } = activeUpload(req, url);
     fs.rmSync(filePath(id), { force:true });
-    uploads.delete(id);
+    forgetUpload(id);
     return { ok:true };
   },
   'POST /api/files': async (req) => {
@@ -400,8 +484,21 @@ const attachmentRoutes = {
     const m = db.messages.find(x => x.id === Number(url.searchParams.get('message')));
     if (!m?.file || !includesUser(m, username) || !filePattern.test(m.file) || !fs.existsSync(filePath(m.file)))
       throw new HttpError(404, '附件不存在或已过期');
-    res.writeHead(200, { ...SEC_HEADERS, 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store' });
-    fs.createReadStream(filePath(m.file)).on('error', () => res.destroy()).pipe(res);
+    const file = filePath(m.file);
+    const size = fs.statSync(file).size;
+    let start = 0, end = size - 1;
+    const part = url.searchParams.get('part');
+    if (m.fileVersion === 2) {
+      if (part == null) throw new HttpError(409, '请使用支持大文件的客户端');
+      if (!/^(0|[1-9][0-9]{0,2})$/.test(part) || Number(part) >= Math.ceil(size / chunkSize))
+        throw new HttpError(400, '附件分块编号无效');
+      start = Number(part) * chunkSize;
+      end = Math.min(size, start + chunkSize) - 1;
+    } else if (part != null) throw new HttpError(400, '此附件不支持分块下载');
+    if (end < start) throw new HttpError(404, '附件不存在或已过期');
+    res.writeHead(200, { ...SEC_HEADERS, 'Content-Type':'application/octet-stream',
+      'Content-Length':end - start + 1, 'Cache-Control':'no-store' });
+    fs.createReadStream(file, { start, end }).on('error', () => res.destroy()).pipe(res);
   },
 };
 // One-use transfer of an encrypted identity between authenticated sessions.
@@ -500,6 +597,7 @@ function endSessions(keys, next = db) {
   saveNow({ ...next, sessions });
   for (const [id, item] of deviceLinks) if (keys.has(item.owner)) removeLink(id);
   for (const key of keys) closeAlert(alertSessions.get(key));
+  for (const room of liveRooms.values()) if (room.sessions.some(k => keys.has(k))) endLive(room);
   for (const w of waiters) if (keys.has(w.sessionKey)) answer(w, true);
 }
 
@@ -694,6 +792,123 @@ const inviteRoutes = {
   },
 };
 
+// Two-session experimental MLS relay. No database entries or ordinary message IDs.
+// Pending invitations are visible to the intended account. Accepting binds one login.
+const liveRooms = new Map();
+const liveConflict = () => new HttpError(409, '临时会话状态已变化');
+function liveSide(room, user, session) {
+  if (!room || room.expiresAt <= Date.now()) return -1;
+  if (room.sessions[0] === session) return 0;
+  if (room.sessions[1] === session || (!room.sessions[1] && room.users[1] === user)) return 1;
+  return -1;
+}
+function liveView(w) {
+  if (w.live == null) return;
+  const rooms = [], stamps = [];
+  for (const room of liveRooms.values()) {
+    const side = liveSide(room, w.u, w.sessionKey);
+    if (side < 0) continue;
+    const { id, stage, expiresAt, streams } = room;
+    stamps.push(room.stamp);
+    rooms.push({ id, stage, expiresAt, side, peer:room.users[1-side],
+      ...(room.signal?.to === side ? { box:room.signal.box } : {}),
+      frames:streams[1-side].frames, acknowledged:streams[side].ack });
+  }
+  const cursor = stamps.join('.') || '-';
+  if (w.live !== cursor) return { cursor, rooms, now:Date.now() };
+}
+function updateLive(room) {
+  room.stamp = crypto.randomUUID();
+  // Wake only the experimental feed. No Android alerts or ordinary sync revisions.
+  for (const w of waiters) if (w.live != null && room.users.includes(w.u)) answer(w, false);
+}
+function endLive(room) {
+  clearTimeout(room.timer);
+  liveRooms.delete(room.id);
+  updateLive(room);
+}
+function armLive(room, ttl) {
+  clearTimeout(room.timer);
+  room.expiresAt = Math.min(Date.now() + ttl, ...room.sessions.map(k => db.sessions[k].exp));
+  room.timer = setTimeout(() => endLive(room), Math.max(0, room.expiresAt - Date.now())).unref();
+}
+function liveBusy(key) {
+  for (const room of liveRooms.values()) if (room.sessions.includes(key)) return true;
+  return false;
+}
+function liveSignal(box) {
+  if (!box || typeof box.ct !== 'string' || box.ct.length > 16384)
+    throw new HttpError(400, '临时会话握手无效');
+  return ciphertext(box);
+}
+async function liveCommand(req) {
+  authUser(req);
+  const { id, action, to, keys, box, n, packet } = await readJson(req);
+  const { username, sessionKey } = authUser(req);
+  if (typeof id !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(id))
+    throw new HttpError(400, '临时会话编号无效');
+  if (action === 'invite') {
+    if (!validUser(to) || to === username) throw new HttpError(404, '收件人不存在');
+    checkKeys(keys, [username, to]);
+    const signal = { to:1, box:liveSignal(box) };
+    if (liveRooms.has(id) || liveBusy(sessionKey)) throw liveConflict();
+    if (liveRooms.size >= 64 || [...liveRooms.values()].filter(r => r.users[1] === to && r.stage === 'invite').length >= 6 ||
+        limited('live-invite:' + username, 10, 600000)) throw new HttpError(429, '临时会话繁忙，请稍后重试');
+    const room = { id, stage:'invite', users:[username, to], sessions:[sessionKey], signal,
+      streams:[0,1].map(() => ({ n:0, ack:0, frames:[] })) };
+    liveRooms.set(id, room);
+    armLive(room, 120000);
+    updateLive(room);
+    return { ok:true, expiresAt:room.expiresAt };
+  }
+  const room = liveRooms.get(id);
+  const side = liveSide(room, username, sessionKey);
+  if (side < 0) throw new HttpError(404, '临时会话已结束');
+  if (action === 'close') {
+    endLive(room);
+    return { ok:true };
+  }
+  if (action === 'accept' || action === 'welcome') {
+    if (action === 'accept' ? (side !== 1 || room.stage !== 'invite' || liveBusy(sessionKey))
+      : (side !== 0 || room.stage !== 'accept')) throw liveConflict();
+    checkKeys(keys, room.users);
+    room.signal = { to:1-side, box:liveSignal(box) };
+    room.stage = action;
+    if (action === 'accept') {
+      room.sessions.push(sessionKey);
+      armLive(room, 60000);
+    }
+  } else if (action === 'send') {
+    if (!Number.isSafeInteger(n) || n < 1 || n > 4096 || !isB64(packet) || packet.length > 12288 || b64len(packet) < 32)
+      throw new HttpError(400, '临时密文格式或序号无效');
+    const stream = room.streams[side];
+    if (n === stream.n && stream.digest === sha256hex(packet)) return { ok:true, n };
+    if (room.stage !== 'open' && !(room.stage === 'welcome' && side === 1) &&
+        !(room.stage === 'confirm' && side === 0)) throw liveConflict();
+    if (n !== stream.n + 1) throw liveConflict();
+    if (stream.frames.length >= 16 || limited('live-send:' + username, 180, 60000))
+      throw new HttpError(429, '请等待对方接收后再发送');
+    stream.frames.push({ n, packet });
+    stream.n = n;
+    stream.digest = sha256hex(packet);
+    if (room.stage === 'welcome') {
+      delete room.signal;
+      room.stage = 'confirm';
+    } else if (room.stage === 'confirm') {
+      room.stage = 'open';
+      armLive(room, 30 * 60000);
+    }
+  } else if (action === 'ack') {
+    const incoming = room.streams[1-side];
+    if (!Number.isSafeInteger(n) || n < 1 || n > incoming.n) throw liveConflict();
+    if (n <= incoming.ack) return { ok:true, n };
+    incoming.ack = n;
+    incoming.frames = incoming.frames.filter(f => f.n > n);
+  } else throw new HttpError(400, '临时会话操作无效');
+  updateLive(room);
+  return { ok:true, ...(action === 'send' || action === 'ack' ? { n } : {}), expiresAt:room.expiresAt };
+}
+
 const sessionRoutes = {
   'GET /api/sessions': async req => {
     const me = authUser(req);
@@ -729,7 +944,8 @@ const sessionRoutes = {
 const routes = {
   'GET /api/health': async () => ({ ok: true, time: Date.now() }),
 
-  'GET /api/config': async () => ({ inviteRequired: !!CFG.invite, retentionDays: CFG.retentionDays, chunkSize, groupLeave:true, groupModeration:true, groupInvites:true }),
+  'GET /api/config': async () => ({ inviteRequired: !!CFG.invite, retentionDays: CFG.retentionDays, chunkSize, maxAttachmentBytes, uploadCheckpoints:true, groupLeave:true, groupModeration:true, groupInvites:true, experimentalMls:CFG.experimentalMls }),
+  ...(CFG.experimentalMls ? { 'POST /api/live':liveCommand } : {}),
 
   'POST /api/register': async (req) => {
     const ip = clientIp(req);
@@ -806,6 +1022,7 @@ const routes = {
     }
     endSessions(removed, { ...db, invitations, users: { ...db.users, [me.username]: updated } });
     closeAlert(alertSessions.get(me.sessionKey));
+    for (const room of liveRooms.values()) if (room.users.includes(me.username)) endLive(room);
     for (const [id, item] of deviceLinks) if (item.username === me.username) removeLink(id);
     directoryChanged();
     return { ok: true, user: publicUser(updated) };
@@ -968,11 +1185,12 @@ const routes = {
       if (upload.clientId && (upload.clientId !== clientId || upload.busy || upload.offset !== upload.size ||
           fs.statSync(filePath(file)).size !== upload.size))
         throw uploadError('UPLOAD_INCOMPLETE', '请完成当前消息的附件上传');
+      if (upload.fileVersion === 2) payload.fileVersion = 2;
     }
     const m = { id: db.nextId++, from, ts: Date.now(), ...payload, clientId, file };
     db.messages.push(m);
     try { saveNow(); } catch (err) { db.messages.pop(); db.nextId--; throw err; }
-    uploads.delete(file);
+    forgetUpload(file);
     notify(participants(m));
     return { id: m.id, ts: m.ts };
   },
@@ -982,6 +1200,7 @@ const routes = {
     const since = Math.max(0, Number(url.searchParams.get('since')) || 0);
     const wait = Math.min(CFG.longPollMaxSec, Math.max(0, Number(url.searchParams.get('wait')) || 0));
     const w = { u, sessionKey, since, req, res, rev: url.searchParams.get('revision'),
+      live: CFG.experimentalMls && url.searchParams.has('revision') ? url.searchParams.get('live') : null,
       recalls: url.searchParams.has('revision') && url.searchParams.get('recalls') === '1' };
     if (answer(w, !wait)) return;
     w.timer = setTimeout(() => answer(w, true), wait * 1000);
@@ -1078,7 +1297,7 @@ function housekeeping() {
       const at = uploads.get(id)?.at ?? fs.statSync(filePath(id)).mtimeMs;
       if (expired.has(id) || at <= now - uploadTTL) {
         fs.rmSync(filePath(id), { force: true });
-        uploads.delete(id);
+        forgetUpload(id);
       }
     } catch (err) {
       console.error('附件清理失败', id, err);

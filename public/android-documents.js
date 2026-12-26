@@ -1,7 +1,7 @@
 // The APK transfers a private WebMessagePort to its bundled main document.
 // No filesystem paths, account credentials or reusable native handles cross it.
 const CHUNK = 48 * 1024;
-const LIMIT = 8 * 1024 * 1024;
+const LIMIT = 64 * 1024 * 1024;
 
 export function androidDocuments(page) {
   let port, pending, serial = 0;
@@ -10,13 +10,19 @@ export function androidDocuments(page) {
     if (!task) return;
     pending = null;
     clearTimeout(task.timer);
+    task.signal?.removeEventListener('abort', task.abort);
     if (error) task.reject(new Error('文件未保存，请检查目标位置后重试'));
     else task.resolve(ok);
   }
   function cancel(error = false) {
     if (!pending) return;
     try { port.postMessage(JSON.stringify({ op:'cancel', id:pending.id })); }
+    catch { /* A disconnected port cannot acknowledge cancellation. */ }
     finally { finish(false, error); }
+  }
+  function arm(task) {
+    clearTimeout(task.timer);
+    task.timer = setTimeout(() => { if (task === pending) cancel(true); }, 300000);
   }
   async function receive(event) {
     const task = pending;
@@ -24,19 +30,24 @@ export function androidDocuments(page) {
     try {
       const { id, op, offset } = JSON.parse(event.data);
       if (id !== task.id) return;
-      if (op === 'saved' && task.sent === task.blob.size) return finish(true);
+      if (op === 'saved' && task.started && !task.busy && task.sent === task.blob.size) return finish(task.valid());
       if (op === 'cancel') return finish(false);
-      if (op !== 'next' || offset !== task.sent || task.busy) return cancel(true);
+      if (op !== 'next' || offset !== task.sent || task.busy ||
+          (task.started && task.sent === task.blob.size)) return cancel(true);
       if (!task.valid()) return cancel();
-      task.busy = true;
+      task.busy = task.started = true;
+      arm(task);
+      task.progress?.(offset, task.blob.size);
       const bytes = new Uint8Array(await task.blob.slice(offset, offset + CHUNK).arrayBuffer());
-      if (pending !== task) return;
-      if (!task.valid()) return cancel();
       let binary = '';
-      for (let i = 0; i < bytes.length; i += 4096) {
-        binary += String.fromCharCode(...bytes.subarray(i, i + 4096));
-      }
-      task.sent += bytes.length;
+      try {
+        if (pending !== task) return;
+        if (!task.valid()) return cancel();
+        for (let i = 0; i < bytes.length; i += 4096) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + 4096));
+        }
+        task.sent += bytes.length;
+      } finally { bytes.fill(0); }
       task.busy = false;
       port.postMessage(JSON.stringify({ op:'chunk', id, offset, data:btoa(binary) }));
     } catch { if (task === pending) cancel(true); }
@@ -49,13 +60,16 @@ export function androidDocuments(page) {
     port.onmessageerror = () => cancel(true);
   });
   page.addEventListener('pagehide', () => cancel());
-  function save(blob, name, valid) {
+  function save(blob, name, valid, { signal, progress } = {}) {
     return new Promise((resolve, reject) => {
       if (pending) return reject(new Error('请先完成当前保存操作'));
       if (!port || blob.size > LIMIT) return reject(new Error('暂时无法保存此文件'));
-      if (!valid()) return resolve(false);
+      if (!valid() || signal?.aborted) return resolve(false);
       const id = ++serial;
-      pending = { id, blob, valid, resolve, reject, sent:0, timer:setTimeout(() => cancel(true), 300000) };
+      const abort = () => { if (pending?.id === id) cancel(); };
+      pending = { id, blob, valid, resolve, reject, sent:0, signal, progress, abort };
+      signal?.addEventListener('abort', abort, { once:true });
+      arm(pending);
       try { port.postMessage(JSON.stringify({ op:'open', id, name, type:blob.type, size:blob.size })); }
       catch { finish(false, true); }
     });

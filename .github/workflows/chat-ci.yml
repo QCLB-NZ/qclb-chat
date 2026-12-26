@@ -35,12 +35,23 @@ jobs:
           node-version: ${{ matrix.node }}
       - name: Check JavaScript syntax
         run: |
-          for file in server.js public/*.js test/*.mjs; do
+          for file in server.js public/*.js tools/*.mjs test/*.mjs; do
             node --check "$file"
           done
       # The server and API tests only use Node built-ins.
-      - name: Run protocol and API tests
+      - name: Run protocol and API tests from the source tree
+        if: matrix.node == 22
         run: npm test
+      - name: Reproduce the pinned experimental MLS bundle
+        if: matrix.node == 24
+        run: |
+          npm ci --prefix tools/mls-vendor --ignore-scripts --no-audit --no-fund
+          npm run check --prefix tools/mls-vendor
+      - name: Verify reproducibility and test the extracted distribution
+        if: matrix.node == 24
+        run: |
+          python3 tools/package-release.py dist
+          python3 tools/check-release.py dist
 
   browser:
     name: Chromium chat and PWA
@@ -62,3 +73,9 @@ jobs:
           python -m playwright install --with-deps chromium
       - name: Test three clients on a temporary local server
         run: python -u test/browser.py
+      - name: Exercise two temporary sessions on an isolated opt-in server
+        run: python -u test/browser_live.py
+      - name: Exercise large encrypted attachments on an opt-in server
+        run: python -u test/browser_large.py
+      - name: Check notification routing across two accounts in the same browser
+        run: python -u test/browser_notifications.py

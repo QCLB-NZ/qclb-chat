@@ -143,6 +143,7 @@
           <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 20v-2c0-3 3-5 7-5s7 2 7 5v2M20 5v6m-3-3h6"/><circle cx="10" cy="7" r="4"/></svg>建群
         </button>
       </header>
+      <button type="button" id="live-inbox" aria-haspopup="dialog" hidden>临时单聊邀请</button>
       <button type="button" id="invites-open" aria-haspopup="dialog" hidden>群邀请</button>
       <label class="contact-search">
         <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="m12 12 5 5"/></svg>
@@ -193,6 +194,7 @@
             </button>
           </div>
         </header>
+        <button type="button" id="live-notice" aria-haspopup="dialog" hidden>临时单聊邀请</button>
         <div id="key-warn" class="key-warn hidden">
           ⚠ 对方的公钥已变更！可能是对方换了设备，也可能是服务器在冒充。请通过电话/当面核对上方的新指纹后再继续。
           <button id="btn-trust" type="button">已线下核对，信任新密钥</button>
@@ -277,6 +279,36 @@
     <label><input type="checkbox" id="pref-mute">消息免打扰</label>
     <label><input type="checkbox" id="pref-private">隐藏列表预览和通知中的发件人</label>
     <p class="muted">仅对本浏览器的当前账号生效。免打扰仍保留未读数。</p>
+    <button type="button" id="live-start" aria-haspopup="dialog" hidden>临时单聊 · 实验</button>
+  </dialog>
+
+  <dialog id="live-dialog" aria-labelledby="live-title">
+    <div class="dialog-head">
+      <h2 id="live-title">临时单聊 <small>实验</small></h2>
+      <button type="button" id="live-close">关闭</button>
+    </div>
+    <div id="live-header"><strong id="live-peer"></strong><time id="live-clock"></time></div>
+    <div id="live-review">
+      <p id="live-warning">仅供测试，尚未通过独立安全审计。不要发送敏感内容。</p>
+      <p>请先通过当面或电话核对以下指纹。临时内容仅在本次会话中显示，关闭或切到后台后清空，无法阻止对方留存。</p>
+      <div class="live-fingerprints">
+        <span>我的指纹</span><code id="live-own-key"></code>
+        <span>对方指纹</span><code id="live-peer-key"></code>
+      </div>
+      <label><input type="checkbox" id="live-verified">已在其他渠道核对双方指纹</label>
+      <div class="live-controls">
+        <button type="button" id="live-reject">拒绝</button>
+        <button type="button" id="live-confirm" class="primary" disabled>发起邀请</button>
+      </div>
+    </div>
+    <p id="live-status" role="status"></p>
+    <section id="live-room" hidden>
+      <ol id="live-list" aria-label="临时消息" aria-live="polite"></ol>
+      <form id="live-form" autocomplete="off">
+        <textarea id="live-input" maxlength="1600" rows="1" aria-label="临时消息内容" enterkeyhint="send" placeholder="发送临时文字" spellcheck="false" autocorrect="off" autocomplete="off"></textarea>
+        <button id="live-send" type="submit" class="primary">发送</button>
+      </form>
+    </section>
   </dialog>
 
   <dialog id="storage-dialog" aria-labelledby="storage-title">

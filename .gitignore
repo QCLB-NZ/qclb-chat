@@ -10,3 +10,4 @@ android/local.properties
 *.jks
 *.keystore
 *.apk
+/dist/
