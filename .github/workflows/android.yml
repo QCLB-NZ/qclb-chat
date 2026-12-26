@@ -34,6 +34,10 @@ jobs:
           cache-read-only: true
       - name: Test and assemble
         run: gradle -p android --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
+      - name: Exercise a disposable release signing key without publishing
+        run: |
+          gradle -p android --no-daemon :app:assembleRelease :app:testReleaseUnitTest :app:lintRelease
+          python3 android/test_signing.py
       - name: Verify package and bundled frontend
         run: |
           apk=android/app/build/outputs/apk/debug/app-debug.apk

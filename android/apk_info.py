@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from zipfile import BadZipFile, ZipFile
 
 
 class InvalidPackage(ValueError):
@@ -30,18 +31,41 @@ def read(tool, *args):
     return proc.stdout.decode('utf-8', errors='replace')
 
 
-def metadata(badging, certs):
+def identity(badging):
     package = re.search(r"^package: name='([\w.]+)' versionCode='(\d+)' versionName='([\w.+-]+)'", badging, re.M)
     minimum = re.search(r"^sdkVersion:'(\d+)'", badging, re.M)
-    signers = re.findall(r'^Signer #\d+ certificate SHA-256 digest: ([a-fA-F0-9]{64})\s*$', certs, re.M)
-    if not package or not minimum or len(signers) != 1:
-        raise InvalidPackage('无法确认包名、版本、最低系统要求或唯一签名证书')
+    if not package or not minimum:
+        raise InvalidPackage('无法确认包名、版本或最低系统要求')
     name, code, version = package.groups()
     debug = 'application-debuggable' in badging.splitlines()
     if name not in ('com.qclb.chat', 'com.qclb.chat.debug') or debug != name.endswith('.debug'):
         raise InvalidPackage('包名或调试属性不符合 QCLB 构建配置')
     return {'package':name, 'versionCode':int(code), 'versionName':version,
-            'minSdk':int(minimum.group(1)), 'debuggable':debug, 'certificateSha256':signers[0].lower()}
+            'minSdk':int(minimum.group(1)), 'debuggable':debug}
+
+
+def metadata(badging, certs):
+    signers = re.findall(r'^Signer #\d+ certificate SHA-256 digest: ([a-fA-F0-9]{64})\s*$', certs, re.M)
+    if len(signers) != 1:
+        raise InvalidPackage('无法确认唯一签名证书')
+    return {**identity(badging), 'certificateSha256':signers[0].lower()}
+
+
+def check_assets(apk):
+    public = Path(__file__).resolve().parents[1] / 'public'
+    expected = {f'assets/{p.relative_to(public).as_posix()}':p for p in public.rglob('*') if p.is_file()}
+    try:
+        with ZipFile(apk) as archive:
+            names = archive.namelist()
+            if not expected or len(names) != len(set(names)) or \
+                    set(n for n in names if n.startswith('assets/')) != set(expected):
+                raise InvalidPackage('安装包的前端文件清单与工作区不符')
+            for name, source in expected.items():
+                if source.is_symlink() or archive.read(name) != source.read_bytes():
+                    raise InvalidPackage('安装包中的文件与源码不符 ' + name)
+    except BadZipFile as error:
+        raise InvalidPackage('无效的 APK 压缩文件') from error
+    return len(expected)
 
 
 def inspect(apk):
