@@ -1317,7 +1317,9 @@ if (parentPort && workerData?.checkUpgrade) {
   expireInvites();
   housekeeping();
   saveNow();
-  parentPort.postMessage('checked');
+  // Report only the state actually admitted by startup, within this process.
+  parentPort.postMessage({ checked:true, maxAttachmentBytes,
+    resumed:new Map([...uploads].map(([id, upload]) => [id, upload.offset])) });
 } else {
   pruneInvitations();
   setInterval(pruneInvitations, 60_000).unref();

@@ -1,5 +1,8 @@
 import { randomUUID, randomFillSync } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { create, rehearse, restore, verify } from '../tools/backup.mjs';
 import * as Q from '../public/qcrypto.js';
 
 export async function testLargeFiles({ api, check, alice, bob, carol, keys, dir, sync, base, start, stop, dbFile }) {
@@ -38,7 +41,23 @@ export async function testLargeFiles({ api, check, alice, bob, carol, keys, dir,
       { method:'PUT', headers:{ Authorization:'Bearer ' + alice.token }, body:ct });
     if (!response.ok || (await response.json()).offset !== offset + ct.byteLength) throw new Error('上传分块失败');
     if (pos === 0) {
-      await restart(64);
+      await stop();
+      const trial = fs.mkdtempSync(path.join(os.tmpdir(), 'qclb-large-recovery-'));
+      try {
+        const snapshot = path.join(trial, 'snapshot'), target = path.join(trial, 'restored');
+        const { sha256 } = create(path.dirname(dbFile), snapshot);
+        const { uploads } = await rehearse(snapshot, sha256, 30, 64);
+        restore(snapshot, target, sha256);
+        await start(false, 64, path.join(target, 'data'));
+        const restored = (await begin()).data;
+        check('升级演练、离线恢复和真实服务确认相同的大文件断点',
+          uploads.resumed === 1 && uploads.confirmedBytes === chunkSize && restored.id === id &&
+          restored.offset === chunkSize && restored.fileVersion === 2 && verify(snapshot, sha256).sha256 === sha256);
+      } finally {
+        await stop();
+        fs.rmSync(trial, { recursive:true, force:true });
+      }
+      await start(false, 64);
       const resumed = (await begin()).data;
       check('大文件重启后保留协议、编号和进度',
         resumed.id === id && resumed.fileVersion === 2 && resumed.offset === chunkSize);

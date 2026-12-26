@@ -20,16 +20,19 @@ function requireOutside(root, child) {
   requireCheck(rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel), '目标目录必须在源目录之外');
 }
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
-function hashFile(file) {
+function hashFile(file, remaining = Infinity) {
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
   try {
     const hash = createHash('sha256');
     const bytes = Buffer.alloc(65536);
-    for (;;) {
-      const count = fs.readSync(fd, bytes);
-      if (!count) return hash.digest('hex');
+    while (remaining > 0) {
+      const count = fs.readSync(fd, bytes, 0, Math.min(bytes.length, remaining));
+      if (!count) break;
       hash.update(bytes.subarray(0, count));
+      remaining -= count;
     }
+    requireCheck(remaining === Infinity || remaining === 0, '附件短于已确认的断点');
+    return hash.digest('hex');
   } finally { fs.closeSync(fd); }
 }
 
@@ -172,24 +175,53 @@ export function restore(snapshot, output, expected, option) {
   return result;
 }
 
-async function upgrade(scratch, days) {
+async function upgrade(scratch, days, fileMiB) {
   // Use the real startup and retention logic without opening any socket.
   const worker = new Worker(new URL('../server.js', import.meta.url), {
     workerData:{ checkUpgrade:true }, execArgv:[], stdout:true, stderr:true,
-    env:{ QCLB_DATA_DIR:scratch, QCLB_RETENTION_DAYS:String(days) },
+    env:{ QCLB_DATA_DIR:scratch, QCLB_RETENTION_DAYS:String(days), QCLB_MAX_FILE_MIB:String(fileMiB) },
   });
   worker.stdout.resume();
   worker.stderr.resume();
-  await new Promise((resolve, reject) => {
-    let finished = false;
+  return new Promise((resolve, reject) => {
+    let report;
     const fail = () => reject(new CheckError('临时副本升级失败'));
-    worker.once('message', result => { finished = result === 'checked'; });
+    worker.once('message', result => { if (result?.checked && result.resumed instanceof Map) report = result; });
     worker.once('error', fail);
-    worker.once('exit', code => code === 0 && finished ? resolve() : fail());
+    worker.once('exit', code => code === 0 && report ? resolve(report) : fail());
   });
 }
 
-export async function rehearse(snapshot, expected, days = Number(process.env.QCLB_RETENTION_DAYS || 30)) {
+function checkUploads(original, afterFiles, resumed) {
+  const before = new Map(original.files.map(file => [file.path, file]));
+  const pattern = /^upload-progress\/([a-f0-9-]{36})\.json$/;
+  let records = 0, confirmedBytes = 0, truncatedBytes = 0;
+  for (const file of original.files) {
+    const match = pattern.exec(file.path);
+    if (file.dir || !match) continue;
+    records++;
+    if (afterFiles.has(file.path)) requireCheck(resumed.has(match[1]), '未恢复的断点仍留在副本中');
+  }
+  for (const [id, offset] of resumed) {
+    const checkpoint = 'upload-progress/' + id + '.json';
+    const file = 'attachments/' + id;
+    const source = before.get(file), after = afterFiles.get(file);
+    requireCheck(before.has(checkpoint) && isDeepStrictEqual(before.get(checkpoint), afterFiles.get(checkpoint)) &&
+      source?.size >= offset && after?.size === offset, '断点记录或已确认字节数不一致');
+    const info = JSON.parse(fs.readFileSync(path.join(original.data, checkpoint), 'utf8'));
+    requireCheck(info.offset === offset, '已恢复的断点位置与备份不符');
+    // Startup may truncate only an unconfirmed tail. Compare the retained
+    // ciphertext with the exact prefix of the verified original file.
+    const prefix = source.size === offset ? source.sha256 : hashFile(path.join(original.data, file), offset);
+    requireCheck(after.sha256 === prefix, '续传的已确认内容发生变化');
+    confirmedBytes += offset;
+    truncatedBytes += source.size - offset;
+  }
+  return { records, resumed:resumed.size, discarded:records - resumed.size, confirmedBytes, truncatedBytes };
+}
+
+export async function rehearse(snapshot, expected, days = Number(process.env.QCLB_RETENTION_DAYS || 30),
+  fileMiB = process.env.QCLB_MAX_FILE_MIB || 8) {
   requireCheck(Number.isFinite(days) && days >= 0, '保留天数无效');
   const original = load(snapshot, expected);
   requireOutside(directory(snapshot), directory(os.tmpdir()));
@@ -198,7 +230,7 @@ export async function rehearse(snapshot, expected, days = Number(process.env.QCL
     requireCheck(isDeepStrictEqual(inventory(original.data, scratch), original.files) &&
       isDeepStrictEqual(inventory(scratch), original.files), '临时副本与清单不一致');
     const startedAt = Date.now();
-    await upgrade(scratch, days);
+    const { resumed, maxAttachmentBytes } = await upgrade(scratch, days, fileMiB);
     const upgradedFiles = inventory(scratch);
     const after = database(scratch, upgradedFiles);
     requireCheck(isDeepStrictEqual(original.db.users, after.users) && original.db.nextId === after.nextId &&
@@ -239,8 +271,10 @@ export async function rehearse(snapshot, expected, days = Number(process.env.QCL
           '登录会话或群邀请保留范围不正确');
       }
     }
+    const uploads = checkUploads(original, afterFiles, resumed);
     verify(snapshot, original.sha256);
-    return { sha256:original.sha256, retentionDays:days, before:counts(original.db), after:counts(after) };
+    return { sha256:original.sha256, retentionDays:days, maxFileMiB:maxAttachmentBytes / 1048576,
+      uploads, before:counts(original.db), after:counts(after) };
   } finally { fs.rmSync(scratch, { recursive:true, force:true }); }
 }
 
