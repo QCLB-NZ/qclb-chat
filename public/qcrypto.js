@@ -181,6 +181,29 @@ export async function openGroup(base, me, m) {
   return JSON.parse(td.decode(bytes));
 }
 
+// Verify each departure against the exact remaining roster, then reconstruct
+// the original owner-authored title context. A departure cannot add or rename members.
+export async function openGroupProfile(getBase, me, g) {
+  const leaves = g.leaves ?? [];
+  if (!Array.isArray(leaves) || !Array.isArray(g.members) || g.members.length + leaves.length > 24 ||
+      !g.members.includes(me) || !g.members.includes(g.from)) throw new Error('群成员不匹配');
+  let members = g.members;
+  let version = g.version;
+  for (let i = leaves.length - 1; i >= 0; i--) {
+    const event = leaves[i];
+    if (event.version !== version || version <= 1 || members.includes(event.from)) throw new Error('退群版本不匹配');
+    const data = await openGroup(await getBase(event.from), me, {
+      group:g.group, version, members, from:event.from, box:event.box, iv:event.iv, ct:event.ct,
+    });
+    if (data.action !== 'leave') throw new Error('退群通知不匹配');
+    members = [...members, event.from].sort();
+    version--;
+  }
+  return openGroup(await getBase(g.from), me, {
+    group:g.group, version, members, from:g.from, box:g.box, iv:g.iv, ct:g.ct,
+  });
+}
+
 // Local snapshots use their own HKDF context, distinct from chat messages.
 async function snapshotKey(identity, context, salt) {
   const base = await derivePairBase(identity.privateKey, identity.pubJwk);

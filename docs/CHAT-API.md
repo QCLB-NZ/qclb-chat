@@ -36,6 +36,12 @@
 - POST /api/messages 单聊传 to、salt、iv、ct、clientId、keys（双方）。群聊传 group、version、iv、ct、boxes、keys、clientId。附件可附加 file。返回 id、ts。兼容省略 clientId 和 keys 的旧版单聊。
 - clientId 为发送端生成的 UUID。同一发送者在消息保留期间重试应复用原密文及编号。冲突、群版本或公钥过期返回 409，重新同步并核对成员与指纹。非成员发送返回 403。
 
+### 成员主动退出
+
+启用服务端在 /api/config 返回 `groupLeave:true`。非群主发送 POST /api/groups/leave，携带 group、下一版 version、keys 及面向全体剩余成员的群密文与 boxes，正文为 `{action:"leave"}`。服务端只从原成员中去掉当前登录者，清除其回执和访问权，并通知原群所有成员。群主直接退出返回 403，版本冲突返回 409。
+
+资料的 leaves 数组按版本记录退群，每项只返回请求者自己的 box。客户端按倒序用各次退出后的成员名单和版本验证退群密文，还原群主最初加密群名时的名单。群主下次更新资料时重新封装并清空 leaves。仅剩群主时禁止发消息，仍可邀请成员。
+
 ## 加密表情回应
 
 使用普通的 POST /api/messages 与既有单聊或群聊加密格式。加密正文含 `t`（旧客户端的文字提示）和 `reaction`，后者为 `{v:1,id,from,clientId,emoji}`。id、from、clientId 指向本会话原消息，emoji 为空字符串表示取消。服务器无需解析这些字段。

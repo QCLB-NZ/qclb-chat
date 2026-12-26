@@ -237,7 +237,11 @@
       <p class="muted">最多 24 人。新成员只能查看加入后发给自己的消息。</p>
       <div id="members"></div>
       <p id="group-error" role="alert"></p>
-      <div class="tools"><button type="button" id="group-cancel">关闭</button><button class="primary" id="group-save">保存</button></div>
+      <div class="tools">
+        <button type="button" id="group-cancel">关闭</button>
+        <button type="button" id="group-leave" hidden>退出群聊</button>
+        <button class="primary" id="group-save">保存</button>
+      </div>
     </form>
   </dialog>
   <div id="busy" class="busy hidden"><div>正在进行密钥运算…</div></div>

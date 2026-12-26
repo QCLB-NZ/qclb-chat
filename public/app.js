@@ -559,7 +559,7 @@ async function syncState(r, token, gen) {
       continue;
     }
     try {
-      const data = await Q.openGroup(await getBase(g.from), S.me, g);
+      const data = await Q.openGroupProfile(getBase, S.me, g);
       if (typeof data.title !== 'string') throw new Error();
       groups.set(g.group, { ...g, title: data.title });
     } catch {
@@ -570,6 +570,11 @@ async function syncState(r, token, gen) {
   for (const [name, previous] of S.groups) {
     // Removal and re-entry may both have happened while offline.
     const next = groups.get(name);
+    if (editing?.group === name && next?.version !== editing.version && $('group-dialog').open &&
+        !$('group-save').disabled && !$('group-leave').disabled) {
+      $('group-dialog').close();
+      toast('群成员已更新，请重新打开群资料');
+    }
     if (next && (next.joined?.[S.me] ?? 1) === (previous.joined?.[S.me] ?? 1)) continue;
     if (S.active === name) closeConv();
     for (const job of S.queue.get(name) || []) abandon(job);
@@ -766,10 +771,12 @@ function renderConvHead() {
   if (verification && !stillCurrent(verification)) closeVerification();
   $('group-edit').classList.toggle('hidden', !g);
   const changed = peers(name).filter(n => n !== S.me && S.users.get(n)?.keyChanged);
-  const disabled = !!g?.invalid || !!changed.length;
+  const alone = g?.members.length === 1;
+  const disabled = !!g?.invalid || !!changed.length || alone;
   $('key-warn').classList.toggle('hidden', !disabled);
   $('btn-trust').classList.toggle('hidden', !!g);
   $('key-warn').firstChild.textContent = g?.invalid ? '群资料无法验证，请联系群主更新。' :
+    alone ? '群里只剩你了，请先添加其他成员。' :
     g ? '请先在单聊核对以下成员的新指纹：' + changed.join('、') : '对方公钥已变更，请通过其他渠道核对指纹。';
   for (const id of ['send-text','send-btn','attach']) $(id).disabled = disabled;
   if (disabled) cancelVoice?.();
@@ -1229,6 +1236,7 @@ function groupDialog(g) {
   $('group-title').disabled = !editable;
   $('group-error').textContent = '';
   $('group-save').hidden = !editable;
+  $('group-leave').hidden = editable || !S.config.groupLeave;
   $('members').replaceChildren();
   for (const name of S.users.keys()) {
     if (!editable && !g.members.includes(name)) continue;
@@ -1242,8 +1250,31 @@ function groupDialog(g) {
   }
   $('group-dialog').showModal();
 }
+async function leaveGroup() {
+  const g = editing, token = S.token;
+  if (!g || g.from === S.me || !confirm('退出本群？将失去本群消息和附件访问权限。重新加入后只能查看新消息。')) return;
+  $('group-leave').disabled = true;
+  try {
+    const members = g.members.filter(name => name !== S.me);
+    const meta = { group:g.group, version:g.version + 1, from:S.me, members };
+    const keys = checkedKeys(members);
+    const sealed = await Q.sealGroup(meta, members, getBase, { action:'leave' });
+    check(token);
+    await api('POST', '/api/groups/leave', { ...meta, ...sealed, keys }, AbortSignal.timeout(15000));
+    if (!current(token)) return;
+    if (editing === g) $('group-dialog').close();
+    if (S.active === g.group) closeConv();
+    pollLoop();
+  } catch (err) {
+    if (current(token) && editing === g) {
+      $('group-error').textContent = err.message;
+      pollLoop();
+    }
+  } finally { $('group-leave').disabled = false; }
+}
 async function saveGroup(event) {
   event.preventDefault();
+  if (editing && editing.from !== S.me) return;
   const token = S.token;
   const members = [...$('members').querySelectorAll(':checked')].map(el => el.value).sort();
   const name = $('group-title').value.trim();
@@ -1420,6 +1451,7 @@ async function init() {
   $('create-group').onclick = () => groupDialog(null);
   $('group-edit').onclick = () => groupDialog(S.groups.get(S.active));
   $('group-cancel').onclick = () => $('group-dialog').close();
+  $('group-leave').onclick = leaveGroup;
   $('group-form').onsubmit = saveGroup;
   $('find').onclick = () => {
     $('query').value = '';

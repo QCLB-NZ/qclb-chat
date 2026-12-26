@@ -227,6 +227,8 @@ const forUser = (m, u) => {
   if (!m.group) return m;
   const { boxes, ...rest } = m;
   if (m.recalledId) return rest;
+  if (m.leaves) rest.leaves = m.leaves.map(({ boxes, ...event }) =>
+    ({ ...event, box:boxes.find(b => b.to === u) }));
   if (m.id && m.from === u) rest.recipients = participants(m);
   return { ...rest, box: boxes.find(b => b.to === u) };
 };
@@ -513,7 +515,7 @@ const sessionRoutes = {
 const routes = {
   'GET /api/health': async () => ({ ok: true, time: Date.now() }),
 
-  'GET /api/config': async () => ({ inviteRequired: !!CFG.invite, retentionDays: CFG.retentionDays, chunkSize }),
+  'GET /api/config': async () => ({ inviteRequired: !!CFG.invite, retentionDays: CFG.retentionDays, chunkSize, groupLeave:true }),
 
   'POST /api/register': async (req) => {
     const ip = clientIp(req);
@@ -620,6 +622,33 @@ const routes = {
     return { group, version };
   },
 
+  'POST /api/groups/leave': async req => {
+    const body = await readJson(req);
+    const { username } = authUser(req);
+    const { group, version } = body;
+    const old = groupId(group) && db.groups[group];
+    if (!old || !old.members.includes(username)) throw new HttpError(404, '群聊不存在');
+    if (old.from === username) throw new HttpError(403, '群主不能直接退群');
+    if (version !== old.version + 1) throw new HttpError(409, '群资料已更新，请重新打开');
+    const members = old.members.filter(name => name !== username);
+    const leave = { from:username, version, ...groupCipher(body, members) };
+    // Only the authenticated user is removed. The original title and each departure
+    // remain independently verifiable until the owner publishes a fresh profile.
+    const withoutUser = boxes => boxes.filter(box => box.to !== username);
+    const leaves = (old.leaves || []).map(entry => ({ ...entry, boxes:withoutUser(entry.boxes) }));
+    leaves.push(leave);
+    const joined = Object.fromEntries(members.map(name => [name, old.joined?.[name] ?? 1]));
+    const updated = { ...old, version, members, joined, boxes:withoutUser(old.boxes), leaves };
+    const positions = { ...db.reads[group] };
+    delete positions[username];
+    const reads = { ...db.reads };
+    if (Object.keys(positions).length) reads[group] = positions;
+    else delete reads[group];
+    saveNow({ ...db, groups:{ ...db.groups, [group]:updated }, reads });
+    changed(old.members);
+    return { ok:true };
+  },
+
   'POST /api/read': async (req) => {
     const { id } = await readJson(req);
     const { username } = authUser(req);
@@ -687,6 +716,7 @@ const routes = {
       const g = groupId(group) && db.groups[group];
       if (!g || !g.members.includes(from)) throw new HttpError(403, '不在该群中');
       if (!clientId || version !== g.version) throw new HttpError(409, '群成员已更新，请重新发送');
+      if (g.members.length < 2) throw new HttpError(409, '请先添加群成员');
       payload = { group, version, ...groupCipher(body, g.members) };
     } else {
       if (!validUser(to) || to === from) throw new HttpError(404, '收件人不存在');

@@ -35,6 +35,41 @@ def react(page, emoji):
     expect(page.locator('#reaction-dialog')).not_to_be_visible()
 
 
+def test_leave(owner, bob, carol):
+    contact(owner, 'Secret team')
+    contact(carol, 'Secret team')
+    if bob.locator('#btn-back').is_visible():
+        bob.click('#btn-back')
+    contact(bob, 'Secret team')
+    owner.click('#group-edit')
+    expect(owner.locator('#group-leave')).not_to_be_visible()
+    for member in (bob, carol):
+        expect(member.locator('#peer-name')).to_have_text('Secret team')
+        member.click('#group-edit')
+        expect(member.locator('#group-save')).not_to_be_visible()
+        member.once('dialog', lambda d: d.accept())
+        member.click('#group-leave')
+        expect(member.locator('#contacts')).not_to_contain_text('Secret team')
+        expect(member.locator('#messages')).to_be_empty()
+        if member is bob:
+            expect(owner.locator('#group-dialog')).not_to_be_visible()
+            expect(owner.locator('#peer-fp')).to_contain_text('2 位')
+            expect(carol.locator('#peer-fp')).to_contain_text('2 位')
+            send(owner, 'after voluntary leave')
+            expect(carol.locator('.bubble').last).to_have_text('after voluntary leave')
+    expect(owner.locator('#peer-fp')).to_contain_text('1 位')
+    expect(owner.locator('#peer-name')).to_have_text('Secret team')
+    expect(owner.locator('#send-btn')).to_be_disabled()
+    owner.click('#group-edit')
+    owner.check('#members input[value=bob]')
+    owner.click('#group-save')
+    contact(bob, 'Secret team')
+    expect(bob.locator('.bubble')).to_have_count(0)
+    send(bob, 'back again')
+    expect(owner.locator('.bubble').last).to_have_text('back again')
+    print('two member departures, owner-only group and fresh invitation OK', flush=True)
+
+
 def check_shell(page):
     # Exercise the installed worker before checking the full cache, including lazy QR imports.
     urls = page.evaluate('''async () => {
@@ -435,6 +470,7 @@ def run(browser, url, data):
     send(a, 'still signed in')
     second.close()
     print('two sessions, own messages and remote sign-out OK')
+    test_leave(a, b, c)
     assert not errors, errors
     for f in Path(data).rglob('*'):
         if f.is_file():
