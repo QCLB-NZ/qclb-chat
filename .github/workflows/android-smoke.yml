@@ -22,10 +22,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -44,16 +44,21 @@ jobs:
             sudo chgrp "$(id -gn)" /dev/kvm
             sudo chmod g+rw /dev/kvm
           fi
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avds"
+          mkdir -p "$ANDROID_AVD_HOME"
           image='system-images;android-35;google_apis;x86_64'
           sdkmanager --install "emulator" "platform-tools" "$image"
           echo no | avdmanager create avd -n qclb -k "$image" --force
-          emulator -avd qclb -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader_indirect -accel on -no-metrics > "$RUNNER_TEMP/avd.log" 2>&1 &
+          emulator -list-avds
+          emulator -accel-check
+          emulator -avd qclb -no-window -noaudio -no-snapshot -no-boot-anim -gpu swiftshader -accel on > "$RUNNER_TEMP/avd.log" 2>&1 &
           avd_pid=$!
           trap 'kill "$avd_pid" 2>/dev/null || true' EXIT
           for attempt in {1..120}; do
             if ! kill -0 "$avd_pid" 2>/dev/null; then
               tail -40 "$RUNNER_TEMP/avd.log"
-              echo "::error::Android emulator exited before startup"
+              msg=$(tail -8 "$RUNNER_TEMP/avd.log" | tr -cd 'a-zA-Z0-9 .,/_:-' | tail -c 900)
+              echo "::error::Emulator stopped during boot. $msg"
               exit 1
             fi
             if [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]]; then break; fi
