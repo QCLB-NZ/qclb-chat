@@ -97,6 +97,26 @@ def check_shell(page):
 def run(browser, url, data):
     errors = []
 
+    # Check the entry UI on a narrow phone without touching real accounts.
+    entry = browser.new_page(viewport={'width':320, 'height':568})
+    entry.goto(url)
+    expect(entry.locator('#auth-submit')).to_be_enabled()
+    entry.click('#show-pass')
+    expect(entry.locator('#f-password')).to_have_attribute('type', 'text')
+    entry.click('#tab-register')
+    expect(entry.locator('#f-password')).to_have_attribute('type', 'password')
+    expect(entry.locator('#tab-register')).to_have_attribute('aria-pressed', 'true')
+    expect(entry.locator('#f-password2')).to_be_enabled()
+    assert entry.evaluate('document.body.scrollWidth <= innerWidth')
+    entry.fill('#f-password2', 'short')
+    entry.click('#tab-login')
+    expect(entry.locator('#f-password2')).to_be_disabled()
+    expect(entry.locator('#f-password2')).to_have_value('')
+    with entry.expect_file_chooser() as picker:
+        entry.click('#import-backup')
+    assert picker.value.element.get_attribute('id') == 'f-import'
+    entry.close()
+
     def register(name, width):
         context = browser.new_context(viewport={'width': width, 'height': 760}, service_workers='allow')
         page = context.new_page()
@@ -123,7 +143,22 @@ def run(browser, url, data):
 
     expect.set_options(timeout=10000)
     a, b, c = register('alice', 1150), register('bob', 390), register('carol', 1024)
+    a.click('#start-chat')
+    expect(a.locator('#contact-filter')).to_be_focused()
     contact(a, 'bob')
+    a.fill('#send-text', 'hello ----- world')
+    a.locator('#send-text').evaluate('el => el.setSelectionRange(6, 11)')
+    a.click('#emoji-toggle')
+    a.locator('#emoji-panel').get_by_text('🚀', exact=True).click()
+    expect(a.locator('#send-text')).to_have_value('hello 🚀 world')
+    expect(a.locator('#emoji-panel')).to_be_hidden()
+    a.click('#emoji-toggle')
+    a.keyboard.press('Escape')
+    expect(a.locator('#emoji-toggle')).to_be_focused()
+    contact(a, 'carol')
+    expect(a.locator('#send-text')).to_have_value('')
+    contact(a, 'bob')
+    expect(a.locator('#send-text')).to_have_value('hello 🚀 world')
     a.fill('#send-text', 'private draft')
     contact(a, 'carol')
     expect(a.locator('#send-text')).to_have_value('')
@@ -135,8 +170,12 @@ def run(browser, url, data):
     expect(b.locator('.bubble')).to_have_text('private text')
     b.set_viewport_size({'width':320, 'height':580})
     assert b.evaluate('document.body.scrollWidth <= innerWidth')
-    for control in ['#peer-name','#verify','#find','#conversation-settings','#send-btn']:
+    for control in ['#peer-name','#verify','#find','#conversation-settings','#emoji-toggle','#send-btn']:
         expect(b.locator(control)).to_be_in_viewport()
+    b.click('#emoji-toggle')
+    expect(b.locator('#emoji-panel')).to_be_in_viewport()
+    b.click('#send-text')
+    expect(b.locator('#emoji-panel')).to_be_hidden()
     b.set_viewport_size({'width':390, 'height':760})
     expect(a.locator('[data-sent]')).to_have_text('已读')
     a.click('#verify')

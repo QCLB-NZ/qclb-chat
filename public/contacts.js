@@ -1,3 +1,5 @@
+import { portrait } from './chat-ui.js';
+
 const $ = id => document.getElementById(id);
 const timeOfDay = new Intl.DateTimeFormat('zh-CN', { hour:'2-digit', minute:'2-digit', hourCycle:'h23' });
 const shortDate = new Intl.DateTimeFormat('zh-CN', { month:'numeric', day:'numeric' });
@@ -22,10 +24,7 @@ function contact(row) {
   li.tabIndex = 0;
   li.setAttribute('role', 'button');
   li.dataset.thread = row.name;
-  li.dataset.initial = Array.from(row.title.trim())[0]?.toUpperCase() || '?';
-  let tint = 0;
-  for (const c of row.name) tint = (tint * 31 + c.codePointAt(0)) % 5;
-  li.dataset.tint = row.group ? 'group' : String(tint);
+  portrait(li, row.name, row.title, row.group);
   if (row.active) li.setAttribute('aria-current', 'true');
 
   const text = span((row.group ? '群 · ' : '') + row.title, 'name');
@@ -103,15 +102,17 @@ export function initContacts({ open, rows, showList }) {
     else return;
     e.preventDefault();
   };
+  function focusSearch() {
+    select('all');
+    search.focus();
+    search.select();
+  }
+  $('start-chat').onclick = focusSearch;
   window.addEventListener('keydown', e => {
     if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || e.isComposing || e.key.toLowerCase() !== 'k' ||
         $('chat-view').classList.contains('hidden') || document.querySelector('dialog[open]')) return;
     e.preventDefault();
-    showList(() => {
-      select('all');
-      search.focus();
-      search.select();
-    });
+    showList(focusSearch);
   });
   return { draw, reset:() => { search.value = ''; select('all'); } };
 }
