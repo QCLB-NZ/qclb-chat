@@ -72,6 +72,7 @@ jobs:
           adb install -r android/app/build/outputs/apk/debug/app-debug.apk
           adb install -r android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
           adb shell pm grant com.qclb.chat.debug android.permission.RECORD_AUDIO
+          adb shell pm grant com.qclb.chat.debug android.permission.POST_NOTIFICATIONS
           report="$RUNNER_TEMP/smoke.log"
           timeout 150 adb shell am instrument -w com.qclb.chat.debug.test/com.qclb.chat.WebViewSmoke | tr -d '\r' | tee "$report"
           if ! grep -Fxq 'INSTRUMENTATION_RESULT: qclb=OK' "$report"; then

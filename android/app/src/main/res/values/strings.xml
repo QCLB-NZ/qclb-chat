@@ -1,5 +1,11 @@
 <resources>
     <string name="app_name">QCLB 加密聊天</string>
+    <string name="alert_running">后台提醒已开启</string>
+    <string name="alert_retry">网络中断，正在重新连接</string>
+    <string name="alert_stop">停止提醒</string>
+    <string name="alert_channel">加密聊天动态</string>
+    <string name="alert_status">后台连接状态</string>
+    <string name="alert_new">有新的加密动态</string>
     <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:statusBarColor">#FFFFFF</item>
