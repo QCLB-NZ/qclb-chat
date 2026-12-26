@@ -30,7 +30,7 @@ GitHub 公开的 v0.2.0 和 v0.3.0 调试包使用相同包名 `com.qclb.chat.de
 3. 下载后先比对发布页的文件 SHA-256。以下工具额外检查 Android 签名、包名、版本号与最低系统版本。文件摘要和签名证书指纹的含义不同。
 
 ```sh
-python3 android/apk_info.py QCLB-Chat-v0.3.0-android-debug.apk --kind debug --previous QCLB-Chat-v0.2.0-android-debug.apk
+python3 android/apk_info.py QCLB-Chat-v0.3.1-android-debug.apk --kind debug --previous QCLB-Chat-v0.3.0-android-debug.apk
 ```
 
 使用 Android SDK Build Tools 35.0.0，设置 `ANDROID_HOME` 或 `ANDROID_SDK_ROOT`，无需连接设备。可用 `--certificate` 传入从独立可信渠道取得的 64 位十六进制证书 SHA-256。没有指定 `--previous` 时只校验当前包。退出码 0 表示所选检查通过，1 表示工具运行或验签、识别失败，2 表示无法确认常规升级。上述两个公开调试包预期返回 2。
