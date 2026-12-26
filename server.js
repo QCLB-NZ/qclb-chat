@@ -3,6 +3,7 @@
 // 服务器职责：账号认证、公钥目录、密文存储与转发（长轮询）、离线缓存。
 // 服务器永远拿不到：消息明文、用户私钥、用户原始口令（客户端只发送 PBKDF2 派生出的认证值）。
 
+import { parentPort, workerData } from 'node:worker_threads';
 import { isDeepStrictEqual } from 'node:util';
 import http from 'node:http';
 import fs from 'node:fs';
@@ -24,6 +25,7 @@ const CFG = {
   sessionTtlMs: Number(process.env.QCLB_SESSION_DAYS || 7) * 86400_000,
   maxBody: 128 * 1024,
   maxCiphertextB64: 48 * 1024,
+  recallWindowMs: 2 * 60_000,
   longPollMaxSec: 30,
 };
 
@@ -32,7 +34,7 @@ const DB_FILE = path.join(CFG.dataDir, 'db.json');
 fs.mkdirSync(CFG.dataDir, { recursive: true });
 
 /** @type {{users:Object<string,any>, sessions:Object<string,any>, messages:any[], nextId:number}} */
-let db = { groups: {}, reads: {}, users: {}, sessions: {}, messages: [], nextId: 1 };
+let db = { invitations: {}, groups: {}, reads: {}, users: {}, sessions: {}, messages: [], nextId: 1 };
 if (fs.existsSync(DB_FILE)) {
   db = { ...db, ...JSON.parse(fs.readFileSync(DB_FILE, 'utf8')) };
 }
@@ -117,12 +119,12 @@ setInterval(() => {
 
 // ---------------- HTTP 基础 ----------------
 const SEC_HEADERS = {
-  'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src blob:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
   'X-Frame-Options': 'DENY',
   'Cross-Origin-Opener-Policy': 'same-origin',
-  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+  'Permissions-Policy': 'camera=(), microphone=(self), geolocation=()',
 };
 
 class HttpError extends Error {
@@ -145,12 +147,17 @@ function readJson(req) {
     let size = 0; const chunks = [];
     req.on('data', (c) => {
       size += c.length;
-      if (size > CFG.maxBody) { reject(new HttpError(413, '请求体过大')); req.destroy(); return; }
+      if (size > CFG.maxBody) { reject(new HttpError(413, '请求体过大')); return; }
       chunks.push(c);
     });
     req.on('end', () => {
       if (!chunks.length) return resolve({});
-      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+      try {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (!body || typeof body !== 'object' || Array.isArray(body))
+          return reject(new HttpError(400, '请求需要 JSON 对象'));
+        resolve(body);
+      }
       catch { reject(new HttpError(400, 'JSON 格式错误')); }
     });
     req.on('error', reject);
@@ -162,7 +169,7 @@ function authUser(req) {
   if (!m) throw new HttpError(401, '未登录');
   const key = sha256hex(m[1]); // 数据库里只存 token 的哈希
   const s = db.sessions[key];
-  if (!s || s.exp < Date.now() || !db.users[s.u]) {
+  if (!s || s.exp <= Date.now() || !validUser(s.u)) {
     if (s) { delete db.sessions[key]; save(); }
     throw new HttpError(401, '登录已过期');
   }
@@ -175,13 +182,22 @@ const publicUser = (u) => ({ username: u.username, pubKey: u.pubKey, keyUpdatedA
 /** @type {Set<{u:string, since:number, res:any, timer:any}>} */
 const waiters = new Set();
 
-function messagesFor(username, since, modern, limit = 200) {
+// Messages are ordered by id, including recall events. Keep sparse inboxes cheap to resume.
+function firstMessageAfter(since) {
+  let lo = 0, hi = db.messages.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (db.messages[mid].id <= since) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function messagesFor(username, since, modern, recalls, limit = 200) {
   const out = [];
-  // messages 按 id 递增，从尾部往前找到 since 之后的部分
-  let i = db.messages.length - 1;
-  while (i >= 0 && db.messages[i].id > since) i--;
-  for (let j = i + 1; j < db.messages.length && out.length < limit; j++) {
+  for (let j = firstMessageAfter(since); j < db.messages.length && out.length < limit; j++) {
     const m = db.messages[j];
+    if (m.recalledId && !recalls) continue;
     if ((modern || !m.group) && includesUser(m, username)) out.push(forUser(m, username));
   }
   return out;
@@ -189,16 +205,20 @@ function messagesFor(username, since, modern, limit = 200) {
 
 function answer(w, force) {
   const sync = w.rev !== null && w.rev !== revision(w.u);
-  const messages = messagesFor(w.u, w.since, w.rev !== null);
+  const messages = messagesFor(w.u, w.since, w.rev !== null, w.recalls);
   if (!force && !sync && !messages.length) return false;
   clearTimeout(w.timer);
   waiters.delete(w);
   try { authUser(w.req); } catch { send(w.res, 401, { error: '登录已过期' }); return true; }
-  send(w.res, 200, { messages, ...(sync ? syncFor(w.u) : {}) });
+  send(w.res, 200, { messages, ...(sync ? syncFor(w.u) : {}),
+    ...(w.recalls ? { serverTime: Date.now(), recallWindowMs: CFG.recallWindowMs } : {}) });
   return true;
 }
 function notify(usernames) {
   const recipients = new Set(usernames);
+  for (const lease of alertLeases.values()) {
+    if (lease.poll && recipients.has(lease.username)) sendAlerts(lease, false);
+  }
   for (const w of waiters) if (recipients.has(w.u)) answer(w, false);
 }
 function directoryChanged() {
@@ -218,6 +238,9 @@ const includesUser = (m, u) => m.group
 const forUser = (m, u) => {
   if (!m.group) return m;
   const { boxes, ...rest } = m;
+  if (m.recalledId) return rest;
+  if (m.leaves) rest.leaves = m.leaves.map(({ boxes, ...event }) =>
+    ({ ...event, box:boxes.find(b => b.to === u) }));
   if (m.id && m.from === u) rest.recipients = participants(m);
   return { ...rest, box: boxes.find(b => b.to === u) };
 };
@@ -232,7 +255,7 @@ function syncFor(u) {
       if (pair.includes(u)) reads[pair.find(n => n !== u)] = positions;
     }
   }
-  return { revision: revision(u), directory, groups, reads };
+  return { revision: revision(u), directory, groups, reads, invitations:pendingInvites(u) };
 }
 function changed(users) {
   for (const u of users) revisions.set(u, (revisions.get(u) || 0) + 1);
@@ -264,20 +287,100 @@ function groupCipher(body, members) {
 function groupId(id) {
   return typeof id === 'string' && /^g:[a-f0-9-]{36}$/.test(id);
 }
+// Admins are appointed in an owner-authored group profile. Muting is a
+// separate server-side posting rule and never changes message recipients.
+function groupPolicy(old, owner, members, admins) {
+  if (!Array.isArray(admins) || admins.length >= members.length ||
+      admins.some((name,i) => !members.includes(name) || name === owner || (i && name <= admins[i-1])))
+    throw new HttpError(400, '管理员须是不同的普通群成员，并按账号排序');
+  const muted = (old?.muted || []).filter(name => members.includes(name) && !admins.includes(name));
+  return { admins, muted, moderationVersion:old?.moderationVersion || 0 };
+}
+
 const filePattern = /^[a-f0-9-]{36}$/;
 const fileDir = path.join(CFG.dataDir, 'attachments');
 fs.mkdirSync(fileDir, { recursive: true });
 const uploads = new Map();
 const uploadTTL = 3600_000;
 const fileLimit = 8 * 1024 * 1024 + 16;
+const chunkSize = 512 * 1024;
 const filePath = id => path.join(fileDir, id);
+function uploadError(code, message) {
+  return Object.assign(new HttpError(409, message), { code });
+}
+function checkUpload(username, size) {
+  if (!Number.isSafeInteger(size) || size < 16 || size > fileLimit)
+    throw new HttpError(413, '附件最大 8 MiB');
+  if (limited('files:' + username, 30, uploadTTL)) throw new HttpError(429, '上传过于频繁');
+}
+const progress = (id, u) => ({ id, offset:u.offset, size:u.size, chunkSize, busy:!!u.busy });
+function activeUpload(req, url) {
+  const { username } = authUser(req);
+  const id = url.searchParams.get('id'), u = uploads.get(id);
+  if (!u?.clientId || u.username !== username || Date.now() - u.at >= uploadTTL)
+    throw uploadError('UPLOAD_EXPIRED', '附件不可用，请重新上传');
+  if (u.busy) throw uploadError('UPLOAD_BUSY', '附件正在写入');
+  return { id, u };
+}
 const attachmentRoutes = {
+  // A repeated start after a lost response returns the committed byte offset.
+  // The client keeps the original ciphertext for this clientId across retries.
+  'POST /api/files/upload': async req => {
+    const { clientId, size } = await readJson(req);
+    const { username } = authUser(req);
+    if (typeof clientId !== 'string' || !filePattern.test(clientId)) throw new HttpError(400, '消息编号无效');
+    for (const [id, u] of uploads) {
+      if (u.clientId !== clientId || u.username !== username || Date.now() - u.at >= uploadTTL) continue;
+      if (!fs.existsSync(filePath(id))) { uploads.delete(id); continue; }
+      if (size !== u.size) throw new HttpError(409, '附件大小已变化');
+      return progress(id, u);
+    }
+    checkUpload(username, size);
+    const id = crypto.randomUUID();
+    fs.writeFileSync(filePath(id), '', { flag:'wx' });
+    const u = { username, clientId, size, offset:0, at:Date.now() };
+    uploads.set(id, u);
+    return progress(id, u);
+  },
+  'PUT /api/files/upload': async (req, res, url) => {
+    const { id, u } = activeUpload(req, url);
+    if (url.searchParams.get('offset') !== String(u.offset) || u.offset === u.size)
+      throw uploadError('UPLOAD_OFFSET', '请重新确认上传进度');
+    const length = Math.min(chunkSize, u.size - u.offset);
+    if (Number(req.headers['content-length']) !== length) throw new HttpError(400, '分片大小不正确');
+    u.busy = true;
+    try {
+      const handle = await fs.promises.open(filePath(id), 'r+');
+      let written = 0;
+      try {
+        for await (const part of req) {
+          if (written + part.length > length) throw new HttpError(400, '分片过长');
+          let pos = 0;
+          while (pos < part.length) {
+            const { bytesWritten } = await handle.write(part, pos, part.length - pos, u.offset + written);
+            if (!bytesWritten) throw new HttpError(500, '附件写入失败');
+            pos += bytesWritten;
+            written += bytesWritten;
+          }
+        }
+      } finally { await handle.close(); }
+      // A partial or interrupted write is overwritten from the last committed offset.
+      if (written !== length) throw new HttpError(400, '分片不完整');
+      authUser(req);
+      u.offset += written;
+    } finally { u.busy = false; }
+    return progress(id, u);
+  },
+  'DELETE /api/files/upload': async (req, res, url) => {
+    const { id } = activeUpload(req, url);
+    fs.rmSync(filePath(id), { force:true });
+    uploads.delete(id);
+    return { ok:true };
+  },
   'POST /api/files': async (req) => {
     const { username } = authUser(req);
     const length = Number(req.headers['content-length']);
-    if (!Number.isInteger(length) || length < 16 || length > fileLimit)
-      throw new HttpError(413, '附件最大 8 MiB');
-    if (limited('files:' + username, 30, 3600_000)) throw new HttpError(429, '上传过于频繁');
+    checkUpload(username, length);
     const id = crypto.randomUUID();
     const handle = await fs.promises.open(filePath(id), 'wx');
     let complete = false;
@@ -301,11 +404,332 @@ const attachmentRoutes = {
     fs.createReadStream(filePath(m.file)).on('error', () => res.destroy()).pipe(res);
   },
 };
+// One-use transfer of an encrypted identity between authenticated sessions.
+// Never persist requests, QR secrets or backup contents in db.json.
+const deviceLinks = new Map();
+const linkLifetime = 3 * 60 * 1000;
+function removeLink(id) {
+  const entry = deviceLinks.get(id);
+  if (entry) {
+    clearTimeout(entry.timer);
+    deviceLinks.delete(id);
+  }
+}
+function activeLink(id) {
+  const entry = deviceLinks.get(id);
+  if (!entry) return;
+  const session = db.sessions[entry.owner];
+  if (!session || session.exp <= Date.now() || entry.expiresAt <= Date.now()) {
+    removeLink(id);
+    return;
+  }
+  return entry;
+}
+
+const linkRoutes = {
+  'POST /api/links': async req => {
+    authUser(req);
+    const { id, iv, ct, publicKey } = await readJson(req);
+    const { username, sessionKey } = authUser(req);
+    if (typeof id !== 'string' || !filePattern.test(id) || !isB64(iv, 12) ||
+        !isB64(ct) || ct.length > 96 * 1024 || b64len(ct) < 16)
+      throw new HttpError(400, '设备关联请求无效或过大');
+    checkKeys({ [username]:publicKey }, [username]);
+    if (limited('link:' + username, 10, 600000))
+      throw new HttpError(429, '创建过于频繁，请稍后再试');
+    if (activeLink(id)) throw new HttpError(409, '请重新生成关联码');
+    // At most one pending transfer per account and a bounded global backlog.
+    for (const [key, item] of deviceLinks) if (item.username === username) removeLink(key);
+    if (deviceLinks.size >= 128) throw new HttpError(503, '设备关联繁忙，请稍后再试');
+    const ttl = Math.min(linkLifetime, db.sessions[sessionKey].exp - Date.now());
+    if (ttl <= 0) throw new HttpError(401, '登录已过期');
+    const expiresAt = Date.now() + ttl;
+    const timer = setTimeout(() => removeLink(id), ttl).unref();
+    deviceLinks.set(id, { username, owner:sessionKey, expiresAt, iv, ct, timer });
+    return { ttl };
+  },
+  'POST /api/links/status': async req => {
+    const { id } = await readJson(req);
+    const { sessionKey } = authUser(req);
+    const entry = activeLink(id);
+    return { active:entry?.owner === sessionKey };
+  },
+  'POST /api/links/cancel': async req => {
+    const { id } = await readJson(req);
+    const { sessionKey } = authUser(req);
+    if (activeLink(id)?.owner === sessionKey) removeLink(id);
+    return { ok:true };
+  },
+  'POST /api/links/receive': async req => {
+    const { id } = await readJson(req);
+    const { username, sessionKey } = authUser(req);
+    const entry = activeLink(id);
+    if (!entry || entry.username !== username || entry.owner === sessionKey)
+      throw new HttpError(404, '关联码已使用或失效，请在原设备重新生成');
+    // No await between lookup and deletion: simultaneous claims cannot both win.
+    removeLink(id);
+    return { iv:entry.iv, ct:entry.ct };
+  },
+};
+
+// Session handles are stable across restarts, but are neither bearer tokens nor
+// the hashes used for authentication. Legacy records do not need a migration.
+const sessionHandle = key => sha256hex('qclb/session/v1|' + key).slice(0, 32);
+function deviceName(req) {
+  const ua = req.headers['user-agent'] || '';
+  const platform = /Android/.test(ua) ? 'Android' : /iPhone|iPad|iPod/.test(ua) ? 'iOS' :
+    /Windows/.test(ua) ? 'Windows' : /Macintosh/.test(ua) ? 'macOS' : /Linux/.test(ua) ? 'Linux' : '';
+  const browser = /Edg[A-Za-z]*\//.test(ua) ? 'Edge' : /Firefox|FxiOS/.test(ua) ? 'Firefox' :
+    /Chrome|CriOS/.test(ua) ? 'Chrome' : /Safari/.test(ua) ? 'Safari' : '';
+  return [platform, browser].filter(Boolean).join(' · ') || '其他客户端';
+}
+
+function reauthenticate(me, auth, status = 403) {
+  const u = db.users[me.username];
+  const key = 'reauth:' + me.sessionKey;
+  if (limited(key, 8, 600000)) throw new HttpError(429, '尝试次数过多，请稍后再试');
+  if (!isB64(auth, 32) || !crypto.timingSafeEqual(
+    Buffer.from(hashAuth(auth, u.salt), 'base64'), Buffer.from(u.hash, 'base64')))
+    throw new HttpError(status, '口令验证失败');
+  resetLimit(key);
+}
+
+function endSessions(keys, next = db) {
+  const sessions = { ...db.sessions };
+  for (const key of keys) delete sessions[key];
+  saveNow({ ...next, sessions });
+  for (const [id, item] of deviceLinks) if (keys.has(item.owner)) removeLink(id);
+  for (const key of keys) closeAlert(alertSessions.get(key));
+  for (const w of waiters) if (keys.has(w.sessionKey)) answer(w, true);
+}
+
+// Native notifications use a narrow, short-lived capability. The Android service
+// receives neither a login token nor the key the page uses to label muted chats.
+const alertLeases = new Map();
+const alertSessions = new Map();
+
+function closeAlert(lease) {
+  if (!lease || !alertLeases.delete(lease.key)) return;
+  alertSessions.delete(lease.sessionKey);
+  clearTimeout(lease.timer);
+  lease.tagKey.fill(0);
+  if (lease.poll) {
+    clearTimeout(lease.poll.timer);
+    send(lease.poll.res, 401, { error:'提醒授权已失效' });
+    lease.poll = null;
+  }
+}
+function liveAlert(lease) {
+  const session = lease && db.sessions[lease.sessionKey];
+  if (session && session.u === lease.username && session.exp > Date.now() &&
+      lease.expiresAt > Date.now() && alertLeases.get(lease.key) === lease) return true;
+  closeAlert(lease);
+  return false;
+}
+function authorizeAlert(req) {
+  const match = /^Bearer a1\.([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization || '');
+  const lease = match && alertLeases.get(sha256hex(match[1]));
+  if (!liveAlert(lease)) throw new HttpError(401, '提醒授权已失效');
+  return lease;
+}
+function sendAlerts(lease, force) {
+  const poll = lease.poll;
+  if (!poll || !liveAlert(lease)) return;
+  const events = [];
+  const user = lease.username;
+  const after = Math.max(poll.since, lease.floor);
+  for (let i = firstMessageAfter(after); i < db.messages.length && events.length < 100; i++) {
+    const m = db.messages[i];
+    if (m.from === user || m.recalledId || !includesUser(m, user)) continue;
+    const thread = m.group || [m.from, user].sort().join(':');
+    if ((db.reads[thread]?.[user] || 0) >= m.id) continue;
+    const tag = crypto.createHmac('sha256', lease.tagKey).update(m.group || m.from).digest('base64url');
+    events.push({ id:m.id, tag });
+  }
+  if (!force && !events.length) return;
+  clearTimeout(poll.timer);
+  lease.poll = null;
+  send(poll.res, 200, { events });
+}
+const alertRoutes = {
+  'POST /api/alerts': async req => {
+    const { username, sessionKey } = authUser(req);
+    if (limited('alerts:' + sessionKey, 12, 60_000)) throw new HttpError(429, '请稍后再开启提醒');
+    const ticket = crypto.randomBytes(32).toString('base64url');
+    const expiresAt = Math.min(db.sessions[sessionKey].exp, Date.now() + 6 * 3600_000);
+    const lease = { key:sha256hex(ticket), tagKey:crypto.randomBytes(32), sessionKey, username,
+      expiresAt, floor:db.nextId - 1, poll:null };
+    closeAlert(alertSessions.get(sessionKey));
+    lease.timer = setTimeout(() => closeAlert(lease), expiresAt - Date.now()).unref();
+    alertLeases.set(lease.key, lease);
+    alertSessions.set(sessionKey, lease);
+    return { ticket:'a1.' + ticket, tagKey:lease.tagKey.toString('base64'), expiresAt };
+  },
+  'GET /api/alerts': async (req, res, url) => {
+    const lease = authorizeAlert(req);
+    const since = Number(url.searchParams.get('since') || 0);
+    const wait = Number(url.searchParams.get('wait') || 0);
+    if (!Number.isSafeInteger(since) || since < 0 || !Number.isInteger(wait) || wait < 0 || wait > CFG.longPollMaxSec)
+      throw new HttpError(400, '提醒游标或等待时间错误');
+    if (lease.poll) throw new HttpError(409, '当前提醒仍在等待');
+    if (limited('alert-poll:' + lease.sessionKey, 240, 60_000)) throw new HttpError(429, '请稍后重试');
+    const poll = lease.poll = { since, res };
+    sendAlerts(lease, !wait);
+    if (lease.poll !== poll) return;
+    poll.timer = setTimeout(() => sendAlerts(lease, true), wait * 1000);
+    res.on('close', () => {
+      clearTimeout(poll.timer);
+      if (lease.poll === poll) lease.poll = null;
+    });
+  },
+  'DELETE /api/alerts': async req => {
+    closeAlert(authorizeAlert(req));
+    return { ok:true };
+  },
+};
+
+// One proposal per group. The owner pre-encrypts the next roster, but it
+// grants no access until the named recipient accepts the same proposal.
+const inviteTtl = 24 * 3600_000;
+function pendingInvites(user) {
+  const result = [];
+  const now = Date.now();
+  for (const { group, id, from, to, version, note, expiresAt } of Object.values(db.invitations)) {
+    if (expiresAt <= now || (user !== from && user !== to)) continue;
+    result.push({ group, id, from, to, version, expiresAt, ...(user === to ? { note } : {}) });
+  }
+  return result;
+}
+function expireInvites() {
+  const invitations = { ...db.invitations };
+  const users = new Set();
+  for (const entry of Object.values(invitations)) {
+    if (entry.expiresAt > Date.now()) continue;
+    delete invitations[entry.group];
+    users.add(entry.from);
+    users.add(entry.to);
+  }
+  if (users.size) {
+    saveNow({ ...db, invitations });
+    changed(users);
+  }
+}
+function publishGroup(updated) {
+  const { group, members } = updated;
+  const positions = { ...db.reads[group] };
+  for (const name of Object.keys(positions)) if (!members.includes(name)) delete positions[name];
+  const reads = { ...db.reads };
+  if (Object.keys(positions).length) reads[group] = positions;
+  else delete reads[group];
+  const recipients = new Set([...members, ...(db.groups[group]?.members || [])]);
+  const invitations = { ...db.invitations };
+  if (invitations[group]) {
+    recipients.add(invitations[group].to);
+    delete invitations[group];
+  }
+  saveNow({ ...db, groups:{ ...db.groups, [group]:updated }, invitations, reads });
+  changed(recipients);
+}
+
+const inviteRoutes = {
+  'POST /api/groups/invites': async req => {
+    const body = await readJson(req);
+    const { username:from } = authUser(req);
+    const { id, group, to, version } = body;
+    const old = groupId(group) && db.groups[group];
+    if (!old || !old.members.includes(from)) throw new HttpError(404, '群聊不存在');
+    if (old.from !== from) throw new HttpError(403, '仅群主可以邀请成员');
+    if (typeof id !== 'string' || !filePattern.test(id) || !validUser(to) || old.members.includes(to))
+      throw new HttpError(400, '邀请对象或编号无效');
+    if (old.members.length >= 24) throw new HttpError(409, '群成员已达上限');
+    if (version !== old.version + 1) throw new HttpError(409, '群资料已更新，请重新打开');
+    const members = [...old.members, to].sort();
+    const sealed = groupCipher(body, members);
+    const note = ciphertext(body.note || {});
+    if (note.ct.length > 4096) throw new HttpError(400, '邀请内容过长');
+    const now = Date.now();
+    const active = db.invitations[group];
+    if (active?.expiresAt > now) {
+      if (active.id === id && active.to === to && isDeepStrictEqual(active.note, note) &&
+          isDeepStrictEqual(active.sealed, sealed)) return { id, expiresAt:active.expiresAt };
+      throw new HttpError(409, '本群已有待处理邀请，请先撤销或等待对方处理');
+    }
+    const entries = Object.values(db.invitations).filter(i => i.expiresAt > now);
+    if (entries.length >= 256 || entries.filter(i => i.to === to || i.from === from).length >= 24 ||
+        limited('invite:' + from, 20, 60000)) throw new HttpError(429, '邀请过多，请稍后重试');
+    const keys = Object.fromEntries(members.map(name => [name, body.keys[name]]));
+    const expiresAt = now + inviteTtl;
+    const entry = { group, id, from, to, version, expiresAt, note, sealed, keys };
+    saveNow({ ...db, invitations:{ ...db.invitations, [group]:entry } });
+    changed(new Set([from, to, ...(active ? [active.to] : [])]));
+    return { id, expiresAt };
+  },
+
+  'POST /api/groups/invites/resolve': async req => {
+    const { group, id, action } = await readJson(req);
+    const { username } = authUser(req);
+    const entry = groupId(group) && db.invitations[group];
+    if (!entry || entry.id !== id || entry.expiresAt <= Date.now() ||
+        (username !== entry.from && username !== entry.to)) throw new HttpError(404, '群邀请已过期或不存在');
+    if (!['accept','decline','cancel'].includes(action)) throw new HttpError(400, '未知邀请操作');
+    if (username !== (action === 'cancel' ? entry.from : entry.to))
+      throw new HttpError(403, '不能代替对方处理邀请');
+    if (action !== 'accept') {
+      const invitations = { ...db.invitations };
+      delete invitations[group];
+      saveNow({ ...db, invitations });
+      changed([entry.from, entry.to]);
+      return { ok:true };
+    }
+    const old = db.groups[group];
+    const { from, to, version } = entry;
+    if (!old || old.from !== from || old.version + 1 !== version || old.members.includes(to) || old.members.length >= 24)
+      throw new HttpError(409, '群资料已更新，请重新邀请');
+    const members = [...old.members, to].sort();
+    checkKeys(entry.keys, members);
+    const joined = Object.fromEntries(members.map(name => [name, name === to ? version : old.joined?.[name] ?? 1]));
+    const policy = groupPolicy(old, from, members, old.admins || []);
+    publishGroup({ group, members, joined, version, from, ...policy, ...entry.sealed });
+    return { ok:true, group, version };
+  },
+};
+
+const sessionRoutes = {
+  'GET /api/sessions': async req => {
+    const me = authUser(req);
+    const now = Date.now();
+    const sessions = [];
+    for (const [key, s] of Object.entries(db.sessions)) {
+      if (s.u !== me.username || s.exp <= now) continue;
+      sessions.push({ id: sessionHandle(key), current: key === me.sessionKey,
+        device: s.device || '旧版客户端', createdAt: s.createdAt || null, expiresAt: s.exp });
+    }
+    sessions.sort((a,b) => Number(b.current) - Number(a.current) || b.expiresAt - a.expiresAt);
+    return { sessions };
+  },
+  'POST /api/sessions/revoke': async req => {
+    authUser(req);
+    const { id, others, auth } = await readJson(req);
+    const me = authUser(req);
+    const one = typeof id === 'string' && /^[a-f0-9]{32}$/.test(id) && others === undefined;
+    if (!one && !(others === true && id === undefined)) throw new HttpError(400, '请选择要退出的其他会话');
+    reauthenticate(me, auth);
+    const keys = new Set();
+    for (const [key, s] of Object.entries(db.sessions)) {
+      if (key === me.sessionKey || s.u !== me.username) continue;
+      if (others || id === sessionHandle(key)) keys.add(key);
+    }
+    if (one && !keys.size) throw new HttpError(404, '该会话不存在或已退出');
+    if (keys.size) endSessions(keys);
+    return { revoked: keys.size };
+  },
+};
+
 // ---------------- 路由 ----------------
 const routes = {
   'GET /api/health': async () => ({ ok: true, time: Date.now() }),
 
-  'GET /api/config': async () => ({ inviteRequired: !!CFG.invite, retentionDays: CFG.retentionDays }),
+  'GET /api/config': async () => ({ inviteRequired: !!CFG.invite, retentionDays: CFG.retentionDays, chunkSize, groupLeave:true, groupModeration:true, groupInvites:true }),
 
   'POST /api/register': async (req) => {
     const ip = clientIp(req);
@@ -317,11 +741,12 @@ const routes = {
     if (!isB64(auth, 32)) throw new HttpError(400, 'auth 格式错误');
     const pk = normalizePubJwk(pubKey);
     if (!pk) throw new HttpError(400, '公钥格式错误（需要 P-256 JWK 公钥）');
-    if (db.users[username]) throw new HttpError(409, '用户名已被占用');
+    if (Object.hasOwn(db.users, username)) throw new HttpError(409, '用户名已被占用');
     const salt = crypto.randomBytes(16).toString('base64');
     const now = Date.now();
-    db.users[username] = { username, salt, hash: hashAuth(auth, salt), pubKey: pk, createdAt: now, keyUpdatedAt: now };
-    save(); directoryChanged();
+    const user = { username, salt, hash: hashAuth(auth, salt), pubKey: pk, createdAt: now, keyUpdatedAt: now };
+    saveNow({ ...db, users: { ...db.users, [username]: user } });
+    directoryChanged();
     return { ok: true, user: publicUser(db.users[username]) };
   },
 
@@ -332,7 +757,7 @@ const routes = {
     const lk = 'login:' + ip + ':' + username;
     if (limited('loginip:' + ip, 30, 600_000) || limited(lk, 8, 600_000))
       throw new HttpError(429, '尝试次数过多，请 10 分钟后再试');
-    const u = db.users[username];
+    const u = validUser(username) && db.users[username];
     // 用户不存在时也做一次 scrypt，避免通过耗时判断用户是否存在
     const salt = u ? u.salt : 'AAAAAAAAAAAAAAAAAAAAAA==';
     const h = Buffer.from(hashAuth(auth, salt), 'base64');
@@ -340,15 +765,15 @@ const routes = {
     if (!ok) throw new HttpError(401, '用户名或口令错误');
     resetLimit(lk);
     const token = crypto.randomBytes(32).toString('base64url');
-    db.sessions[sha256hex(token)] = { u: username, exp: Date.now() + CFG.sessionTtlMs, ip };
-    save();
+    const createdAt = Date.now();
+    const session = { u: username, createdAt, exp: createdAt + CFG.sessionTtlMs, device: deviceName(req) };
+    saveNow({ ...db, sessions: { ...db.sessions, [sha256hex(token)]: session } });
     return { token, user: publicUser(u) };
   },
 
   'POST /api/logout': async (req) => {
     const me = authUser(req);
-    delete db.sessions[me.sessionKey]; save();
-    for (const w of waiters) if (w.req.headers.authorization === req.headers.authorization) answer(w, true);
+    endSessions(new Set([me.sessionKey]));
     return { ok: true };
   },
 
@@ -362,19 +787,34 @@ const routes = {
 
   // 替换自己的公钥（换设备/丢失本地密钥时），需要再次提供口令认证值
   'PUT /api/keys': async (req) => {
+    authUser(req);
+    const { auth, pubKey, previous } = await readJson(req);
     const me = authUser(req);
-    const { auth, pubKey } = await readJson(req);
+    reauthenticate(me, auth, 401);
     const u = db.users[me.username];
-    if (!isB64(auth, 32) || !crypto.timingSafeEqual(
-      Buffer.from(hashAuth(auth, u.salt), 'base64'), Buffer.from(u.hash, 'base64')))
-      throw new HttpError(401, '口令验证失败');
     const pk = normalizePubJwk(pubKey);
     if (!pk) throw new HttpError(400, '公钥格式错误');
-    u.pubKey = pk; u.keyUpdatedAt = Date.now();
-    save(); directoryChanged();
-    return { ok: true, user: publicUser(u) };
+    if (previous !== undefined && previous !== u.pubKey.x + '.' + u.pubKey.y)
+      throw new HttpError(409, '密钥已在其他设备更新，请重新登录');
+    if (pk.x === u.pubKey.x && pk.y === u.pubKey.y) return { ok: true, user: publicUser(u) };
+    const updated = { ...u, pubKey: pk, keyUpdatedAt: Date.now() };
+    const removed = new Set(Object.keys(db.sessions).filter(key =>
+      key !== me.sessionKey && db.sessions[key].u === me.username));
+    const invitations = { ...db.invitations };
+    for (const entry of Object.values(invitations)) {
+      if (Object.hasOwn(entry.keys, me.username)) delete invitations[entry.group];
+    }
+    endSessions(removed, { ...db, invitations, users: { ...db.users, [me.username]: updated } });
+    closeAlert(alertSessions.get(me.sessionKey));
+    for (const [id, item] of deviceLinks) if (item.username === me.username) removeLink(id);
+    directoryChanged();
+    return { ok: true, user: publicUser(updated) };
   },
 
+  ...sessionRoutes,
+  ...alertRoutes,
+  ...inviteRoutes,
+  ...linkRoutes,
   ...attachmentRoutes,
 
   // 群主创建 / 更新成员。每次更新必须提交新版本和新的加密群名。
@@ -388,26 +828,68 @@ const routes = {
     const old = db.groups[group];
     if (old && old.from !== username) throw new HttpError(403, '仅群主可以修改成员');
     if (version !== (old?.version || 0) + 1) throw new HttpError(409, '群资料已更新，请重新打开');
+    if (body.admins === undefined && old?.admins?.length)
+      throw new HttpError(409, '请使用支持管理员的客户端编辑此群');
+    const policy = groupPolicy(old, username, members, body.admins === undefined ? [] : body.admins);
     if (limited('groups:' + username, 20, 60000)) throw new HttpError(429, '操作过于频繁');
     // Older databases lack join versions. Their original boxes still gate access.
     const joined = Object.fromEntries(members.map(name => [name,
       old?.members.includes(name) ? old.joined?.[name] ?? 1 : version]));
-    const updated = { group, members, joined, version, from: username, ...groupCipher(body, members) };
-    const positions = { ...db.reads[group] };
-    for (const name of Object.keys(positions)) if (!members.includes(name)) delete positions[name];
-    const reads = { ...db.reads };
-    if (Object.keys(positions).length) reads[group] = positions;
-    else delete reads[group];
-    saveNow({ ...db, groups: { ...db.groups, [group]: updated }, reads });
-    changed(new Set([...members, ...(old?.members || [])]));
+    const updated = { group, members, joined, version, from:username, ...policy, ...groupCipher(body, members) };
+    publishGroup(updated);
     return { group, version };
+  },
+
+  'PUT /api/groups/mute': async req => {
+    const { group, version, moderationVersion, member, muted } = await readJson(req);
+    const { username } = authUser(req);
+    const old = groupId(group) && db.groups[group];
+    if (!old || !old.members.includes(username)) throw new HttpError(404, '群聊不存在');
+    if (old.from !== username && !old.admins?.includes(username))
+      throw new HttpError(403, '仅群主和管理员可以操作');
+    if (version !== old.version || moderationVersion !== (old.moderationVersion || 0))
+      throw new HttpError(409, '群权限已变化，请刷新后重试');
+    if (typeof muted !== 'boolean' || !old.members.includes(member)) throw new HttpError(400, '无效的群成员或操作');
+    if (member === old.from || old.admins?.includes(member))
+      throw new HttpError(403, '只能对普通成员设置禁言');
+    if (limited('mute:' + username, 60, 60000)) throw new HttpError(429, '操作过于频繁');
+    const list = new Set(old.muted);
+    if (muted === list.has(member)) return { moderationVersion };
+    if (muted) list.add(member);
+    else list.delete(member);
+    const updated = { ...old, muted:[...list].sort(), moderationVersion:moderationVersion + 1 };
+    saveNow({ ...db, groups:{ ...db.groups, [group]:updated } });
+    changed(old.members);
+    return { moderationVersion:updated.moderationVersion };
+  },
+
+  'POST /api/groups/leave': async req => {
+    const body = await readJson(req);
+    const { username } = authUser(req);
+    const { group, version } = body;
+    const old = groupId(group) && db.groups[group];
+    if (!old || !old.members.includes(username)) throw new HttpError(404, '群聊不存在');
+    if (old.from === username) throw new HttpError(403, '群主不能直接退群');
+    if (version !== old.version + 1) throw new HttpError(409, '群资料已更新，请重新打开');
+    const members = old.members.filter(name => name !== username);
+    const leave = { from:username, version, ...groupCipher(body, members) };
+    // Only the authenticated user is removed. The original title and each departure
+    // remain independently verifiable until the owner publishes a fresh profile.
+    const withoutUser = boxes => boxes.filter(box => box.to !== username);
+    const leaves = (old.leaves || []).map(entry => ({ ...entry, boxes:withoutUser(entry.boxes) }));
+    leaves.push(leave);
+    const joined = Object.fromEntries(members.map(name => [name, old.joined?.[name] ?? 1]));
+    const policy = groupPolicy(old, old.from, members, (old.admins || []).filter(name => name !== username));
+    const updated = { ...old, version, members, joined, ...policy, boxes:withoutUser(old.boxes), leaves };
+    publishGroup(updated);
+    return { ok:true };
   },
 
   'POST /api/read': async (req) => {
     const { id } = await readJson(req);
     const { username } = authUser(req);
     const m = db.messages.find(x => x.id === id);
-    if (!m || m.from === username || !includesUser(m, username)) throw new HttpError(404, '消息不存在');
+    if (!m || m.recalledId || m.from === username || !includesUser(m, username)) throw new HttpError(404, '消息不存在');
     const thread = m.group || [m.from, m.to].sort().join(':');
     const positions = db.reads[thread] ??= {};
     if (id > (positions[username] || 0)) {
@@ -418,6 +900,32 @@ const routes = {
     return { ok: true };
   },
 
+  'POST /api/messages/recall': async (req) => {
+    const { id, clientId } = await readJson(req);
+    const { username } = authUser(req);
+    const m = db.messages.find(x => (x.recalledId ?? x.id) === id);
+    if (!m || m.from !== username || m.clientId !== clientId || !includesUser(m, username))
+      throw new HttpError(404, '消息不存在或不可撤回');
+    if (m.recalledId) return forUser(m, username);
+    if (Date.now() - m.ts > CFG.recallWindowMs) throw new HttpError(409, '已超过两分钟撤回期限');
+
+    // Keep the original display position, but advance the poll cursor even for clients
+    // that already received the old ciphertext. Never copy keys or file IDs into the event.
+    const event = { id: db.nextId, recalledId: id, from: m.from, ts: m.ts, clientId,
+      ...(m.group ? { group: m.group, version: m.version, boxes: m.boxes.map(({ to }) => ({ to })) } : { to: m.to }) };
+    const messages = db.messages.filter(x => x !== m);
+    messages.push(event);
+    saveNow({ ...db, messages, nextId: db.nextId + 1 });
+    if (m.file && filePattern.test(m.file)) {
+      // An open download can delay physical deletion. The message no longer authorizes
+      // a download and the regular orphan cleanup will retry.
+      try { fs.rmSync(filePath(m.file), { force: true }); }
+      catch (err) { console.error('撤回附件清理失败', err.code); }
+    }
+    notify(participants(event));
+    return forUser(event, username);
+  },
+
   'POST /api/messages': async (req) => {
     const body = await readJson(req);
     const { username: from } = authUser(req);
@@ -426,6 +934,11 @@ const routes = {
       if (typeof clientId !== 'string' || !filePattern.test(clientId)) throw new HttpError(400, '消息编号无效');
       const old = db.messages.find(m => m.from === from && m.clientId === clientId);
       if (old) {
+        if (old.recalledId) {
+          const err = new HttpError(409, '该消息已撤回');
+          err.code = 'MESSAGE_RECALLED';
+          throw err;
+        }
         if (old.ct !== body.ct || old.iv !== body.iv || old.salt !== body.salt ||
             old.to !== to || old.group !== group || old.file !== file ||
             old.version !== version || !isDeepStrictEqual(old.boxes, body.boxes))
@@ -438,7 +951,9 @@ const routes = {
     if (group !== undefined) {
       const g = groupId(group) && db.groups[group];
       if (!g || !g.members.includes(from)) throw new HttpError(403, '不在该群中');
+      if (g.muted?.includes(from)) throw Object.assign(new HttpError(403, '你已被本群禁言'), { code:'GROUP_MUTED' });
       if (!clientId || version !== g.version) throw new HttpError(409, '群成员已更新，请重新发送');
+      if (g.members.length < 2) throw new HttpError(409, '请先添加群成员');
       payload = { group, version, ...groupCipher(body, g.members) };
     } else {
       if (!validUser(to) || to === from) throw new HttpError(404, '收件人不存在');
@@ -448,10 +963,11 @@ const routes = {
     if (file !== undefined) {
       const upload = uploads.get(file);
       if (upload?.username !== from || Date.now() - upload.at >= uploadTTL || !fs.existsSync(filePath(file))) {
-        const err = new HttpError(409, '附件已过期，请重新发送');
-        err.code = 'UPLOAD_EXPIRED';
-        throw err;
+        throw uploadError('UPLOAD_EXPIRED', '附件已过期，请重新发送');
       }
+      if (upload.clientId && (upload.clientId !== clientId || upload.busy || upload.offset !== upload.size ||
+          fs.statSync(filePath(file)).size !== upload.size))
+        throw uploadError('UPLOAD_INCOMPLETE', '请完成当前消息的附件上传');
     }
     const m = { id: db.nextId++, from, ts: Date.now(), ...payload, clientId, file };
     db.messages.push(m);
@@ -462,10 +978,11 @@ const routes = {
   },
 
   'GET /api/messages': async (req, res, url) => {
-    const { username: u } = authUser(req);
+    const { username: u, sessionKey } = authUser(req);
     const since = Math.max(0, Number(url.searchParams.get('since')) || 0);
     const wait = Math.min(CFG.longPollMaxSec, Math.max(0, Number(url.searchParams.get('wait')) || 0));
-    const w = { u, since, req, res, rev: url.searchParams.get('revision') };
+    const w = { u, sessionKey, since, req, res, rev: url.searchParams.get('revision'),
+      recalls: url.searchParams.has('revision') && url.searchParams.get('recalls') === '1' };
     if (answer(w, !wait)) return;
     w.timer = setTimeout(() => answer(w, true), wait * 1000);
     waiters.add(w);
@@ -495,15 +1012,17 @@ function serveStatic(req, res, pathname) {
       'Cache-Control': 'no-cache',
     });
     if (req.method === 'HEAD') return res.end();
-    fs.createReadStream(file).pipe(res);
+    fs.createReadStream(file).on('error', () => res.destroy()).pipe(res);
   });
 }
 
 // ---------------- 服务器 ----------------
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, 'http://x');
-  const handler = routes[req.method + ' ' + url.pathname];
   try {
+    let url;
+    try { url = new URL(req.url, 'http://x'); }
+    catch { throw new HttpError(400, '路径错误'); }
+    const handler = routes[req.method + ' ' + url.pathname];
     if (handler) {
       const out = await handler(req, res, url);
       if (out !== undefined) send(res, 200, out);
@@ -537,7 +1056,7 @@ function housekeeping() {
     db.messages = db.messages.filter((m) => m.ts >= cutoff);
     if (db.messages.length !== before) changed = true;
   }
-  const retained = new Set(db.messages.map(m => m.id));
+  const retained = new Set(db.messages.map(m => m.recalledId ?? m.id));
   for (const [thread, positions] of Object.entries(db.reads)) {
     for (const [name, id] of Object.entries(positions)) {
       if (!retained.has(id) || (thread.startsWith('g:') && !db.groups[thread]?.members.includes(name))) {
@@ -554,7 +1073,7 @@ function housekeeping() {
   }
   const linked = new Set(db.messages.map(m => m.file).filter(Boolean));
   for (const id of fs.readdirSync(fileDir)) {
-    if (!filePattern.test(id) || linked.has(id)) continue;
+    if (!filePattern.test(id) || linked.has(id) || uploads.get(id)?.busy) continue;
     try {
       const at = uploads.get(id)?.at ?? fs.statSync(filePath(id)).mtimeMs;
       if (expired.has(id) || at <= now - uploadTTL) {
@@ -570,10 +1089,24 @@ function runHousekeeping() {
   try { housekeeping(); }
   catch (err) { console.error('定期清理失败', err); }
 }
-runHousekeeping();
-setInterval(runHousekeeping, 3600_000).unref();
+function pruneInvitations() {
+  try { expireInvites(); }
+  catch (err) { console.error('过期群邀请清理失败', err); }
+}
+if (parentPort && workerData?.checkUpgrade) {
+  // Only tools/backup.mjs launches this worker, on its verified scratch copy.
+  expireInvites();
+  housekeeping();
+  saveNow();
+  parentPort.postMessage('checked');
+} else {
+  pruneInvitations();
+  setInterval(pruneInvitations, 60_000).unref();
+  runHousekeeping();
+  setInterval(runHousekeeping, 3600_000).unref();
 
-server.listen(CFG.port, CFG.host, () => {
-  console.log(`[qclb-chat] listening on http://${CFG.host}:${CFG.port}  data=${CFG.dataDir}` +
-    (CFG.invite ? '  (注册需要邀请码)' : ''));
-});
+  server.listen(CFG.port, CFG.host, () => {
+    console.log(`[qclb-chat] listening on http://${CFG.host}:${server.address().port}  data=${CFG.dataDir}` +
+      (CFG.invite ? '  (注册需要邀请码)' : ''));
+  });
+}

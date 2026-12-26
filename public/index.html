@@ -24,13 +24,17 @@
       </div>
       <form id="auth-form" autocomplete="on">
         <label>用户名<input id="f-username" name="username" autocomplete="username" required minlength="3" maxlength="32" pattern="[a-z0-9][a-z0-9_.\-]{2,31}" placeholder="小写字母/数字/._-"></label>
-        <label>口令<input id="f-password" name="password" type="password" autocomplete="current-password" required minlength="8" placeholder="至少 8 位，用于解锁本地私钥"></label>
+        <label>口令<input id="f-password" type="password" autocomplete="current-password" required minlength="8" placeholder="至少 8 位，用于解锁本地私钥"></label>
         <label class="reg-only hidden">确认口令<input id="f-password2" type="password" autocomplete="new-password" minlength="8"></label>
         <label class="reg-only invite-row hidden">邀请码<input id="f-invite" autocomplete="off"></label>
-        <button id="auth-submit" class="primary" type="submit">登录</button>
+        <button id="auth-submit" disabled class="primary" type="submit">登录</button>
+        <button type="button" id="offline-read">离线查看本机缓存</button>
       </form>
       <div class="import-row">
+        <button type="button" id="link-receive">扫码关联已有设备</button>
+        <input type="file" id="link-file" hidden accept="image/*">
         <label class="link">导入密钥备份<input id="f-import" type="file" hidden></label>
+        <button type="button" class="hidden" id="cancel-import">取消导入</button>
         <span id="import-status" class="muted"></span>
       </div>
       <p id="auth-msg" class="msg"></p>
@@ -42,40 +46,83 @@
   <section id="chat-view" class="chat hidden">
     <aside class="sidebar">
       <header class="me">
-        <div><strong id="me-name"></strong> <span class="muted">（我）</span></div>
-        <div class="fp" title="我的公钥指纹，可与联系人线下核对">指纹 <code id="me-fp"></code></div>
-        <div class="me-actions">
-          <button id="btn-export" type="button">导出密钥备份</button>
-          <button id="btn-logout" type="button">退出</button>
-        </div>
+        <button id="account-open" title="账号与设备" aria-haspopup="dialog">
+          <span id="me-avatar" class="avatar" aria-hidden="true"></span>
+          <span class="account-label"><strong id="me-name"></strong><span id="connection" role="status">正在同步</span></span>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m7 5 5 5-5 5"/></svg>
+        </button>
+        <button id="create-group">＋ 建群</button>
       </header>
-      <div id="backup-warn" class="banner warn hidden">⚠ 本机密钥尚未备份。清除浏览器数据、手机管家“清理垃圾”都会导致私钥丢失。<button id="btn-backup-now" type="button">立即备份</button></div>
+      <div id="backup-warn" class="banner warn hidden">密钥备份尚未验证<button id="btn-backup-now" type="button">管理备份</button></div>
       <div id="notify-tip" class="banner hidden">开启通知，切到后台时也能提醒新消息<button id="btn-notify" type="button">开启</button></div>
       <div id="install-tip" class="banner hidden">添加到主屏幕，像 App 一样全屏使用<button id="btn-install" type="button">安装</button></div>
-      <div class="tools"><span id="connection" role="status">正在同步</span><button id="create-group">＋ 建群</button></div>
-      <input id="contact-filter" class="filter" placeholder="搜索联系人或群聊">
-      <ul id="contacts" class="contacts"></ul>
+      <button type="button" id="invites-open" aria-haspopup="dialog" hidden>群邀请</button>
+      <label class="contact-search">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="m12 12 5 5"/></svg>
+        <input id="contact-filter" type="search" aria-keyshortcuts="Control+k Meta+k" title="搜索联系人或群聊（Ctrl / ⌘ + K）" placeholder="搜索联系人或群聊" aria-label="搜索联系人或群聊">
+      </label>
+      <div class="thread-filters" role="group" aria-label="会话筛选">
+        <button type="button" data-filter="all" aria-pressed="true">全部</button>
+        <button type="button" data-filter="unread" aria-pressed="false">未读<span id="unread-total"></span></button>
+        <button type="button" data-filter="groups" aria-pressed="false">群聊</button>
+      </div>
+      <div id="contacts-empty" role="status"></div>
+      <ul id="contacts" class="contacts" aria-label="会话"></ul>
     </aside>
     <main class="conv">
-      <div id="conv-empty" class="empty">选择联系人或创建群聊，开始端到端加密聊天</div>
+      <div id="conv-empty" class="empty">
+        <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M13 7h22a8 8 0 0 1 8 8v15a8 8 0 0 1-8 8H22l-10 6v-6a8 8 0 0 1-7-8V15a8 8 0 0 1 8-8Z"/><rect x="17" y="21" width="14" height="10" rx="2"/><path d="M20 21v-3a4 4 0 0 1 8 0v3"/></svg>
+        <strong>QCLB 加密聊天</strong>
+        <span>选择联系人或创建群聊</span>
+      </div>
       <div id="conv-box" class="conv-box hidden">
         <header class="conv-head">
-          <div class="heading"><button id="btn-back" class="back" type="button">←</button> <strong id="peer-name"></strong>
+          <div class="heading">
+            <button id="btn-back" class="back" type="button" aria-label="返回会话列表">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m12 3-7 7 7 7"/></svg>
+            </button>
+            <strong id="peer-name"></strong>
+            <button id="verify" type="button" class="hidden">核验</button>
             <button id="group-edit" class="hidden">群成员</button>
-            <button id="find">搜索</button></div>
+            <button id="find" aria-label="搜索消息" title="搜索消息（Ctrl / ⌘ + F）" aria-keyshortcuts="Control+f Meta+f" aria-controls="message-search" aria-expanded="false">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="m12 12 5 5"/></svg>
+            </button>
+            <button id="conversation-settings" aria-label="会话设置" title="会话设置">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="4" cy="10" r=".8"/><circle cx="10" cy="10" r=".8"/><circle cx="16" cy="10" r=".8"/></svg>
+            </button>
+          </div>
           <div class="fp"><code id="peer-fp"></code></div>
         </header>
         <div id="key-warn" class="key-warn hidden">
           ⚠ 对方的公钥已变更！可能是对方换了设备，也可能是服务器在冒充。请通过电话/当面核对上方的新指纹后再继续。
           <button id="btn-trust" type="button">已线下核对，信任新密钥</button>
         </div>
-        <input class="filter hidden" type="search" id="query" placeholder="仅在本机搜索本会话" aria-label="搜索消息">
-        <ol id="messages" class="messages"></ol>
+        <div id="message-search" role="search" hidden>
+          <input type="search" id="query" placeholder="搜索本会话" aria-label="在本机搜索消息、引用或文件名" maxlength="128" autocomplete="off" spellcheck="false" enterkeyhint="go">
+          <span id="search-count" role="status" aria-label="搜索结果"></span>
+          <button type="button" id="search-prev" aria-label="上一条结果" title="上一条结果（↑）"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m4 13 6-6 6 6"/></svg></button>
+          <button type="button" id="search-next" aria-label="下一条结果" title="下一条结果（↓）"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m4 7 6 6 6-6"/></svg></button>
+          <button type="button" id="search-close" aria-label="关闭搜索" title="关闭搜索（Esc）"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10M5 15 15 5"/></svg></button>
+        </div>
+        <div class="timeline">
+          <ol id="messages" class="messages" aria-label="聊天记录" tabindex="0"></ol>
+          <div id="search-hits" role="region" aria-label="本机搜索结果" hidden></div>
+          <button id="jump-latest" type="button" title="回到最新消息" hidden>
+            <span>回到最新</span>
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v14m-6-6 6 6 6-6"/></svg>
+          </button>
+        </div>
         <div id="queue"></div>
+        <div id="draft-state" role="status"></div>
         <div id="draft" class="hidden"><span id="draft-summary"></span><button id="clear-draft">取消</button></div>
         <form id="send-form" class="send">
           <button type="button" id="attach" aria-label="添加图片或文件" title="加密附件，最大 8 MiB">＋</button>
           <input type="file" id="file" hidden>
+          <button type="button" id="voice" title="录制语音，最长 60 秒" aria-label="录制语音" hidden>
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+              <rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M9 22h6"/>
+            </svg>
+          </button>
           <textarea id="send-text" rows="1" maxlength="8000" enterkeyhint="send" placeholder="输入消息"></textarea>
           <button id="send-btn" class="primary" type="submit">发送</button>
         </form>
@@ -83,14 +130,197 @@
     </main>
   </section>
 
+  <dialog id="account-dialog" aria-labelledby="account-title">
+    <div class="dialog-head">
+      <h2 id="account-title">账号与设备</h2>
+      <button id="account-close">关闭</button>
+    </div>
+    <p>我的公钥指纹</p>
+    <code id="me-fp"></code>
+    <p class="muted">换设备或清除浏览器数据前，请导出密钥备份并验证文件可用。</p>
+    <section id="alerts" hidden>
+      <h3>Android 后台提醒</h3>
+      <p id="alerts-state" role="status"></p>
+      <p class="muted">最长 6 小时。通知只显示有新动态，表情回应也可能触发。常驻连接会消耗电量，系统可能提前停止。</p>
+      <button id="alerts-toggle" type="button">开启后台提醒</button>
+    </section>
+    <div class="me-actions">
+      <button id="btn-export" type="button">导出密钥备份</button>
+      <button id="backup-open" type="button">验证备份</button>
+      <button id="storage-open" type="button">本机存储</button>
+      <button id="devices-open" type="button">登录设备</button>
+      <button id="btn-logout" type="button">退出登录</button>
+    </div>
+  </dialog>
+
+  <dialog id="conversation-dialog" aria-labelledby="conversation-title">
+    <div class="dialog-head">
+      <h2 id="conversation-title">会话设置</h2>
+      <button id="conversation-close">关闭</button>
+    </div>
+    <p id="conversation-name"></p>
+    <label><input type="checkbox" id="pref-pin">置顶会话</label>
+    <label><input type="checkbox" id="pref-mute">消息免打扰</label>
+    <label><input type="checkbox" id="pref-private">隐藏列表预览和通知中的发件人</label>
+    <p class="muted">仅对本浏览器的当前账号生效。免打扰仍保留未读数。</p>
+  </dialog>
+
+  <dialog id="storage-dialog" aria-labelledby="storage-title">
+    <div class="dialog-head">
+      <h2 id="storage-title">本机存储</h2>
+      <button id="storage-close">关闭</button>
+    </div>
+    <p class="muted">仅保存在当前浏览器，退出后仍保留密文。共用设备请勿开启。</p>
+    <section>
+      <strong>离线阅读</strong>
+      <p>最近 7 天的单聊文字，最多 100 条。</p>
+      <button id="cache-toggle">开启缓存</button>
+    </section>
+    <section>
+      <strong>加密文字草稿</strong>
+      <p>最多 20 个会话，保留 7 天。只保存输入框文字，联系人或群编号可在本机存储中看到。</p>
+      <button id="draft-toggle">开启草稿</button>
+    </section>
+  </dialog>
+
+  <dialog id="reaction-dialog" aria-labelledby="reaction-title">
+    <div class="dialog-head">
+      <h2 id="reaction-title">表情回应</h2>
+      <button id="reaction-close">关闭</button>
+    </div>
+    <div id="reaction-options"></div>
+    <p class="muted">每人一个，重选相同表情即可取消。</p>
+    <div id="reaction-people"></div>
+  </dialog>
+
+  <dialog id="voice-dialog" aria-labelledby="voice-title">
+    <h2 id="voice-title">录制语音</h2>
+    <p id="voice-status"></p>
+    <audio id="voice-preview" aria-label="试听语音" controls hidden></audio>
+    <p class="muted">加入草稿后，点「发送」才会加密上传。</p>
+    <div class="tools">
+      <button id="voice-cancel">取消</button>
+      <button id="voice-stop" class="primary">停止录音</button>
+      <button id="voice-use" class="primary" hidden>加入草稿</button>
+    </div>
+  </dialog>
+
+  <dialog id="backup-dialog" aria-labelledby="backup-title">
+    <div class="dialog-head">
+      <h2 id="backup-title">验证已保存的备份</h2>
+      <button type="button" id="backup-close">关闭</button>
+    </div>
+    <p class="muted">选择已保存的备份并输入口令。仅在本机核对文件，不会导入、覆盖密钥或上传文件。</p>
+    <form id="backup-form">
+      <label>密钥备份文件<input type="file" id="backup-file" accept=".json,application/json" required></label>
+      <label>解锁口令<input type="password" id="backup-password" autocomplete="current-password" required minlength="8"></label>
+      <button type="submit" class="primary" id="backup-check">验证文件</button>
+    </form>
+    <p id="backup-result" role="status"></p>
+  </dialog>
+  <dialog id="recovery-dialog" aria-labelledby="recovery-heading">
+    <form method="dialog">
+      <div class="dialog-head">
+        <h2 id="recovery-heading"></h2>
+        <button value="cancel" id="recovery-cancel" autofocus>取消</button>
+      </div>
+      <p id="recovery-description"></p>
+      <code id="recovery-server"></code>
+      <code id="recovery-local"></code>
+      <div class="recovery-options">
+        <button value="link" class="primary">扫码关联已有设备</button>
+        <button value="file">导入密钥备份</button>
+      </div>
+      <details id="recovery-more">
+        <summary id="recovery-summary"></summary>
+        <p class="warning-text">替换密钥会退出其他会话。旧消息可能无法解密，联系人需要重新核对指纹。此操作不能恢复丢失的密钥。</p>
+        <label>输入账号 <strong id="recovery-account"></strong> 确认
+          <input id="recovery-name" autocomplete="off" autocapitalize="none" spellcheck="false">
+        </label>
+        <button value="replace" class="danger" id="recovery-submit" disabled>生成新密钥</button>
+      </details>
+    </form>
+  </dialog>
+  <dialog id="devices-dialog" aria-labelledby="devices-title">
+    <div class="dialog-head">
+      <h2 id="devices-title">已登录设备</h2>
+      <button id="devices-close" type="button">关闭</button>
+    </div>
+    <p class="muted">每次登录对应一个会话。退出会停止同步，无法删除该设备上已有的密钥、缓存或下载。</p>
+    <button type="button" class="primary" id="link-open">关联新设备</button>
+    <ul id="devices-list"></ul>
+    <div class="device-actions">
+      <button id="devices-refresh" type="button">刷新</button>
+      <button id="revoke-others" class="device-exit" type="button" hidden>退出其他所有会话</button>
+    </div>
+    <form id="revoke-form" hidden>
+      <strong id="revoke-title"></strong>
+      <label>重新输入账号口令<input id="revoke-password" type="password" autocomplete="current-password" required minlength="8"></label>
+      <div class="device-actions">
+        <button id="revoke-cancel" type="button">取消</button>
+        <button id="revoke-submit" class="danger" type="submit">确认退出</button>
+      </div>
+    </form>
+    <p id="devices-status" role="status"></p>
+  </dialog>
+  <dialog id="link-dialog" aria-labelledby="link-title">
+    <div class="dialog-head">
+      <h2 id="link-title">关联新设备</h2>
+      <button id="link-close" type="button">关闭</button>
+    </div>
+    <p>在自己的新设备登录页点「扫码关联已有设备」，拍摄此码，再输入账号口令。会同步本机身份密钥及已记录的联系人指纹。</p>
+    <p class="warning-text">请勿分享或转发。新设备可以解密保留的历史消息，退出会话无法撤回密钥。</p>
+    <form id="link-form">
+      <label>本机验证口令<input id="link-password" type="password" autocomplete="current-password" required minlength="8"></label>
+      <button class="primary" type="submit" id="link-create">生成一次性关联码</button>
+    </form>
+    <canvas id="link-code" aria-label="给我的新设备扫描的一次性关联码" hidden></canvas>
+    <p id="link-status" role="status"></p>
+  </dialog>
+  <dialog id="offline-dialog" aria-label="离线缓存">
+    <div class="tools"><strong>离线缓存 · 只读</strong><button id="offline-close">关闭</button></div>
+    <p class="muted">仅显示近 7 天的单聊文字，最新在前。未与服务器同步。</p>
+    <ul id="offline-list"></ul>
+    <button type="button" id="offline-clear">清除并关闭缓存</button>
+  </dialog>
+  <dialog id="verify-dialog" aria-labelledby="verify-title">
+    <h2 id="verify-title"></h2>
+    <p>请双方打开同一单聊的「核验」。向对方展示此码，再拍摄或选择对方的二维码。</p>
+    <canvas id="verify-code" aria-label="本机生成的双方身份核验码"></canvas>
+    <p class="muted">仅在本机识别。请当面核对，或通过已确认身份的其他渠道获取图片。</p>
+    <div class="tools">
+      <button type="button" id="verify-photo">拍照</button>
+      <button type="button" id="verify-pick">选择图片</button>
+      <button type="button" id="verify-close">关闭</button>
+    </div>
+    <input hidden type="file" id="verify-camera" capture="environment" accept="image/*">
+    <input hidden type="file" id="verify-file" accept="image/png,image/jpeg,image/webp">
+    <p id="verify-status" role="status"></p>
+    <button type="button" id="verify-accept" class="primary hidden">确认已核对，信任新密钥</button>
+  </dialog>
+  <dialog id="invites-dialog" aria-labelledby="invites-title">
+    <div class="dialog-head">
+      <h2 id="invites-title">群邀请</h2>
+      <button type="button" id="invites-close">关闭</button>
+    </div>
+    <p class="muted">加入后只能查看入群后的新消息。群成员将看到你的账号。</p>
+    <ul id="invites-list"></ul>
+    <p id="invites-error" role="status"></p>
+  </dialog>
   <dialog id="group-dialog">
     <form id="group-form">
       <h2 id="group-heading">创建加密群聊</h2>
       <label>群名<input required maxlength="48" id="group-title" placeholder="输入群名"></label>
       <p class="muted">最多 24 人。新成员只能查看加入后发给自己的消息。</p>
+      <p class="muted" id="group-policy"></p>
+      <p class="muted" id="group-invite-tip" hidden>勾选后保存会直接添加。点「邀请」则等待对方确认，每群一次可邀请一人。</p>
       <div id="members"></div>
       <p id="group-error" role="alert"></p>
-      <div class="tools"><button type="button" id="group-cancel">关闭</button><button class="primary" id="group-save">保存</button></div>
+      <div class="tools">
+        <button type="button" id="group-cancel">关闭</button>
+        <button type="button" id="group-leave" hidden>退出群聊</button>
+        <button class="primary" id="group-save">保存</button>
+      </div>
     </form>
   </dialog>
   <div id="busy" class="busy hidden"><div>正在进行密钥运算…</div></div>
