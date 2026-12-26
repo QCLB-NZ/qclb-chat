@@ -71,8 +71,13 @@ async function makeClient(username, password) {
   return { username, password, blob, auth, pubJwk: id.pubJwk, priv: null, token: null };
 }
 
-const SECRET_1 = 'Hello Bob，这是一条机密消息 #A1B2';
-const SECRET_2 = '收到，绝密回复 ZZ-9 🔐';
+// Short substrings such as A1B2 also occur in valid Base64. Include punctuation
+// outside both Base64 alphabets and test full texts as well as distinct excerpts.
+const markers = ['#A1B2!private-message', '#ZZ-9!private-answer'];
+const SECRET_1 = 'Hello Bob，这是一条机密消息 ' + markers[0];
+const SECRET_2 = '收到，绝密回复 ' + markers[1] + ' 🔐';
+const hasText = data => [SECRET_1, SECRET_2, ...markers, '这是一条机密消息', '收到，绝密回复']
+  .some(needle => data.includes(needle));
 const PASSWORDS = ['alice-pass-very-secret', 'bob-pass-very-secret', 'carol-pass-very-secret'];
 
 try {
@@ -215,6 +220,9 @@ try {
   });
   const { id: file } = await upload.json();
   check('密文上传', upload.ok && !!file);
+  const storedFile = fs.readFileSync(path.join(dataDir, 'attachments', file));
+  check('过期清理前的附件与上传密文逐字节相同，且无正文片段',
+    storedFile.equals(Buffer.from(ct)) && !hasText(storedFile));
   const body = { ...meta, keys, file, ...await Q.sealGroup(meta, members, baseFor, { attachment }) };
   const post = data => api('POST', '/api/messages', data, alice.token);
   const sent = await post(body);
@@ -509,9 +517,16 @@ try {
   console.log('\n[8] 服务器数据库无明文');
   await new Promise((res) => setTimeout(res, 500)); // 等待落盘
   const dbText = fs.readFileSync(path.join(dataDir, 'db.json'), 'utf8');
-  const needles = [SECRET_1, SECRET_2, 'A1B2', 'ZZ-9', ...PASSWORDS, alice.token, bob.token, alice.auth];
-  check('db.json 中搜不到任何明文/口令/token/auth', needles.every((s) => !dbText.includes(s)));
-  check('db.json 中没有私钥（无 JWK d 字段 / 无 pkcs8）', !/"d"\s*:/.test(dbText) && !dbText.includes(alice.blob.ct));
+  const encoded = Buffer.from([3, 80, 118]).toString('base64');
+  check('合法编码中出现短串不会误判，独立正文片段仍能检出',
+    encoded === 'A1B2' && !hasText(encoded) && markers.every(part => hasText(JSON.stringify({ part }))));
+  const clients = [alice, bob, carol];
+  check('db.json 中没有正文或测试片段', !hasText(dbText));
+  check('db.json 中没有任何测试口令', PASSWORDS.every(value => !dbText.includes(value)));
+  check('db.json 中没有原始会话令牌', clients.every(client => !dbText.includes(client.token)));
+  check('db.json 中没有原始登录凭据', clients.every(client => !dbText.includes(client.auth)));
+  check('db.json 中没有私钥字段或任一客户端的封装备份',
+    !/"d"\s*:/.test(dbText) && clients.every(client => !dbText.includes(client.blob.ct)));
   await stop();
   const currentTrial = fs.mkdtempSync(path.join(os.tmpdir(), 'qclb-current-version-'));
   try {

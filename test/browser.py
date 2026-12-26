@@ -551,8 +551,11 @@ def run(browser, url, data):
         if f.is_file():
             raw = f.read_bytes()
             for needle in [b'private text', b'Secret team', b'after removal', b'secret-doc', b'file content test',
-                           b'voice caption', b'preserved while muted', b'unsent draft', '👍'.encode(), '🎉'.encode(), png]:
+                           b'voice caption', b'preserved while muted', b'unsent draft', b'literal [.*]', png]:
                 assert needle not in raw
+            # Check the short UTF-8 emoji in JSON. Four bytes can occur by chance in large binary uploads.
+            if f.name == 'db.json':
+                assert all(symbol.encode() not in raw for symbol in ('👍', '🎉', '表情回应'))
     print('removal, re-login, encrypted storage OK')
 
 
