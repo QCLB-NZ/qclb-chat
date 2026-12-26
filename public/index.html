@@ -84,7 +84,7 @@
             <strong id="peer-name"></strong>
             <button id="verify" type="button" class="hidden">核验</button>
             <button id="group-edit" class="hidden">群成员</button>
-            <button id="find" aria-label="搜索消息" title="搜索消息">
+            <button id="find" aria-label="搜索消息" title="搜索消息（Ctrl / ⌘ + F）" aria-keyshortcuts="Control+f Meta+f" aria-controls="message-search" aria-expanded="false">
               <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="m12 12 5 5"/></svg>
             </button>
             <button id="conversation-settings" aria-label="会话设置" title="会话设置">
@@ -97,9 +97,16 @@
           ⚠ 对方的公钥已变更！可能是对方换了设备，也可能是服务器在冒充。请通过电话/当面核对上方的新指纹后再继续。
           <button id="btn-trust" type="button">已线下核对，信任新密钥</button>
         </div>
-        <input class="filter hidden" type="search" id="query" placeholder="仅在本机搜索本会话" aria-label="搜索消息">
+        <div id="message-search" role="search" hidden>
+          <input type="search" id="query" placeholder="搜索本会话" aria-label="在本机搜索消息、引用或文件名" maxlength="128" autocomplete="off" spellcheck="false" enterkeyhint="go">
+          <span id="search-count" role="status" aria-label="搜索结果"></span>
+          <button type="button" id="search-prev" aria-label="上一条结果" title="上一条结果（↑）"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m4 13 6-6 6 6"/></svg></button>
+          <button type="button" id="search-next" aria-label="下一条结果" title="下一条结果（↓）"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m4 7 6 6 6-6"/></svg></button>
+          <button type="button" id="search-close" aria-label="关闭搜索" title="关闭搜索（Esc）"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10M5 15 15 5"/></svg></button>
+        </div>
         <div class="timeline">
           <ol id="messages" class="messages" aria-label="聊天记录" tabindex="0"></ol>
+          <div id="search-hits" role="region" aria-label="本机搜索结果" hidden></div>
           <button id="jump-latest" type="button" title="回到最新消息" hidden>
             <span>回到最新</span>
             <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v14m-6-6 6 6 6-6"/></svg>

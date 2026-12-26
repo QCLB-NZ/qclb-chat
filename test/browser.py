@@ -11,7 +11,7 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
 from browser_recovery import test_recovery
 from browser_voice import test_voice
-from browser_timeline import test_timeline
+from browser_timeline import test_timeline, test_search
 from browser_invites import test_invites
 from browser_moderation import test_moderation
 from browser_upload import test_upload
@@ -173,7 +173,9 @@ def run(browser, url, data):
     expect(a.locator('blockquote')).to_contain_text('private text')
     a.click('#find')
     a.fill('#query', 'reply')
-    expect(a.locator('.bubble')).to_have_count(1)
+    expect(a.locator('#search-hits button')).to_have_count(1)
+    expect(a.locator('#search-hits mark')).to_have_text('reply')
+    expect(a.locator('#messages')).to_be_hidden()
     a.click('#find')
     # Stay online throughout. Retrying must reuse the identical encrypted request.
     attempts = []
@@ -205,6 +207,7 @@ def run(browser, url, data):
     expect(b.locator('#messages')).not_to_contain_text('temporary message')
     print('direct recall, reconnect and draft quote cleanup OK', flush=True)
     test_timeline(a, b, send)
+    test_search(a, b, send)
     for page in (a, b):
         page.click('#conversation-settings')
         page.check('#pref-pin')
@@ -312,6 +315,11 @@ def run(browser, url, data):
     with c.expect_download() as download:
         c.get_by_text('下载 · secret-doc.txt').click()
     assert download.value.path().read_bytes() == b'file content test'*16000
+    c.click('#find')
+    c.fill('#query', 'DOC.TXT')
+    expect(c.locator('#search-hits mark')).to_have_text('doc.txt')
+    c.click('#search-hits button')
+    expect(c.locator('#messages .located')).to_contain_text('保存 · secret-doc.txt')
     assert len(expired) == 1
     b.unroute('**/api/messages', expire_once)
     print('group, new member, encrypted image and file OK',flush=True)
@@ -543,8 +551,11 @@ def run(browser, url, data):
         if f.is_file():
             raw = f.read_bytes()
             for needle in [b'private text', b'Secret team', b'after removal', b'secret-doc', b'file content test',
-                           b'voice caption', b'preserved while muted', b'unsent draft', '👍'.encode(), '🎉'.encode(), png]:
+                           b'voice caption', b'preserved while muted', b'unsent draft', b'literal [.*]', png]:
                 assert needle not in raw
+            # Check the short UTF-8 emoji in JSON. Four bytes can occur by chance in large binary uploads.
+            if f.name == 'db.json':
+                assert all(symbol.encode() not in raw for symbol in ('👍', '🎉', '表情回应'))
     print('removal, re-login, encrypted storage OK')
 
 
