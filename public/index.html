@@ -58,9 +58,15 @@
       <div id="install-tip" class="banner hidden">添加到主屏幕，像 App 一样全屏使用<button id="btn-install" type="button">安装</button></div>
       <label class="contact-search">
         <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="m12 12 5 5"/></svg>
-        <input id="contact-filter" type="search" placeholder="搜索联系人或群聊" aria-label="搜索联系人或群聊">
+        <input id="contact-filter" type="search" aria-keyshortcuts="Control+k Meta+k" title="搜索联系人或群聊（Ctrl / ⌘ + K）" placeholder="搜索联系人或群聊" aria-label="搜索联系人或群聊">
       </label>
-      <ul id="contacts" class="contacts"></ul>
+      <div class="thread-filters" role="group" aria-label="会话筛选">
+        <button type="button" data-filter="all" aria-pressed="true">全部</button>
+        <button type="button" data-filter="unread" aria-pressed="false">未读<span id="unread-total"></span></button>
+        <button type="button" data-filter="groups" aria-pressed="false">群聊</button>
+      </div>
+      <div id="contacts-empty" role="status"></div>
+      <ul id="contacts" class="contacts" aria-label="会话"></ul>
     </aside>
     <main class="conv">
       <div id="conv-empty" class="empty">

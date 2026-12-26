@@ -2,6 +2,7 @@
 // 渲染一律使用 textContent，不使用 innerHTML，防止 XSS 窃取内存中的私钥。
 import { identityCode, drawCode, readCode } from './verify.js';
 import { parseLink, unpackLink } from './device-link.js';
+import { initContacts } from './contacts.js';
 import { initDevices } from './devices.js';
 import { androidAlerts } from './android-alerts.js';
 import { androidDocuments } from './android-documents.js';
@@ -461,6 +462,7 @@ async function logout(expired = false) {
   for (const id of ['group-title','contact-filter','file']) $(id).value = '';
   for (const id of ['members','draft-summary','me-name','me-fp','peer-name','peer-fp']) $(id).replaceChildren();
   closeConv();
+  contactList.reset();
   $('chat-view').classList.add('hidden');
   $('auth-view').classList.remove('hidden');
   setMode('login');
@@ -775,50 +777,36 @@ function updateConversationSettings() {
     toast('会话设置未保存，请检查本机空间');
   }
 }
-function renderContacts() {
-  const ul = $('contacts');
-  ul.replaceChildren();
-  const last = n => S.msgs.get(n)?.at(-1);
-  const names = [...S.groups.keys(), ...S.users.keys()]
-    .filter(n => n !== S.me && matches(title(n), $('contact-filter').value))
-    .sort((a,b) => Number(!!S.preferences.get(b)?.pinned) - Number(!!S.preferences.get(a)?.pinned) ||
-      (last(b)?.id || 0) - (last(a)?.id || 0) || title(a).localeCompare(title(b)));
-  for (const name of names) {
-    const pref = S.preferences.get(name);
-    const li = document.createElement('li');
-    li.classList.toggle('active', name === S.active);
-    li.dataset.initial = isGroup(name) ? '群' : name[0].toUpperCase();
-    li.dataset.tint = isGroup(name) ? 'group' : String(name.charCodeAt(0) % 4);
-    const n = document.createElement('span');
-    n.className = 'name'; n.textContent = (isGroup(name) ? '群 · ' : '') + title(name);
-    const preview = document.createElement('small');
-    const m = last(name);
-    preview.textContent = pref?.private ? '已隐藏预览' :
-      S.drafts.has(name) ? '草稿' : S.queue.get(name)?.length ? '有待发送的消息' :
-      m ? (m.from === S.me ? '我' : m.from) + ' · ' + label(m).slice(0,60) :
-      isGroup(name) ? S.groups.get(name).members.length + ' 位成员' : '发起加密会话';
-    n.append(preview); li.append(n);
-    if (pref?.pinned || pref?.muted) {
-      const flags = document.createElement('span');
-      flags.className = 'flags';
-      flags.textContent = [pref.pinned && '置顶', pref.muted && '静音'].filter(Boolean).join(' · ');
-      li.append(flags);
-    }
-    if (S.users.get(name)?.keyChanged) li.append('⚠');
-    const count = unread(name);
-    if (count) {
-      const badge = document.createElement('span');
-      badge.className = 'badge'; badge.textContent = count > 99 ? '99+' : count;
-      if (pref?.muted) badge.classList.add('muted-count');
-      li.append(badge);
-    }
-    li.tabIndex = 0; li.setAttribute('role','button');
-    li.onclick = () => openConv(name);
-    li.onkeydown = e => { if (e.key === 'Enter') openConv(name); };
-    ul.append(li);
-  }
-  if (!names.length) ul.textContent = $('contact-filter').value ? '没有匹配的会话' : '等待其他成员加入';
+function contactRows() {
+  return [...S.groups.keys(), ...S.users.keys()].filter(name => name !== S.me).map(name => {
+    const pref = S.preferences.get(name), group = S.groups.get(name);
+    const m = S.msgs.get(name)?.at(-1);
+    const draft = S.drafts.has(name) && !pref?.private;
+    const by = m?.from === S.me ? '我 · ' : group && m ? m.from + ' · ' : '';
+    const preview = pref?.private ? '已隐藏预览' : draft ? '草稿' :
+      S.queue.get(name)?.length ? '有待发送的消息' :
+      m ? by + label(m).slice(0,60) : group ? group.members.length + ' 位成员' : '发起加密会话';
+    return {
+      name, title:title(name), group:!!group, active:name === S.active, draft, preview,
+      pinned:pref?.pinned, muted:pref?.muted, changed:S.users.get(name)?.keyChanged,
+      unread:unread(name), last:m?.id || 0, ts:m?.ts,
+    };
+  });
 }
+
+function showContactList(focus) {
+  if (S.active && matchMedia('(max-width:700px)').matches) {
+    if (history.state?.conv) {
+      window.addEventListener('popstate', focus, { once:true });
+      history.back();
+      return;
+    }
+    closeConv();
+  }
+  focus();
+}
+const contactList = initContacts({ rows:contactRows, open:openConv, showList:showContactList });
+const renderContacts = contactList.draw;
 
 function renderConvHead() {
   const name = S.active, g = S.groups.get(name);
@@ -1575,7 +1563,6 @@ async function init() {
     }
   });
   window.addEventListener('offline', () => connection('已离线 · 可稍后重试', true));
-  $('contact-filter').addEventListener('input', renderContacts);
   $('send-form').addEventListener('submit', onSend);
   $('send-text').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('send-form').requestSubmit(); }
