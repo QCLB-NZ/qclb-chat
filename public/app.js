@@ -3,6 +3,7 @@
 import { identityCode, drawCode, readCode } from './verify.js';
 import { parseLink, unpackLink } from './device-link.js';
 import { initDevices } from './devices.js';
+import { initVoice } from './voice.js';
 import { backupEnvelope, readBackup, initBackupCheck } from './backup.js';
 import * as Q from './qcrypto.js';
 
@@ -382,7 +383,7 @@ async function offlineRead() {
   } catch (err) { authMsg(err.name === 'Error' ? err.message : '缓存无法解锁，可能已损坏或更换密钥'); }
 }
 
-let closeDevices, closeBackup;
+let closeDevices, closeBackup, cancelVoice;
 async function logout(expired = false) {
   closeDevices?.();
   closeBackup?.();
@@ -695,10 +696,13 @@ function renderConvHead() {
   $('key-warn').firstChild.textContent = g?.invalid ? '群资料无法验证，请联系群主更新。' :
     g ? '请先在单聊核对以下成员的新指纹：' + changed.join('、') : '对方公钥已变更，请通过其他渠道核对指纹。';
   for (const id of ['send-text','send-btn','attach']) $(id).disabled = disabled;
+  if (disabled) cancelVoice?.();
+  $('voice').disabled = disabled || !!S.drafts.get(name)?.file;
   $('send-text').placeholder = disabled ? '核对密钥后才能发送' : '输入消息';
   renderQueue();
 }
 function openConv(name, push = true) {
+  if (S.active !== name) cancelVoice?.();
   if (push && S.active !== name) history.pushState({ conv: name }, '');
   S.active = name;
   $('conv-empty').classList.add('hidden');
@@ -710,14 +714,16 @@ function openConv(name, push = true) {
   if (!$('send-text').disabled && !matchMedia('(pointer: coarse)').matches) $('send-text').focus();
 }
 function closeConv() {
+  cancelVoice?.();
   closeVerification();
   S.active = null;
   $('chat-view').classList.remove('in-conv');
   $('conv-box').classList.add('hidden');
   $('conv-empty').classList.remove('hidden');
+  clearUrls();
   $('messages').replaceChildren(); $('queue').replaceChildren();
   $('send-text').value = ''; $('query').value = '';
-  clearUrls(); renderContacts();
+  renderContacts();
 }
 
 function autoGrow() {
@@ -764,6 +770,9 @@ function appendMessage(m, scroll) {
 
 const urls = new Set();
 function clearUrls() {
+  for (const player of $('messages').querySelectorAll('audio')) {
+    player.pause(); player.removeAttribute('src'); player.load();
+  }
   for (const url of urls) URL.revokeObjectURL(url);
   urls.clear();
 }
@@ -771,7 +780,8 @@ const fileContext = (from,id) => 'qclb/file/v1|' + from + '|' + id;
 function addAttachment(b, m) {
   const a = m.attachment;
   const preview = /^image\/(png|jpeg|gif|webp)$/.test(a.type);
-  const btn = button((preview ? '查看图片 · ' : '下载 · ') + a.name, async () => {
+  const audio = /^audio\/(webm|mp4|ogg|mpeg|wav)$/.test(a.type);
+  const btn = button((preview ? '查看图片 · ' : audio ? '解密收听 · ' : '下载 · ') + a.name, async () => {
     const token = S.token;
     btn.disabled = true;
     try {
@@ -781,7 +791,7 @@ function addAttachment(b, m) {
       if (!r.ok) throw new Error();
       const data = await Q.openBytes(a, await r.arrayBuffer(), fileContext(m.from,m.clientId));
       if (!current(token) || !b.isConnected) return;
-      const url = URL.createObjectURL(new Blob([data], { type: preview ? a.type : 'application/octet-stream' }));
+      const url = URL.createObjectURL(new Blob([data], { type: preview || audio ? a.type : 'application/octet-stream' }));
       urls.add(url);
       if (preview) {
         const img = document.createElement('img');
@@ -789,13 +799,20 @@ function addAttachment(b, m) {
         const follow = nearBottom();
         img.onload = () => { if (follow && b.isConnected) $('messages').scrollTop = $('messages').scrollHeight; };
         b.insertBefore(img,btn);
+      } else if (audio) {
+        const player = document.createElement('audio');
+        player.setAttribute('aria-label', a.name);
+        player.controls = true;
+        player.src = url;
+        player.onerror = () => { if (player.isConnected) toast('当前浏览器无法播放，请保存后收听'); };
+        b.insertBefore(player, btn);
       }
       const save = () => {
         const link = document.createElement('a');
         link.download = a.name; link.href = url; link.click();
       };
       btn.onclick = save; btn.textContent = '保存 · ' + a.name;
-      if (!preview) save();
+      if (!preview && !audio) save();
     } catch { if (current(token)) toast('附件不可用或未通过解密校验'); }
     finally { btn.disabled = false; }
   });
@@ -811,6 +828,7 @@ function updateDraft(patch) {
 }
 function renderDraft() {
   const d = S.drafts.get(S.active) || {};
+  $('voice').disabled = $('attach').disabled || !!d.file;
   if ($('send-text').value !== (d.text || '')) $('send-text').value = d.text || '';
   autoGrow();
   $('draft').classList.toggle('hidden', !d.quote && !d.file);
@@ -1116,6 +1134,7 @@ async function init() {
     renderMessages(); markRead();
   };
   $('query').oninput = () => { renderMessages(); markRead(); };
+  cancelVoice = initVoice({ attach:file => updateDraft({ file }), toast });
   $('attach').onclick = () => $('file').click();
   $('file').onchange = () => {
     const file = $('file').files[0]; $('file').value = '';

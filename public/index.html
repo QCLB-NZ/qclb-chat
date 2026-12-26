@@ -84,12 +84,29 @@
         <form id="send-form" class="send">
           <button type="button" id="attach" aria-label="添加图片或文件" title="加密附件，最大 8 MiB">＋</button>
           <input type="file" id="file" hidden>
+          <button type="button" id="voice" title="录制语音，最长 60 秒" aria-label="录制语音" hidden>
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+              <rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M9 22h6"/>
+            </svg>
+          </button>
           <textarea id="send-text" rows="1" maxlength="8000" enterkeyhint="send" placeholder="输入消息"></textarea>
           <button id="send-btn" class="primary" type="submit">发送</button>
         </form>
       </div>
     </main>
   </section>
+
+  <dialog id="voice-dialog" aria-labelledby="voice-title">
+    <h2 id="voice-title">录制语音</h2>
+    <p id="voice-status"></p>
+    <audio id="voice-preview" aria-label="试听语音" controls hidden></audio>
+    <p class="muted">加入草稿后，点「发送」才会加密上传。</p>
+    <div class="tools">
+      <button id="voice-cancel">取消</button>
+      <button id="voice-stop" class="primary">停止录音</button>
+      <button id="voice-use" class="primary" hidden>加入草稿</button>
+    </div>
+  </dialog>
 
   <dialog id="backup-dialog" aria-labelledby="backup-title">
     <div class="dialog-head">

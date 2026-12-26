@@ -10,6 +10,7 @@ import traceback
 from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
 from browser_recovery import test_recovery
+from browser_voice import test_voice
 
 root = Path(__file__).resolve().parents[1]
 password = 'example-test-only'
@@ -184,6 +185,7 @@ def run(browser, url, data):
     assert len(expired) == 1
     b.unroute('**/api/messages', expire_once)
     print('group, new member, encrypted image and file OK',flush=True)
+    test_voice(a, b, url)
     a.click('#group-edit')
     a.uncheck('#members input[value=bob]')
     a.click('#group-save')
@@ -348,7 +350,7 @@ def run(browser, url, data):
     for f in Path(data).rglob('*'):
         if f.is_file():
             raw = f.read_bytes()
-            for needle in [b'private text', b'Secret team', b'after removal', b'secret-doc', b'file content test', png]:
+            for needle in [b'private text', b'Secret team', b'after removal', b'secret-doc', b'file content test', b'voice caption', png]:
                 assert needle not in raw
     print('removal, re-login, encrypted storage OK')
 
@@ -361,7 +363,7 @@ with tempfile.TemporaryDirectory() as data, sync_playwright() as pw:
         assert match, 'Local test server failed to start'
         # CI installs the matching Playwright browser. Use system Chromium only for local runs.
         binary = os.getenv('QCLB_TEST_CHROMIUM') or (None if os.getenv('CI') else shutil.which('chromium'))
-        browser = pw.chromium.launch(executable_path=binary)
+        browser = pw.chromium.launch(executable_path=binary, args=['--use-fake-device-for-media-stream'])
         print(f'Chromium {browser.version}', flush=True)
         try:
             url = match[1].decode()

@@ -420,6 +420,8 @@ try {
   console.log('\n[7] 安全头 & 注销');
   r = await api('GET', '/');
   check('首页带 CSP 且禁止内联脚本', (r.headers.get('content-security-policy') || '').includes("script-src 'self'"));
+  check('仅允许本站使用麦克风', r.headers.get('permissions-policy') === 'camera=(), microphone=(self), geolocation=()');
+  check('音频只播放本地对象地址', r.headers.get('content-security-policy').includes('media-src blob:;'));
   r = await api('GET', '/..%2fserver.js');
   check('路径穿越被拦截', r.status === 403 || r.status === 404);
   await api('POST', '/api/logout', null, carol.token);

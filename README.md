@@ -76,13 +76,17 @@ npm test                            # 端到端测试：注册/登录/目录/收
 
 前端随包提供 qrcode-generator 2.0.4（[MIT](public/vendor/qrcode-license.txt)）和 jsQR 1.4.0（[Apache-2.0](public/vendor/jsqr-license.txt)），取自 npm 发行包的 dist/qrcode.mjs 与 dist/jsQR.js，已去掉行尾空白。无需外部二维码服务。
 
-## 群聊和附件
+## 群聊、附件和语音
 
 群主可维护 2–24 人群。群名和每条消息各使用随机 AES-GCM 密钥，分别向成员封装。成员换钥后先在单聊中核对指纹，群资料无法验证时由群主重新保存。已读人数只计算收到过该消息、仍在同一次成员关系中且已读位置覆盖该消息的其他成员。
 
 图片和文件上限 8 MiB。文件名、类型、解密密钥与引用保存在加密正文内。服务器可见成员、时间、已读位置及密文大小。草稿和待发送任务仅保存在内存中，离线时等待联网，在线遇到超时、网络错误或 HTTP 408、500、502、503、504 时按 1、2、4 秒间隔重试，仍失败可手动重试，刷新或退出前请确认发送结果。
 
-运行 `npm test` 验证 API、旧库迁移及过期清理。安装 Python Playwright 和 Chromium 后运行 `python3 test/browser.py` 验证三客户端、移动视口及 Service Worker。
+在支持 MediaRecorder 的 HTTPS 页面或 localhost，点输入框旁的麦克风开始录音，最长 60 秒。停止后可试听、取消或加入草稿。发送时语音和文字共用原有的加密附件流程。切换会话、退出或录音中离开页面会取消录制。已有附件需先发送或取消。
+
+收到语音后点「解密收听」加载本机播放器，手动播放或保存。浏览器支持的音频格式各异，无法播放时可保存到本机。服务器只接收密文，仍可见上传时间与密文大小。
+
+运行 `npm test` 验证 API、旧库迁移及过期清理。安装 Python Playwright 和 Chromium 后运行 `python3 test/browser.py` 验证三客户端、移动视口、模拟麦克风及 Service Worker。
 
 Chat CI 会检查所有目标分支的 PR 和合入 main 的提交。新增客户端模块时同步更新 `public/sw.js` 的外壳清单和缓存版本。浏览器测试会核对完整资源集合、排除 API 和带查询参数的请求，并验证断网重载。
 
