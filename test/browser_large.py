@@ -1,0 +1,160 @@
+"""Large files use a separate temporary server so default-limit tests stay intact."""
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+from urllib.parse import parse_qs, urlparse
+from playwright.sync_api import expect, sync_playwright
+
+root = Path(__file__).resolve().parents[1]
+
+
+def run(browser, base, data, source):
+    errors, saved = [], []
+
+    def register(name, width):
+        page = browser.new_page(viewport={'width':width, 'height':640})
+        page.set_default_timeout(18000)
+        page.on('pageerror', lambda err: errors.append(err.name))
+        page.goto(base)
+        page.click('#tab-register')
+        page.fill('#f-username', name)
+        page.fill('#f-password', 'large-test-only')
+        page.fill('#f-password2', 'large-test-only')
+        page.click('#auth-submit')
+        expect(page.locator('#connection')).to_contain_text('已连接')
+        expect(page.locator('#attach')).to_have_attribute('title', '加密附件，最大 9 MiB')
+        return page
+
+    a, b = register('first', 1080), register('second', 320)
+    a.click('[data-thread=second]')
+    b.click('[data-thread=first]')
+    b.on('download', lambda d: saved.append(d.suggested_filename))
+    chunk = 524288
+    contents = b'private large contents!' + bytes(range(256)) * 32771
+    source.write_bytes(contents)
+    excessive = source.with_name('above-limit.bin')
+    with excessive.open('wb') as f:
+        f.truncate(9 * 1048576 + 1)
+    a.set_input_files('#file', excessive)
+    expect(a.locator('#toast')).to_have_text('附件最大 9 MiB')
+    expect(a.locator('#draft')).not_to_be_visible()
+    starts, offsets = [], []
+
+    def lost_ack(route):
+        request = route.request
+        if request.method == 'POST':
+            starts.append(request.post_data_json)
+        elif request.method == 'PUT':
+            offsets.append(int(parse_qs(urlparse(request.url).query)['offset'][0]))
+            if len(offsets) == 2:
+                res = route.fetch()
+                assert res.ok and res.json()['offset'] == 2 * chunk
+                route.fulfill(status=503, json={'error':'lost acknowledgement'})
+                return
+        route.continue_()
+
+    a.route('**/api/files/upload*', lost_ack)
+    a.set_input_files('#file', source)
+    expect(a.locator('#draft-summary')).to_contain_text('8.0 MiB')
+    a.click('#send-btn')
+    expect(b.locator('.file-transfer strong')).to_have_text(source.name)
+    expect(a.locator('#queue')).to_be_empty()
+    assert offsets == [chunk * i for i in range(17)]
+    assert len(starts) == 2 and starts[0] == starts[1]
+    assert starts[0]['fileVersion'] == 2 and starts[0]['size'] == len(contents) + 17 * 16
+    assert set(starts[0]) == {'size', 'fileVersion', 'clientId'}
+    for item in data.rglob('*'):
+        if item.is_file():
+            raw = item.read_bytes()
+            assert source.name.encode() not in raw and b'private large contents!' not in raw
+    requests, held = [], []
+    mode = 'hold'
+
+    def receive(route):
+        part = int(parse_qs(urlparse(route.request.url).query)['part'][0])
+        requests.append(part)
+        if mode == 'hold' and part == 1:
+            held.append(route)
+        elif mode == 'corrupt' and part == 1:
+            response = route.fetch()
+            body = response.body()
+            route.fulfill(response=response, body=bytes([body[0] ^ 1]) + body[1:])
+        elif mode == 'retry' and part == 1 and requests.count(1) == 1:
+            route.fulfill(status=503)
+        else:
+            route.continue_()
+
+    b.route('**/api/files?message=*', receive)
+    button = b.locator('.file-transfer button')
+
+    def pause_second():
+        requests.clear()
+        with b.expect_request('**/api/files?message=*&part=1'):
+            button.click()
+        expect(button).to_have_text('取消下载')
+        expect(b.locator('.file-transfer progress')).to_have_js_property('value', chunk-16)
+        assert b.evaluate('document.body.scrollWidth <= innerWidth && document.querySelector("#messages").scrollWidth <= document.querySelector("#messages").clientWidth')
+
+    pause_second()
+    button.click()
+    held.pop().abort()
+    expect(button).to_have_text('下载文件')
+    assert requests == [0, 1]
+    pause_second()
+    b.click('#btn-back')
+    expect(b.locator('.file-transfer')).to_have_count(0)
+    held.pop().abort()
+    b.click('[data-thread=first]')
+    expect(button).to_have_text('下载文件')
+    requests.clear()
+    mode = 'corrupt'
+    button.click()
+    expect(b.locator('.file-transfer')).to_contain_text('分块校验失败')
+    assert requests == [0, 1] and not saved
+    mode = 'retry'
+    requests.clear()
+    with b.expect_download() as download:
+        button.click()
+    assert requests == [0, 1, *range(1, 17)]
+    assert download.value.path().read_bytes() == contents and saved == [source.name]
+    expect(button).to_have_text('重新保存')
+    # Return to the conversation to discard the verified Blob, then recall
+    # while a second transfer is waiting for another block.
+    b.click('#btn-back')
+    b.click('[data-thread=first]')
+    mode = 'hold'
+    pause_second()
+    a.once('dialog', lambda dialog: dialog.accept())
+    a.locator('[data-recall]').last.click()
+    expect(b.locator('.recalled')).to_contain_text('first撤回')
+    held.pop().abort()
+    expect(b.locator('.file-transfer')).to_have_count(0)
+    assert requests == [0, 1] and saved == [source.name] and not errors, errors
+    assert not list((data / 'attachments').iterdir())
+    print('large encrypted attachment, lost ACK, corruption, retry, mobile cancellation and recall OK', flush=True)
+
+
+def main():
+    expect.set_options(timeout=12000)
+    with tempfile.TemporaryDirectory() as data, sync_playwright() as pw:
+        env = dict(os.environ, HOST='127.0.0.1', PORT='0', QCLB_DATA_DIR=data, QCLB_INVITE='', QCLB_MAX_FILE_MIB='9')
+        service = subprocess.Popen(['node','server.js'], env=env, stdout=subprocess.PIPE, cwd=root)
+        try:
+            match = re.search(rb'listening on (http://127\.0\.0\.1:\d+) ', service.stdout.readline())
+            binary = os.getenv('QCLB_TEST_CHROMIUM') or (None if os.getenv('CI') else shutil.which('chromium'))
+            browser = pw.chromium.launch(executable_path=binary, channel=None if binary else 'chromium')
+            try:
+                with tempfile.TemporaryDirectory() as files:
+                    run(browser, match[1].decode(), Path(data), Path(files) / '大文件测试-private-name.bin')
+            finally:
+                browser.close()
+        finally:
+            service.terminate()
+            service.wait()
+
+
+if __name__ == '__main__':
+    main()

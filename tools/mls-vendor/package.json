@@ -1,0 +1,13 @@
+{
+  "name": "qclb-mls-vendor",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "check": "node build.mjs --check"
+  },
+  "dependencies": {
+    "esbuild": "0.28.2",
+    "ts-mls": "2.0.1"
+  }
+}
