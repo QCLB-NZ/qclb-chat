@@ -84,6 +84,8 @@ npm test                            # 端到端测试：注册/登录/目录/收
 
 运行 `npm test` 验证 API、旧库迁移及过期清理。安装 Python Playwright 和 Chromium 后运行 `python3 test/browser.py` 验证三客户端、移动视口及 Service Worker。
 
+Chat CI 会检查所有目标分支的 PR 和合入 main 的提交。新增客户端模块时同步更新 `public/sw.js` 的外壳清单和缓存版本。浏览器测试会核对完整资源集合、排除 API 和带查询参数的请求，并验证断网重载。
+
 ## API
 
 详见 [同步、群和附件协议](docs/CHAT-API.md) 与 [升级和回滚](docs/CHAT-UPGRADE.md)。

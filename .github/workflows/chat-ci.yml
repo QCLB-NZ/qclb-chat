@@ -1,8 +1,8 @@
 name: Chat CI
 
 on:
+  # Feature PRs can target another development branch before they reach main.
   pull_request:
-    branches: [main]
   push:
     branches: [main]
   workflow_dispatch:

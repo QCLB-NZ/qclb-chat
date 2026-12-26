@@ -27,6 +27,27 @@ def send(page, text):
     expect(page.locator('.mine .bubble').last).to_contain_text(text)
 
 
+def check_shell(page):
+    # Exercise the installed worker before checking the full cache, including lazy QR imports.
+    urls = page.evaluate('''async () => {
+        await Promise.all(['/api/config', '/sw.js', '/style.css?preview=1'].map(async path => {
+            const res = await fetch(path);
+            if (!res.ok) throw new Error('shell fixture unavailable');
+            await res.text();
+        }));
+        const versions = (await caches.keys()).filter(k => k.startsWith('qclb-shell-'));
+        if (versions.length !== 1) throw new Error('expected a single active shell');
+        const cache = await caches.open(versions[0]);
+        return (await cache.keys()).map(r => r.url.slice(location.origin.length));
+    }''')
+    public = root / 'public'
+    expected = {'/', '/index.html', '/style.css', '/manifest.webmanifest'}
+    expected.update('/' + f.relative_to(public).as_posix() for f in public.rglob('*.js')
+                    if f != public / 'sw.js')
+    expected.update(i['src'] for i in json.loads((public / 'manifest.webmanifest').read_text())['icons'])
+    assert set(urls) == expected, 'incomplete shell or non-static response in cache'
+
+
 def run(browser, url, data):
     errors = []
 
@@ -215,13 +236,7 @@ def run(browser, url, data):
     contact(a, 'Secret team')
     expect(a.locator('#send-btn')).to_be_enabled()
     print('QR explicit key confirmation OK')
-    assert a.evaluate('''async () => {
-        const versions = (await caches.keys()).filter(k => k.startsWith('qclb-shell-'));
-        if (versions.length !== 1) return false;
-        const cache = await caches.open(versions[0]);
-        const urls = (await cache.keys()).map(r => new URL(r.url).pathname);
-        return ['/app.js','/verify.js','/devices.js','/backup.js','/device-link.js','/vendor/jsQR.js','/vendor/qrcode.js'].every(u => urls.includes(u)) && !urls.some(u => u.startsWith('/api/'));
-    }''')
+    check_shell(a)
     assert a.evaluate("localStorage.getItem('qclb.cache.v1.alice')") is None
     a.once('dialog', lambda dialog: dialog.accept())
     a.click('#cache-toggle')
