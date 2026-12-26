@@ -1,6 +1,6 @@
 {
   "name": "qclb-chat",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "QCLB 自建端到端加密单聊、群聊与附件服务",
   "type": "module",
   "private": true,
