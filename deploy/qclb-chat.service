@@ -1,7 +1,9 @@
 # /etc/systemd/system/qclb-chat.service
 # 部署：
-#   useradd -r -m -d /opt/qclb-chat -s /usr/sbin/nologin qclb
-#   把项目文件放到 /opt/qclb-chat，chown -R qclb:qclb /opt/qclb-chat
+#   useradd -r -U -M -d /opt/qclb-chat -s /usr/sbin/nologin qclb
+#   程序放到 /opt/qclb-chat，服务账号只需读取程序。先核对数据盘挂载，再准备可写目录：
+#   install -d -m 0700 -o qclb -g qclb /opt/qclb-chat/data
+#   用 command -v node 核对 ExecStart 路径，并确认服务账号可执行。
 #   修改下面的 QCLB_INVITE，然后：
 #   systemctl daemon-reload && systemctl enable --now qclb-chat
 
@@ -24,6 +26,8 @@ Environment=QCLB_TRUST_PROXY=1
 Environment=QCLB_INVITE=请改成一个长随机邀请码
 Environment=QCLB_RETENTION_DAYS=30
 Environment=QCLB_DATA_DIR=/opt/qclb-chat/data
+# 首次注册并核对 db.json 后，已有服务建议取消下一行注释并重新加载配置。
+# Environment=QCLB_REQUIRE_DB=1
 
 UMask=0077
 NoNewPrivileges=true

@@ -19,6 +19,8 @@ export async function testUploadRestarts({ api, check, alice, bob, keys, pair, r
   const cancel = upload => api('DELETE', endpoint + '?id=' + upload, null, alice.token);
   const dataPath = upload => path.join(dataDir, 'attachments', upload);
   const record = upload => path.join(dataDir, 'upload-progress', upload + '.json');
+  if (process.platform !== 'win32') check('分片文件和进度使用私有文件权限',
+    [record(id), dataPath(id)].every(item => (fs.statSync(item).mode & 0o077) === 0));
   check('明确支持进度持久化，只记录路由与进度', uploadCheckpoints &&
     Object.keys(JSON.parse(fs.readFileSync(record(id)))).sort().join() === 'at,clientId,offset,size,username,version');
   const tmp = record(id) + '.tmp';

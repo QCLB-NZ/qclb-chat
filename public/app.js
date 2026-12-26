@@ -41,7 +41,7 @@ const S = {
   known: {},          // name -> fp
   bases: new Map(),   // name -> Promise<CryptoKey(HKDF)>
   msgs: new Map(),    // name -> [{id, from, to, ts, text, bad}]
-  seen: new Set(), lastId: 0,
+  seen: new Set(), lastId: 0, historyBefore: 0,
   groups: new Map(), drafts: new Map(), queue: new Map(), reading: new Set(),
   preferences: new Map(),
   active: null, reads: {}, revision: '', directory: '', ready: false, nextGroup: null,
@@ -349,6 +349,14 @@ function cacheActive() {
 function renderCacheButton() {
   $('cache-toggle').textContent = cacheActive() ? '清除缓存' : '开启缓存';
 }
+function invalidateCache() {
+  // Drop the old snapshot before sign-out or an in-flight encryption can leave
+  // a readable copy of a recalled or expired direct message behind.
+  ++cacheRevision;
+  clearTimeout(cacheTimer);
+  try { if (cacheActive()) localStorage.setItem(cacheKey(S.me), ''); }
+  catch { toast('无法清理旧缓存，请手动清除'); }
+}
 function scheduleCache() {
   if (!S.ready || !cacheActive()) return;
   clearTimeout(cacheTimer);
@@ -483,7 +491,7 @@ async function logout(expired = false) {
   if (token && !expired) {
     fetch('/api/logout', { method: 'POST', headers: { Authorization: 'Bearer ' + token } }).catch(() => {});
   }
-  Object.assign(S, { me: null, priv: null, myPub: null, myFp: '', active: null, lastId: 0, known: {} });
+  Object.assign(S, { me: null, priv: null, myPub: null, myFp: '', active: null, lastId: 0, historyBefore: 0, known: {} });
   [S.users, S.bases, S.msgs, S.groups, S.queue, S.reading, S.drafts].forEach((m) => m.clear());
   S.seen.clear();
   Object.assign(S, { reads:{}, revision:'', directory:'', ready:false, nextGroup:null, recallWindowMs:0, clockOffset:0 });
@@ -674,6 +682,7 @@ async function syncState(r, token, gen) {
       draftStatus(name, '会话已变化，请核对后再发送');
     }
   }
+  if (r.historyBefore <= r.serverTime) applyRetention(r.historyBefore);
   S.directory = r.directory;
   S.reads = r.reads;
   notices.sync(S.reads, S.me, S.preferences);
@@ -689,8 +698,9 @@ async function syncState(r, token, gen) {
 }
 
 function remember(name, m) {
-  if (S.seen.has(m.id)) return;
-  S.seen.add(m.id);
+  // An acknowledgement can follow the poll that already delivered or expired it.
+  if (m.ts < S.historyBefore || S.seen.has(m.id) || (!m.recalled && m.id <= S.lastId)) return;
+  if (m.id > S.lastId) S.seen.add(m.id);
   if (m.reaction) {
     const target = S.msgs.get(name)?.find(item => item.id === m.reaction.id);
     if (applyReaction(target, m) && name === S.active) {
@@ -759,6 +769,8 @@ async function pollLoop() {
         if (!current(token) || gen !== S.pollGen) return;
         S.lastId = m.id; // Only advance after processing this ordered poll result.
       }
+      // Only sends ahead of the ordered poll cursor still need deduplication.
+      for (const id of S.seen) if (id <= S.lastId) S.seen.delete(id);
       if (!S.ready && r.messages.length < 200) { S.ready = true; scheduleCache(); }
       await liveChat.sync(r.live);
       if (!current(token) || gen !== S.pollGen) break;
@@ -801,6 +813,10 @@ function markRead() {
   S.reading.add(name);
   api('POST', '/api/read', { id: last.id }).then(() => {
     if (!current(token)) return;
+    if (last.ts < S.historyBefore || !S.msgs.get(name)?.includes(last)) {
+      S.reading.delete(name);
+      return markRead();
+    }
     const read = S.reads[name] ??= {};
     read[S.me] = Math.max(last.id, read[S.me] || 0);
     notices.dismiss(name, read[S.me]);
@@ -991,7 +1007,57 @@ function drawReactions(row, m) {
   }
   if (row.isConnected) timeline.restore(saved);
 }
+function discardReferences(name, removed) {
+  if (removed.has(reactionTarget?.id)) closeReactions();
+  for (const job of S.queue.get(name) || []) {
+    if (removed.has(job.reaction?.id)) clearPending(name, job.id);
+  }
+  const draft = S.drafts.get(name);
+  if (!removed.has(draft?.quoteId)) return;
+  delete draft.quote;
+  delete draft.quoteId;
+  if (!draft.text && !draft.file) S.drafts.delete(name);
+  if (S.active === name) renderDraft();
+}
+
+function applyRetention(before) {
+  if (!Number.isSafeInteger(before) || before <= S.historyBefore) return;
+  S.historyBefore = before;
+  // Initial sync does not load the old offline snapshot into S.msgs.
+  let updateCache = !S.revision && before > Date.now() - 7 * 86400000;
+  for (const [name, list] of S.msgs) {
+    const removed = new Set();
+    const kept = list.filter(m => {
+      if (m.ts >= before) return true;
+      removed.add(m.id);
+      notices.recall(name, m.id);
+      return false;
+    });
+    if (!removed.size) continue;
+    if (!isGroup(name)) updateCache = true;
+    if (kept.length) S.msgs.set(name, kept);
+    else S.msgs.delete(name);
+    discardReferences(name, removed);
+    if (S.active !== name) continue;
+    const saved = timeline.position();
+    // Leave unaffected players, previews and transfers mounted.
+    for (const row of $('messages').querySelectorAll('[data-message]')) {
+      const id = Number(row.dataset.message);
+      if (!removed.has(id)) continue;
+      releaseMedia(row, id);
+      row.remove();
+    }
+    timeline.restore(saved);
+    messageSearch.refresh();
+  }
+  if (updateCache) {
+    invalidateCache();
+    scheduleCache();
+  }
+}
+
 function applyRecall(name, event) {
+  if (event.ts < S.historyBefore) return;
   const { recalledId:id, from, ts, clientId } = event;
   notices.recall(name, id);
   const list = S.msgs.get(name);
@@ -999,25 +1065,8 @@ function applyRecall(name, event) {
   if (index >= 0 && list[index].recalled) return;
   const notice = { id, from, ts, recalled:true, text:(from === S.me ? '我' : from) + '撤回了一条消息' };
   if (from === S.me && clientId) clearPending(name, clientId);
-  if (reactionTarget?.id === id) closeReactions();
-  for (const job of S.queue.get(name) || []) {
-    if (job.reaction?.id === id) clearPending(name, job.id);
-  }
-  const draft = S.drafts.get(name);
-  if (draft?.quoteId === id) {
-    delete draft.quote;
-    delete draft.quoteId;
-    if (!draft.text && !draft.file) S.drafts.delete(name);
-    if (S.active === name) renderDraft();
-  }
-  if (!isGroup(name)) {
-    // Discard the stale snapshot synchronously even if the user signs out
-    // before its encrypted replacement has been written.
-    ++cacheRevision;
-    clearTimeout(cacheTimer);
-    try { if (cacheActive()) localStorage.setItem(cacheKey(S.me), ''); }
-    catch { toast('无法清理旧缓存，请手动清除'); }
-  }
+  discardReferences(name, new Set([id]));
+  if (!isGroup(name)) invalidateCache();
   if (index < 0) remember(name, notice);
   else {
     list[index] = notice;
