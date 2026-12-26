@@ -8,7 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prepareLink, parseLink, unpackLink } from '../public/device-link.js';
 import * as Q from '../public/qcrypto.js';
-import { create as backup, rehearse } from '../tools/backup.mjs';
+import { create as backup, rehearse, restore, verify } from '../tools/backup.mjs';
 import { testTemporary } from './temporary.mjs';
 import { testUploadRestarts } from './upload-restarts.mjs';
 import { testLargeFiles } from './large-files.mjs';
@@ -40,10 +40,10 @@ async function api(method, p, body, token) {
 
 let server;
 const dbFile = path.join(dataDir, 'db.json');
-async function start(experimentalMls = false, fileMiB = 8) {
+async function start(experimentalMls = false, fileMiB = 8, rootData = dataDir) {
   server = spawn(process.execPath, ['server.js'], {
     cwd: root,
-    env: { ...process.env, HOST: '127.0.0.1', PORT: '0', QCLB_DATA_DIR: dataDir,
+    env: { ...process.env, HOST: '127.0.0.1', PORT: '0', QCLB_DATA_DIR: rootData,
       QCLB_MAX_FILE_MIB:String(fileMiB), QCLB_INVITE: INVITE, QCLB_RETENTION_DAYS: '30', QCLB_EXPERIMENTAL_MLS: experimentalMls ? '1' : '0' },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
@@ -197,6 +197,16 @@ try {
     check('旧版真实密文和会话通过离线升级演练，源库未改动', result.after.messages === 2 &&
       result.after.users === 3 && result.after.sessions === snapshot.sessions &&
       fs.readFileSync(dbFile, 'utf8') === JSON.stringify(legacy));
+    const restored = path.join(trial, 'restored');
+    restore(target, restored, snapshot.sha256);
+    try {
+      await start(false, 8, path.join(restored, 'data'));
+      const feed = await api('GET', '/api/messages?revision=', null, bob.token);
+      check('独立恢复目录启动后旧会话可解密双方历史，原库与原快照不变', feed.status === 200 &&
+        feed.data.messages.length === 2 && (await Q.decryptMessage(bBase, feed.data.messages[0])).t === SECRET_1 &&
+        (await Q.decryptMessage(bBase, feed.data.messages[1])).t === SECRET_2 &&
+        verify(target, snapshot.sha256).messages === 2 && fs.readFileSync(dbFile, 'utf8') === JSON.stringify(legacy));
+    } finally { await stop(); }
   } finally { fs.rmSync(trial, { recursive:true, force:true }); }
   await start();
   const upgraded = await api('GET', '/api/messages?revision=', null, bob.token);

@@ -95,10 +95,16 @@ function counts(db) {
     invitations:Object.keys(db.invitations || {}).length, attachments:db.messages.filter(m => m.file).length };
 }
 
+function newLocation(root, output) {
+  const requested = path.resolve(output);
+  const dest = path.join(directory(path.dirname(requested)), path.basename(requested));
+  requireOutside(root, dest);
+  return dest;
+}
+
 export function create(source, output) {
   const root = directory(source);
-  const dest = path.join(directory(path.dirname(path.resolve(output))), path.basename(path.resolve(output)));
-  requireOutside(root, dest);
+  const dest = newLocation(root, output);
   const before = inventory(root);
   const db = database(root, before);
   fs.mkdirSync(dest, { mode:0o700 }); // exclusive, including after a previously interrupted run
@@ -131,6 +137,24 @@ function load(snapshot, expected) {
 export function verify(snapshot, expected) {
   const { sha256, files, db } = load(snapshot, expected);
   return { sha256, files:files.filter(x => !x.dir).length, ...counts(db) };
+}
+
+// Restore to a new, private parent only. Never merge into an existing tree,
+// start the server, or run migrations against the restored files.
+export function restore(snapshot, output, expected) {
+  requireCheck(typeof expected === 'string' && /^[a-f0-9]{64}$/.test(expected), '恢复需要单独保存的清单 SHA-256');
+  const root = directory(snapshot);
+  const dest = newLocation(root, output);
+  const original = load(root, expected);
+  fs.mkdirSync(dest, { mode:0o700 });
+  const staged = fs.mkdtempSync(path.join(dest, '.incomplete-'));
+  const copied = inventory(original.data, staged);
+  requireCheck(isDeepStrictEqual(copied, original.files) &&
+    isDeepStrictEqual(inventory(staged), original.files), '恢复副本与清单不一致');
+  const result = verify(root, expected);
+  // The final name is published only after the copy and source both verify.
+  fs.renameSync(staged, path.join(dest, 'data'));
+  return result;
 }
 
 async function upgrade(scratch, days) {
@@ -206,11 +230,14 @@ export async function rehearse(snapshot, expected, days = Number(process.env.QCL
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
-  const [command, root, arg, ...extra] = process.argv.slice(2);
+  const [command, root, ...args] = process.argv.slice(2);
   try {
-    requireCheck(root && !extra.length && ['create','verify','rehearse'].includes(command) &&
-      (command !== 'create' || arg), '用法：create 数据目录 新目录，或 verify|rehearse 备份目录 [清单摘要]');
-    const result = await ({ create, verify, rehearse })[command](root, arg);
+    const valid = (command === 'create' && args.length === 1 && args[0]) ||
+      (command === 'restore' && args.length === 2 && args[0]) ||
+      (['verify','rehearse'].includes(command) && args.length <= 1);
+    requireCheck(root && valid,
+      '用法为 create 数据目录 新目录、verify|rehearse 备份目录 [清单摘要] 或 restore 备份目录 新目录 清单摘要');
+    const result = await ({ create, verify, rehearse, restore })[command](root, ...args);
     console.log(JSON.stringify(result, null, 2));
   } catch (error) {
     console.error(error instanceof CheckError ? error.message : '操作失败，请检查目录、权限及可用空间。' + (error.code || ''));

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { create, verify, rehearse } from '../tools/backup.mjs';
+import { create, verify, rehearse, restore } from '../tools/backup.mjs';
 
 function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qclb-backup-test-'));
@@ -90,4 +90,54 @@ test('backup CLI reports counts and checksums without names or private values', 
   assert.equal(result.status, 0);
   assert.doesNotMatch(first.stdout + result.stdout, /alice|bob|private-test-value|other private file/);
   assert.equal(run('verify', dest, 'incorrect').status, 1);
+});
+
+test('restore publishes only verified files in a new private directory without running retention', t => {
+  const { root, dest, file, files } = fixture(t);
+  const upload = randomUUID(), progress = path.join(root, 'upload-progress');
+  fs.mkdirSync(progress);
+  fs.writeFileSync(path.join(progress, upload + '.json'), '{"offset":0}');
+  fs.writeFileSync(path.join(files, upload), 'partial data');
+  const created = create(root, dest);
+  const target = dest + '-restore';
+  assert.throws(() => restore(dest, target), /SHA-256/);
+  assert.throws(() => restore(dest, target, 'f'.repeat(64)), /摘要/);
+  assert.equal(fs.existsSync(target), false);
+  assert.throws(() => restore(dest, dest + '/data/restore', created.sha256), /之外/);
+  assert.throws(() => restore(dest, root, created.sha256), { code:'EEXIST' });
+  assert.deepEqual(restore(dest, target, created.sha256), created);
+  assert.deepEqual(fs.readdirSync(target), ['data']);
+  const data = path.join(target, 'data');
+  for (const f of ['db.json', 'attachments/' + file, 'attachments/' + upload,
+    'upload-progress/' + upload + '.json', 'extra/other']) {
+    assert.deepEqual(fs.readFileSync(path.join(data, f)), fs.readFileSync(path.join(root, f)));
+  }
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(target).mode & 0o077, 0);
+    assert.equal(fs.statSync(data).mode & 0o077, 0);
+    assert.equal(fs.statSync(path.join(data,'db.json')).mode & 0o077, 0);
+  }
+  fs.writeFileSync(path.join(data, 'db.json'), 'changed after restore');
+  assert.throws(() => restore(dest, target, created.sha256), { code:'EEXIST' });
+  assert.equal(fs.readFileSync(path.join(data, 'db.json'), 'utf8'), 'changed after restore');
+  assert.deepEqual(verify(dest, created.sha256), created);
+});
+
+test('restore CLI refuses an altered backup and never prints its data', t => {
+  const { root, dest } = fixture(t);
+  const { sha256 } = create(root, dest);
+  const target = dest + '-copy';
+  const run = (...args) => spawnSync(process.execPath, ['tools/backup.mjs', 'restore', dest, target, ...args],
+    { encoding:'utf8' });
+  assert.equal(run().status, 1);
+  const res = run(sha256);
+  assert.equal(res.status, 0);
+  assert.equal(JSON.parse(res.stdout).sha256, sha256);
+  assert.doesNotMatch(res.stdout + res.stderr, /alice|bob|private-test-value|other private file/);
+  fs.writeFileSync(path.join(dest, 'data/db.json'), 'damaged');
+  const next = dest + '-cannot-restore';
+  const failure = spawnSync(process.execPath, ['tools/backup.mjs', 'restore', dest, next, sha256], { encoding:'utf8' });
+  assert.equal(failure.status, 1);
+  assert.equal(fs.existsSync(next), false);
+  assert.doesNotMatch(failure.stdout + failure.stderr, /alice|bob|private-test-value|other private file/);
 });

@@ -194,7 +194,7 @@ Chat CI 会检查所有目标分支的 PR 和合入 main 的提交。新增客�
 3. 修改 service 文件中的 `QCLB_INVITE`，执行 `systemctl enable --now qclb-chat`
 4. 申请证书：`certbot certonly --nginx -d chat.0720xxz.com`；把 [deploy/nginx-qclb.conf](deploy/nginx-qclb.conf) 放进 `/etc/nginx/conf.d/`；执行 `nginx -t && systemctl reload nginx`
 5. 访问 https://chat.0720xxz.com 验证
-6. 停写并备份完整数据目录，包含附件、账号及认证数据。使用 `npm run backup -- create`、`verify` 和 `rehearse` 校验副本并离线演练，详见[升级说明](docs/CHAT-UPGRADE.md#离线备份和升级演练)。备份本身未额外加密，需限制访问。
+6. 停写并备份完整数据目录，包含附件、账号及认证数据。使用 `npm run backup -- create`、`verify` 和 `rehearse` 校验副本并离线演练，`restore` 可从校验通过的备份恢复到新目录，详见[升级说明](docs/CHAT-UPGRADE.md#离线备份和升级演练)。备份本身未额外加密，需限制访问。
 
 ## 安卓使用说明（主要使用场景）
 
