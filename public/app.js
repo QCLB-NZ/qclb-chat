@@ -3,12 +3,13 @@
 import { identityCode, drawCode, readCode } from './verify.js';
 import { parseLink, unpackLink } from './device-link.js';
 import { initDevices } from './devices.js';
+import { backupEnvelope, readBackup, initBackupCheck } from './backup.js';
 import * as Q from './qcrypto.js';
 
 const $ = (id) => document.getElementById(id);
 const LS_ID = (u) => `qclb.identity.${u}`;   // 口令封装后的私钥
 const LS_KNOWN = (u) => `qclb.known.${u}`;   // TOFU：已信任的联系人公钥指纹
-const LS_BACKUP = (u) => `qclb.backup.${u}`; // 是否已导出过密钥备份
+const LS_BACKUP = (u) => `qclb.backup.${u}`; // 最近实际验证过的备份指纹
 const USERNAME_RE = /^[a-z0-9][a-z0-9_.-]{2,31}$/;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -248,7 +249,7 @@ async function login(username, password) {
         localStorage.setItem(LS_KNOWN(username), JSON.stringify({ ...transfer.known, ...existing }));
         if (replacing) localStorage.removeItem(LS_BACKUP(username));
       } else {
-        localStorage.setItem(LS_BACKUP(username), '1');
+        localStorage.setItem(LS_BACKUP(username), localFp);
       }
     }
 
@@ -281,12 +282,7 @@ async function onImport(ev) {
       $('f-password').focus();
       return;
     }
-    if (file.size > 16384) throw new Error();
-    const blob = JSON.parse(await file.text());
-    if (blob.v !== 1 || !blob.username || !blob.ct || !blob.pub) throw new Error();
-    if (typeof blob.username !== 'string' || !USERNAME_RE.test(blob.username) || blob.proto !== Q.PROTO || blob.iter !== Q.PBKDF2_ITER ||
-        blob.pub.d !== undefined || Q.b64dec(blob.iv).length !== 12 || Q.b64dec(blob.salt).length !== 16)
-      throw new Error();
+    const blob = await readBackup(file);
     const fp = await Q.fingerprint(blob.pub);
     if (version !== importVersion) return;
     S.importedBlob = blob;
@@ -386,9 +382,10 @@ async function offlineRead() {
   } catch (err) { authMsg(err.name === 'Error' ? err.message : '缓存无法解锁，可能已损坏或更换密钥'); }
 }
 
-let closeDevices;
+let closeDevices, closeBackup;
 async function logout(expired = false) {
   closeDevices?.();
+  closeBackup?.();
   ++cacheRevision;
   clearTimeout(cacheTimer);
   const token = S.token;
@@ -430,7 +427,9 @@ async function enterChat() {
 
 function refreshBanners() {
   if (!S.me) return;
-  $('backup-warn').classList.toggle('hidden', !!localStorage.getItem(LS_BACKUP(S.me)));
+  const verified = localStorage.getItem(LS_BACKUP(S.me)) === S.myFp;
+  $('backup-warn').classList.toggle('hidden', verified);
+  $('backup-open').textContent = verified ? '备份已验证' : '验证备份';
   $('notify-tip').classList.toggle('hidden', !('Notification' in window) || Notification.permission !== 'default' || !S.swReg);
   $('install-tip').classList.toggle('hidden', !S.installPrompt);
 }
@@ -1023,16 +1022,19 @@ function trustCurrentPeer() {
 }
 
 function onExport() {
-  const raw = localStorage.getItem(LS_ID(S.me));
-  if (!raw) return toast('本机没有密钥');
+  let raw;
+  try {
+    const blob = backupEnvelope(JSON.parse(localStorage.getItem(LS_ID(S.me))));
+    if (blob.username !== S.me || blob.pub.x !== S.myPub.x || blob.pub.y !== S.myPub.y)
+      throw new Error();
+    raw = JSON.stringify(blob);
+  } catch { return toast('本机密钥缺失或已变更，无法导出当前身份'); }
   const url = URL.createObjectURL(new Blob([raw], { type: 'application/json' }));
   const a = document.createElement('a');
   a.href = url; a.download = `qclb-key-${S.me}.json`;
   document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-  localStorage.setItem(LS_BACKUP(S.me), '1');
-  refreshBanners();
-  toast('已请求下载，请确认备份文件已保存并妥善保管口令');
+  toast('已请求下载。保存后请点「验证备份」核对文件和口令。');
 }
 
 // ---------------- 启动 ----------------
@@ -1042,6 +1044,13 @@ async function init() {
     $('auth-submit').disabled = true;
     return;
   }
+  closeBackup = initBackupCheck({
+    session:() => ({ token:S.token, username:S.me, fp:S.myFp }),
+    verified:fp => {
+      localStorage.setItem(LS_BACKUP(S.me), fp);
+      refreshBanners();
+    },
+  });
   closeDevices = initDevices({ api, session:() => ({
     username:S.me, token:S.token, fp:S.myFp, known:S.known,
     identity:() => localStorage.getItem(LS_ID(S.me)),

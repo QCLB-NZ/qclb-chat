@@ -1,4 +1,5 @@
 """Account recovery in isolated browser profiles, using only the temporary test server."""
+import json
 from playwright.sync_api import expect
 
 
@@ -42,6 +43,28 @@ def test_recovery(browser, url, password):
     with original.expect_download() as download:
         original.click('#btn-export')
     backup = download.value.path().read_bytes()
+    # A download request is not proof that a usable file was saved.
+    expect(original.locator('#backup-warn')).to_be_visible()
+    original.click('#backup-open')
+    original.context.set_offline(True)
+
+    def verify_backup(file_bytes, secret, expected):
+        original.set_input_files('#backup-file', {'name':'david.json','mimeType':'application/json','buffer':file_bytes})
+        original.fill('#backup-password', secret)
+        original.click('#backup-check')
+        expect(original.locator('#backup-result')).to_contain_text(expected)
+        expect(original.locator('#backup-password')).to_have_value('')
+
+    verify_backup(b'{}', password, '不是有效')
+    verify_backup(json.dumps({**json.loads(backup),'username':'someone'}).encode(), password, '其他账号')
+    verify_backup(backup, 'wrong-unlock-password', '解锁失败')
+    expect(original.locator('#backup-warn')).to_be_visible()
+    verify_backup(backup, password, '验证通过')
+    original.click('#backup-close')
+    original.context.set_offline(False)
+    expect(original.locator('#backup-warn')).to_be_hidden()
+    assert original.evaluate("localStorage['qclb.identity.david']").encode() == backup
+
     restored = profile()
     authenticate(restored)
     with restored.expect_file_chooser() as chooser:
@@ -96,6 +119,13 @@ def test_recovery(browser, url, password):
     authenticate(new)
     expect(new.locator('#connection')).to_contain_text('已连接')
     expect(new.locator('#me-fp')).not_to_have_text(old_fp)
+    new.click('#backup-open')
+    new.set_input_files('#backup-file', {'name':'old.json','mimeType':'application/json','buffer':backup})
+    new.fill('#backup-password', password)
+    new.click('#backup-check')
+    expect(new.locator('#backup-result')).to_contain_text('指纹不一致')
+    new.click('#backup-close')
+    expect(new.locator('#backup-warn')).to_be_visible()
     assert len(updates) == 1 and pending(new) == 0
     authenticate(original)
     expect(original.locator('#recovery-local')).to_contain_text(old_fp)

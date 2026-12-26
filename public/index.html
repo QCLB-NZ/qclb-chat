@@ -50,12 +50,13 @@
         <div class="fp" title="我的公钥指纹，可与联系人线下核对">指纹 <code id="me-fp"></code></div>
         <div class="me-actions">
           <button id="btn-export" type="button">导出密钥备份</button>
+          <button id="backup-open" type="button">验证备份</button>
           <button id="cache-toggle" type="button">开启缓存</button>
           <button id="devices-open" type="button">设备</button>
           <button id="btn-logout" type="button">退出</button>
         </div>
       </header>
-      <div id="backup-warn" class="banner warn hidden">⚠ 本机密钥尚未备份。清除浏览器数据、手机管家“清理垃圾”都会导致私钥丢失。<button id="btn-backup-now" type="button">立即备份</button></div>
+      <div id="backup-warn" class="banner warn hidden">当前密钥的备份尚未验证。换设备或清除浏览器数据前，请导出并验证。<button id="btn-backup-now" type="button">立即备份</button></div>
       <div id="notify-tip" class="banner hidden">开启通知，切到后台时也能提醒新消息<button id="btn-notify" type="button">开启</button></div>
       <div id="install-tip" class="banner hidden">添加到主屏幕，像 App 一样全屏使用<button id="btn-install" type="button">安装</button></div>
       <div class="tools"><span id="connection" role="status">正在同步</span><button id="create-group">＋ 建群</button></div>
@@ -90,6 +91,19 @@
     </main>
   </section>
 
+  <dialog id="backup-dialog" aria-labelledby="backup-title">
+    <div class="dialog-head">
+      <h2 id="backup-title">验证已保存的备份</h2>
+      <button type="button" id="backup-close">关闭</button>
+    </div>
+    <p class="muted">选择已保存的备份并输入口令。仅在本机核对文件，不会导入、覆盖密钥或上传文件。</p>
+    <form id="backup-form">
+      <label>密钥备份文件<input type="file" id="backup-file" accept=".json,application/json" required></label>
+      <label>解锁口令<input type="password" id="backup-password" autocomplete="current-password" required minlength="8"></label>
+      <button type="submit" class="primary" id="backup-check">验证文件</button>
+    </form>
+    <p id="backup-result" role="status"></p>
+  </dialog>
   <dialog id="recovery-dialog" aria-labelledby="recovery-heading">
     <form method="dialog">
       <div class="dialog-head">

@@ -220,7 +220,7 @@ def run(browser, url, data):
         if (versions.length !== 1) return false;
         const cache = await caches.open(versions[0]);
         const urls = (await cache.keys()).map(r => new URL(r.url).pathname);
-        return ['/app.js','/verify.js','/devices.js','/device-link.js','/vendor/jsQR.js','/vendor/qrcode.js'].every(u => urls.includes(u)) && !urls.some(u => u.startsWith('/api/'));
+        return ['/app.js','/verify.js','/devices.js','/backup.js','/device-link.js','/vendor/jsQR.js','/vendor/qrcode.js'].every(u => urls.includes(u)) && !urls.some(u => u.startsWith('/api/'));
     }''')
     assert a.evaluate("localStorage.getItem('qclb.cache.v1.alice')") is None
     a.once('dialog', lambda dialog: dialog.accept())

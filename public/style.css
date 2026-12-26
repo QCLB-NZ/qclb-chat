@@ -151,3 +151,7 @@ button.danger { color:white; background:#b42334; border-color:#b42334; }
 #recovery-more summary { color:#ab2938; cursor:pointer; }
 #recovery-name { margin:4px 0 12px; }
 #recovery-dialog button { min-height:36px; }
+
+#backup-form label { display:block; margin-bottom:14px; }
+#backup-form input { margin-top:5px; }
+#backup-form button { width:100%; min-height:38px; }
