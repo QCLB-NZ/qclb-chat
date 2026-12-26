@@ -181,12 +181,20 @@ const publicUser = (u) => ({ username: u.username, pubKey: u.pubKey, keyUpdatedA
 /** @type {Set<{u:string, since:number, res:any, timer:any}>} */
 const waiters = new Set();
 
+// Messages are ordered by id, including recall events. Keep sparse inboxes cheap to resume.
+function firstMessageAfter(since) {
+  let lo = 0, hi = db.messages.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (db.messages[mid].id <= since) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 function messagesFor(username, since, modern, recalls, limit = 200) {
   const out = [];
-  // messages 按 id 递增，从尾部往前找到 since 之后的部分
-  let i = db.messages.length - 1;
-  while (i >= 0 && db.messages[i].id > since) i--;
-  for (let j = i + 1; j < db.messages.length && out.length < limit; j++) {
+  for (let j = firstMessageAfter(since); j < db.messages.length && out.length < limit; j++) {
     const m = db.messages[j];
     if (m.recalledId && !recalls) continue;
     if ((modern || !m.group) && includesUser(m, username)) out.push(forUser(m, username));
@@ -207,6 +215,9 @@ function answer(w, force) {
 }
 function notify(usernames) {
   const recipients = new Set(usernames);
+  for (const lease of alertLeases.values()) {
+    if (lease.poll && recipients.has(lease.username)) sendAlerts(lease, false);
+  }
   for (const w of waiters) if (recipients.has(w.u)) answer(w, false);
 }
 function directoryChanged() {
@@ -477,8 +488,94 @@ function endSessions(keys, next = db) {
   for (const key of keys) delete sessions[key];
   saveNow({ ...next, sessions });
   for (const [id, item] of deviceLinks) if (keys.has(item.owner)) removeLink(id);
+  for (const key of keys) closeAlert(alertSessions.get(key));
   for (const w of waiters) if (keys.has(w.sessionKey)) answer(w, true);
 }
+
+// Native notifications use a narrow, short-lived capability. The Android service
+// receives neither a login token nor the key the page uses to label muted chats.
+const alertLeases = new Map();
+const alertSessions = new Map();
+
+function closeAlert(lease) {
+  if (!lease || !alertLeases.delete(lease.key)) return;
+  alertSessions.delete(lease.sessionKey);
+  clearTimeout(lease.timer);
+  lease.tagKey.fill(0);
+  if (lease.poll) {
+    clearTimeout(lease.poll.timer);
+    send(lease.poll.res, 401, { error:'提醒授权已失效' });
+    lease.poll = null;
+  }
+}
+function liveAlert(lease) {
+  const session = lease && db.sessions[lease.sessionKey];
+  if (session && session.u === lease.username && session.exp > Date.now() &&
+      lease.expiresAt > Date.now() && alertLeases.get(lease.key) === lease) return true;
+  closeAlert(lease);
+  return false;
+}
+function authorizeAlert(req) {
+  const match = /^Bearer a1\.([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization || '');
+  const lease = match && alertLeases.get(sha256hex(match[1]));
+  if (!liveAlert(lease)) throw new HttpError(401, '提醒授权已失效');
+  return lease;
+}
+function sendAlerts(lease, force) {
+  const poll = lease.poll;
+  if (!poll || !liveAlert(lease)) return;
+  const events = [];
+  const user = lease.username;
+  const after = Math.max(poll.since, lease.floor);
+  for (let i = firstMessageAfter(after); i < db.messages.length && events.length < 100; i++) {
+    const m = db.messages[i];
+    if (m.from === user || m.recalledId || !includesUser(m, user)) continue;
+    const thread = m.group || [m.from, user].sort().join(':');
+    if ((db.reads[thread]?.[user] || 0) >= m.id) continue;
+    const tag = crypto.createHmac('sha256', lease.tagKey).update(m.group || m.from).digest('base64url');
+    events.push({ id:m.id, tag });
+  }
+  if (!force && !events.length) return;
+  clearTimeout(poll.timer);
+  lease.poll = null;
+  send(poll.res, 200, { events });
+}
+const alertRoutes = {
+  'POST /api/alerts': async req => {
+    const { username, sessionKey } = authUser(req);
+    if (limited('alerts:' + sessionKey, 12, 60_000)) throw new HttpError(429, '请稍后再开启提醒');
+    const ticket = crypto.randomBytes(32).toString('base64url');
+    const expiresAt = Math.min(db.sessions[sessionKey].exp, Date.now() + 6 * 3600_000);
+    const lease = { key:sha256hex(ticket), tagKey:crypto.randomBytes(32), sessionKey, username,
+      expiresAt, floor:db.nextId - 1, poll:null };
+    closeAlert(alertSessions.get(sessionKey));
+    lease.timer = setTimeout(() => closeAlert(lease), expiresAt - Date.now()).unref();
+    alertLeases.set(lease.key, lease);
+    alertSessions.set(sessionKey, lease);
+    return { ticket:'a1.' + ticket, tagKey:lease.tagKey.toString('base64'), expiresAt };
+  },
+  'GET /api/alerts': async (req, res, url) => {
+    const lease = authorizeAlert(req);
+    const since = Number(url.searchParams.get('since') || 0);
+    const wait = Number(url.searchParams.get('wait') || 0);
+    if (!Number.isSafeInteger(since) || since < 0 || !Number.isInteger(wait) || wait < 0 || wait > CFG.longPollMaxSec)
+      throw new HttpError(400, '提醒游标或等待时间错误');
+    if (lease.poll) throw new HttpError(409, '当前提醒仍在等待');
+    if (limited('alert-poll:' + lease.sessionKey, 240, 60_000)) throw new HttpError(429, '请稍后重试');
+    const poll = lease.poll = { since, res };
+    sendAlerts(lease, !wait);
+    if (lease.poll !== poll) return;
+    poll.timer = setTimeout(() => sendAlerts(lease, true), wait * 1000);
+    res.on('close', () => {
+      clearTimeout(poll.timer);
+      if (lease.poll === poll) lease.poll = null;
+    });
+  },
+  'DELETE /api/alerts': async req => {
+    closeAlert(authorizeAlert(req));
+    return { ok:true };
+  },
+};
 
 const sessionRoutes = {
   'GET /api/sessions': async req => {
@@ -587,12 +684,14 @@ const routes = {
     const removed = new Set(Object.keys(db.sessions).filter(key =>
       key !== me.sessionKey && db.sessions[key].u === me.username));
     endSessions(removed, { ...db, users: { ...db.users, [me.username]: updated } });
+    closeAlert(alertSessions.get(me.sessionKey));
     for (const [id, item] of deviceLinks) if (item.username === me.username) removeLink(id);
     directoryChanged();
     return { ok: true, user: publicUser(updated) };
   },
 
   ...sessionRoutes,
+  ...alertRoutes,
   ...linkRoutes,
   ...attachmentRoutes,
 

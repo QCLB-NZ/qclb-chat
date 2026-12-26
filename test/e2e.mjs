@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { prepareLink, parseLink, unpackLink } from '../public/device-link.js';
 import * as Q from '../public/qcrypto.js';
 import { testUploads } from './uploads.mjs';
+import { testAlerts, alertClient } from './alerts.mjs';
 import { testLeave } from './leave.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -333,6 +334,8 @@ try {
   check('撤回和重启不回退之前已读的位置', (await sync(alice)).reads.bob.bob === directId);
   await testUploads({ api, check, alice, bob, keys, base:BASE, pair:aBase, receiver:bBase, attachmentPath });
   await testLeave({ api, check, alice, bob, carol, keys, dir, sync });
+  await testAlerts({ api, check, alice, bob, carol, keys, dir, readDb:() => fs.readFileSync(dbFile, 'utf8') });
+  const alerts = alertClient(api);
 
   console.log('\n[会话] 多端登录、持久化和远程退出');
   async function signIn(client) {
@@ -355,12 +358,14 @@ try {
   check('拒绝退出其他账号的会话', (await revoke(bob.token, { id:aliceOther.id, auth:bob.auth })).status === 404);
   check('远程退出需再次验证口令', (await revoke(alice.token, { id:aliceOther.id, auth:bob.auth })).status === 403);
   check('拒绝模糊的退出范围', (await revoke(alice.token, { id:aliceOther.id, others:true, auth:alice.auth })).status === 400);
+  const alertPoll = alerts.poll((await alerts.issue(aliceSecond)).data.ticket, 0, 5);
   const otherPoll = api('GET', '/api/messages?since=999999&wait=5', null, aliceSecond);
   await new Promise(resolve => setTimeout(resolve, 100));
   const revokeTime = Date.now();
   const signout = await revoke(alice.token, { id:aliceOther.id, auth:alice.auth });
   check('退出指定会话立即终止在途轮询', signout.data.revoked === 1 &&
     (await otherPoll).status === 401 && Date.now() - revokeTime < 3000);
+  check('远程退出一并停止后台提醒', (await alertPoll).status === 401);
   check('退出后无法继续 API 操作', (await api('GET', '/api/me', null, aliceSecond)).status === 401);
   const aliceThird = await signIn(alice);
   await signIn(alice);
@@ -430,8 +435,11 @@ try {
   await api('POST', '/api/logout', null, receiver);
   check('签发端退出后旧码失效', (await relay('/receive', claim, alice.token)).status === 404);
   await postLink();
+  const originalAlert = (await alerts.issue(alice.token)).data.ticket;
   await stop();
   await start();
+  check('服务重启清空临时提醒授权', (await alerts.poll(originalAlert)).status === 401);
+  const beforeKey = (await alerts.issue(bob.token)).data.ticket;
   check('服务重启清空临时关联', !(await relay('/status', claim, alice.token)).data.active);
   const bobLink = await prepareLink(origin, bob.blob, {});
   check('换钥前可生成关联码', (await postLink(bobLink.request, bob.token)).status === 200);
@@ -446,9 +454,11 @@ try {
       (await api('PUT', '/api/keys', { auth:bob.auth, pubKey:newId.pubJwk, previous:keys.bob }, bob.token)).status === 500 &&
       (await api('GET', '/api/me', null, bobSecond)).data.pubKey.x === dir.bob.x);
   } finally { fs.rmdirSync(tmp); }
+  check('换钥未落盘时保留原提醒授权', (await alerts.poll(beforeKey)).status === 200);
   r = await api('PUT', '/api/keys', { auth: await Q.deriveAuth('bob', 'x-wrong-x'), pubKey: newId.pubJwk }, bob.token);
   check('换钥需要正确口令', r.status === 401);
   r = await api('PUT', '/api/keys', { auth: bob.auth, pubKey: newId.pubJwk }, bob.token);
+  check('身份换钥后停止当前设备的提醒授权', (await alerts.poll(beforeKey)).status === 401);
   check('bob 换钥成功', r.status === 200);
   check('换钥后清理当前设备签发的旧码',
     !(await relay('/status', { id:bobLink.request.id }, bob.token)).data.active);

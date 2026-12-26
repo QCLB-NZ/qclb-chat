@@ -132,6 +132,8 @@ Chat CI 会检查所有目标分支的 PR 和合入 main 的提交。新增客�
 | GET | /api/me | 当前用户 |
 | GET | /api/sessions | 查看当前账号的有效会话 |
 | POST | /api/sessions/revoke | 重新验证口令，退出指定或其他所有会话 |
+| POST | /api/alerts | 当前登录签发一个最长 6 小时的后台提醒凭证 |
+| GET / DELETE | /api/alerts | 用提醒凭证获取未读动态或停用提醒 |
 | GET | /api/users | 公钥目录 |
 | PUT | /api/keys | `{auth, pubKey}`，替换自己的公钥，需要再次验证口令 |
 | POST | /api/messages | `{to, salt, iv, ct}`，上传密文 |
