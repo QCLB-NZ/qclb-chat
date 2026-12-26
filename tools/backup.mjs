@@ -179,7 +179,8 @@ async function upgrade(scratch, days, fileMiB) {
   // Use the real startup and retention logic without opening any socket.
   const worker = new Worker(new URL('../server.js', import.meta.url), {
     workerData:{ checkUpgrade:true }, execArgv:[], stdout:true, stderr:true,
-    env:{ QCLB_DATA_DIR:scratch, QCLB_REQUIRE_DB:'1', QCLB_RETENTION_DAYS:String(days), QCLB_MAX_FILE_MIB:String(fileMiB) },
+    env:{ QCLB_DATA_DIR:scratch, QCLB_REQUIRE_DB:'1', QCLB_RETENTION_DAYS:String(days),
+      QCLB_SESSION_DAYS:process.env.QCLB_SESSION_DAYS ?? '7', QCLB_MAX_FILE_MIB:String(fileMiB) },
   });
   worker.stdout.resume();
   worker.stderr.resume();
@@ -220,9 +221,9 @@ function checkUploads(original, afterFiles, resumed) {
   return { records, resumed:resumed.size, discarded:records - resumed.size, confirmedBytes, truncatedBytes };
 }
 
-export async function rehearse(snapshot, expected, days = Number(process.env.QCLB_RETENTION_DAYS || 30),
+export async function rehearse(snapshot, expected, days = process.env.QCLB_RETENTION_DAYS ?? 30,
   fileMiB = process.env.QCLB_MAX_FILE_MIB || 8) {
-  requireCheck(Number.isFinite(days) && days >= 0, '保留天数无效');
+  requireCheck(String(days).trim() && Number.isFinite(Number(days)) && Number(days) >= 0, '保留天数无效');
   const original = load(snapshot, expected);
   requireOutside(directory(snapshot), directory(os.tmpdir()));
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'qclb-rehearsal-'));
@@ -231,6 +232,7 @@ export async function rehearse(snapshot, expected, days = Number(process.env.QCL
       isDeepStrictEqual(inventory(scratch), original.files), '临时副本与清单不一致');
     const startedAt = Date.now();
     const { resumed, maxAttachmentBytes } = await upgrade(scratch, days, fileMiB);
+    days = Number(days); // Keep the raw setting until the server has checked it.
     const upgradedFiles = inventory(scratch);
     const after = database(scratch, upgradedFiles);
     requireCheck(isDeepStrictEqual(original.db.users, after.users) && original.db.nextId === after.nextId &&
@@ -265,8 +267,13 @@ export async function rehearse(snapshot, expected, days = Number(process.env.QCL
       requireCheck(Object.keys(after[name]).every(key => Object.hasOwn(original.db[name] || {}, key)),
         '升级产生了额外登录会话或群邀请');
       for (const [key, entry] of Object.entries(original.db[name] || {})) {
-        const exp = name === 'sessions' ? entry.exp : entry.expiresAt;
+        const exp = name === 'sessions' ? entry?.exp : entry.expiresAt;
         const retained = after[name][key];
+        if (name === 'sessions' && (!Number.isFinite(exp) || exp > 8.64e15 ||
+            typeof entry.u !== 'string' || !Object.hasOwn(after.users, entry.u))) {
+          requireCheck(!Object.hasOwn(after.sessions, key), '无效的登录记录仍在会话表中');
+          continue;
+        }
         requireCheck(retained ? exp >= startedAt && isDeepStrictEqual(entry, retained) : exp <= endedAt,
           '登录会话或群邀请保留范围不正确');
       }

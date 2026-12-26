@@ -202,3 +202,27 @@ test('upgrade rehearsal uses the deployment file limit and verifies resumed ciph
   assert.equal(fs.statSync(path.join(files, large)).size, chunk + 59);
   assert.equal(verify(dest, sha256).sha256, sha256);
 });
+
+test('rehearsal follows production expiry settings and removes malformed sessions only in the copy', async t => {
+  const { root, dest } = fixture(t);
+  const dbFile = path.join(root, 'db.json');
+  const db = JSON.parse(fs.readFileSync(dbFile));
+  Object.assign(db.sessions, { empty:null, absent:{ u:'bob' }, badDate:{ u:'bob', exp:'tomorrow' },
+    unknown:{ u:'missing', exp:Date.now()+300000 } });
+  fs.writeFileSync(dbFile, JSON.stringify(db));
+  const { sha256 } = create(root, dest);
+  const run = options => spawnSync(process.execPath, ['tools/backup.mjs', 'rehearse', dest, sha256], {
+    env:options, encoding:'utf8',
+  });
+  for (const options of [{ QCLB_RETENTION_DAYS:' ' }, { QCLB_RETENTION_DAYS:'1e-1000' },
+                         { QCLB_SESSION_DAYS:'0' }]) assert.equal(run(options).status, 1);
+  const result = run({ QCLB_RETENTION_DAYS:'0.5', QCLB_SESSION_DAYS:'0.25' });
+  assert.equal(result.status, 0);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.retentionDays, 0.5);
+  assert.equal(report.before.sessions, 6);
+  assert.equal(report.after.sessions, 1);
+  assert.equal(report.after.messages, 1);
+  assert.equal(verify(dest, sha256).sessions, 6);
+  assert.deepEqual(JSON.parse(fs.readFileSync(dbFile)), db);
+});

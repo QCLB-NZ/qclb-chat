@@ -14,6 +14,15 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 // ---------------- 配置（环境变量） ----------------
+function daysSetting(name, fallback, allowZero = false) {
+  const input = (process.env[name] ?? String(fallback)).trim();
+  if (allowZero && /^0+(?:\.0+)?$/.test(input)) return 0;
+  const days = Number(input), ms = days * 86400_000;
+  if (!/^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(input) ||
+      !Number.isFinite(ms) || ms < 1 || Date.now() + ms > 8.64e15)
+    throw new Error(name + ' 天数无效，请检查配置');
+  return days;
+}
 const CFG = {
   host: process.env.HOST || '127.0.0.1',
   port: Number(process.env.PORT || 8787),
@@ -22,14 +31,17 @@ const CFG = {
   publicDir: path.join(__dirname, 'public'),
   invite: process.env.QCLB_INVITE || '',               // 非空则注册需要邀请码
   trustProxy: process.env.QCLB_TRUST_PROXY === '1',     // 在 nginx 后面时设为 1，读取 X-Real-IP
-  retentionDays: Number(process.env.QCLB_RETENTION_DAYS || 30),
-  sessionTtlMs: Number(process.env.QCLB_SESSION_DAYS || 7) * 86400_000,
+  retentionDays: daysSetting('QCLB_RETENTION_DAYS', 30, true),
+  sessionTtlMs: Math.floor(daysSetting('QCLB_SESSION_DAYS', 7) * 86400_000),
   maxBody: 128 * 1024,
   maxCiphertextB64: 48 * 1024,
   recallWindowMs: 2 * 60_000,
   longPollMaxSec: 30,
   experimentalMls: process.env.QCLB_EXPERIMENTAL_MLS === '1',
 };
+
+if (!Number.isInteger(CFG.port) || CFG.port < 0 || CFG.port > 65535)
+  throw new Error('PORT 端口号无效，请检查配置');
 
 // ---------------- 存储 ----------------
 const DB_FILE = path.join(CFG.dataDir, 'db.json');
@@ -242,12 +254,16 @@ function readJson(req) {
   });
 }
 
+function activeSession(session, now = Date.now()) {
+  return Number.isFinite(session?.exp) && session.exp > now && session.exp <= 8.64e15 && validUser(session.u);
+}
+
 function authUser(req) {
   const m = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization || '');
   if (!m) throw new HttpError(401, '未登录');
   const key = sha256hex(m[1]); // 数据库里只存 token 的哈希
   const s = db.sessions[key];
-  if (!s || s.exp <= Date.now() || !validUser(s.u)) {
+  if (!activeSession(s)) {
     if (s) { delete db.sessions[key]; save(); }
     throw new HttpError(401, '登录已过期');
   }
@@ -310,9 +326,10 @@ const revisions = new Map();
 let directory = crypto.randomUUID();
 const revision = u => directory + ':' + (revisions.get(u) || 0);
 const participants = m => m.group ? m.boxes.map(b => b.to) : [m.from, m.to];
+const currentMember = (m, u) => db.groups[m.group]?.members.includes(u) &&
+  m.version >= (db.groups[m.group].joined?.[u] ?? 1);
 const includesUser = (m, u) => m.group
-  ? db.groups[m.group]?.members.includes(u) &&
-    m.version >= (db.groups[m.group].joined?.[u] ?? 1) && m.boxes.some(b => b.to === u)
+  ? currentMember(m, u) && m.boxes.some(b => b.to === u)
   : m.from === u || m.to === u;
 const forUser = (m, u) => {
   if (!m.group) return m;
@@ -334,7 +351,7 @@ function syncFor(u) {
       if (pair.includes(u)) reads[pair.find(n => n !== u)] = positions;
     }
   }
-  return { revision: revision(u), directory, groups, reads, invitations:pendingInvites(u) };
+  return { revision: revision(u), directory, groups, reads, invitations:pendingInvites(u), historyBefore };
 }
 function changed(users) {
   for (const u of users) revisions.set(u, (revisions.get(u) || 0) + 1);
@@ -591,7 +608,7 @@ function activeLink(id) {
   const entry = deviceLinks.get(id);
   if (!entry) return;
   const session = db.sessions[entry.owner];
-  if (!session || session.exp <= Date.now() || entry.expiresAt <= Date.now()) {
+  if (!activeSession(session) || entry.expiresAt <= Date.now()) {
     removeLink(id);
     return;
   }
@@ -695,7 +712,7 @@ function closeAlert(lease) {
 }
 function liveAlert(lease) {
   const session = lease && db.sessions[lease.sessionKey];
-  if (session && session.u === lease.username && session.exp > Date.now() &&
+  if (activeSession(session) && session.u === lease.username &&
       lease.expiresAt > Date.now() && alertLeases.get(lease.key) === lease) return true;
   closeAlert(lease);
   return false;
@@ -991,7 +1008,7 @@ const sessionRoutes = {
     const now = Date.now();
     const sessions = [];
     for (const [key, s] of Object.entries(db.sessions)) {
-      if (s.u !== me.username || s.exp <= now) continue;
+      if (!activeSession(s, now) || s.u !== me.username) continue;
       sessions.push({ id: sessionHandle(key), current: key === me.sessionKey,
         device: s.device || '旧版客户端', createdAt: s.createdAt || null, expiresAt: s.exp });
     }
@@ -1349,32 +1366,53 @@ const server = http.createServer(async (req, res) => {
 });
 
 // 定期清理：过期会话、超过保留期的离线密文
+// This timestamp is a client hint only. The configured lifetime, never the
+// stored hint, controls deletion. Remember the boundary across policy changes.
+let historyBefore = Number.isSafeInteger(db.historyBefore) && db.historyBefore > 0 && db.historyBefore <= Date.now() &&
+  db.messages.every(m => m.ts >= db.historyBefore) ? db.historyBefore : 0;
 function housekeeping() {
   const now = Date.now();
-  let changed = false;
-  for (const [k, s] of Object.entries(db.sessions)) if (s.exp < now) { delete db.sessions[k]; changed = true; }
-  const expired = new Set();
+  let dirty = false;
+  for (const [k, s] of Object.entries(db.sessions)) {
+    if (activeSession(s, now)) continue;
+    delete db.sessions[k];
+    dirty = true;
+  }
+  const expired = new Set(), affected = new Set();
   if (CFG.retentionDays > 0) {
-    const cutoff = now - CFG.retentionDays * 86400_000;
+    const cutoff = Math.ceil(now - CFG.retentionDays * 86400_000);
     const before = db.messages.length;
-    for (const m of db.messages) if (m.ts < cutoff && m.file) expired.add(m.file);
-    db.messages = db.messages.filter((m) => m.ts >= cutoff);
-    if (db.messages.length !== before) changed = true;
+    db.messages = db.messages.filter(m => {
+      if (m.ts >= cutoff) return true;
+      if (m.file) expired.add(m.file);
+      for (const user of participants(m)) {
+        if (!m.group || currentMember(m, user)) affected.add(user);
+      }
+      return false;
+    });
+    historyBefore = Math.max(historyBefore, cutoff);
+    if (db.messages.length !== before) {
+      db.historyBefore = historyBefore;
+      dirty = true;
+    }
   }
   const retained = new Set(db.messages.map(m => m.recalledId ?? m.id));
   for (const [thread, positions] of Object.entries(db.reads)) {
     for (const [name, id] of Object.entries(positions)) {
       if (!retained.has(id) || (thread.startsWith('g:') && !db.groups[thread]?.members.includes(name))) {
         delete positions[name];
-        changed = true;
+        dirty = true;
+        for (const user of thread.startsWith('g:') ? db.groups[thread]?.members || [] : thread.split(':'))
+          affected.add(user);
       }
     }
     if (!Object.keys(positions).length) delete db.reads[thread];
   }
-  if (changed) {
+  if (dirty) {
     // Keep expired content inaccessible while persisting the deletion again.
     try { saveNow(); }
     catch (err) { save(); throw err; }
+    finally { if (affected.size) changed(affected); }
   }
   const linked = new Set(db.messages.map(m => m.file).filter(Boolean));
   for (const id of fs.readdirSync(fileDir)) {

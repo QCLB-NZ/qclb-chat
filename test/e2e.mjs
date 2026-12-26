@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 // 端到端测试：启动临时服务器，用与浏览器相同的 qcrypto.js 模拟 alice / bob / carol
 // 运行：npm test
 import { spawn } from 'node:child_process';
@@ -356,6 +356,14 @@ try {
   const snapshot = JSON.parse(fs.readFileSync(dbFile));
   snapshot.messages.find(m => m.id === 1).ts = Date.now() - 130000;
   snapshot.messages.find(m => m.id === id).ts = Date.now() - 31 * 86400000;
+  const invalidSessions = [null, { u:'alice' }, { u:'alice', exp:'tomorrow' },
+    { u:'alice', exp:String(Date.now()+3600000) }, { u:'missing', exp:Date.now()+3600000 }]
+    .map(record => {
+      const token = randomBytes(32).toString('base64url');
+      const key = createHash('sha256').update(token).digest('hex');
+      snapshot.sessions[key] = record;
+      return { token, key };
+    });
   fs.writeFileSync(dbFile, JSON.stringify(snapshot));
   const attachmentPath = name => path.join(dataDir, 'attachments', name);
   const past = new Date(Date.now() - 7200000);
@@ -365,6 +373,11 @@ try {
   fs.mkdirSync(blocked);
   fs.utimesSync(blocked, past, past);
   await start();
+  const oldResults = await Promise.all(invalidSessions.map(({ token }) => api('GET', '/api/me', null, token)));
+  check('损坏的会话和不存在账号的会话在启动时失效并移除',
+    oldResults.every(result => result.status === 401) &&
+    invalidSessions.every(({ key }) => !Object.hasOwn(persisted().sessions, key)) &&
+    (await api('GET', '/api/sessions', null, alice.token)).data.sessions.length === 1);
   check('过期密文、附件、回执一起清理', !(await sync(alice)).messages.some(m => m.id === id) &&
     !fs.existsSync(attachmentPath(file)) && !(await sync(alice)).reads[group]?.carol);
   check('单个附件清理失败后服务仍可用', fs.existsSync(blocked) &&

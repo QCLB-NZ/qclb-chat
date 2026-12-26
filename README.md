@@ -1,6 +1,6 @@
 # QCLB 端到端加密聊天（qclb-chat）
 
-> **v0.3.0 公开体验版** · [下载与校验](https://github.com/QCLB-NZ/qclb-chat/releases) · [网页版](https://chat.0720xxz.com)
+> **v0.3.1 公开体验版** · [下载与校验](https://github.com/QCLB-NZ/qclb-chat/releases) · [网页版](https://chat.0720xxz.com)
 > [开发交接](docs/CHAT-HANDOFF.md) · [协议说明](docs/CHAT-API.md) · [升级与回滚](docs/CHAT-UPGRADE.md) · [路线图](docs/ROADMAP.md)
 
 一个自建的团队内部通讯工具：消息在客户端用 WebCrypto 加密后才上传，服务器只保存密文与路由所需的元数据。
@@ -23,7 +23,7 @@
 
 见 [Android 构建与验证](android/README.md)。内置本次提交的静态前端，使用固定的 HTTPS 聊天 API。GitHub Actions 生成独立包名的调试版，仅供开发验证。
 
-**从公开 v0.2.0 升级到 v0.3.0 前，请先导出并验证密钥备份。** 这两次发布的调试包签名不同，无法常规覆盖安装。直接卸载会清除本机身份。请按[升级核对说明](android/README.md#升级前核对)操作。
+**升级 Android 前，请先导出并验证密钥备份。** 每次公开构建的调试签名可能不同，覆盖安装前请先核对签名。直接卸载会清除本机身份。请按[升级核对说明](android/README.md#升级前核对)操作。
 
 在支持提醒接口的服务器上登录后，打开「账号与设备 → 开启后台提醒」。应用使用 Android 前台服务直接连接自建接口，无需 FCM 或其他厂商服务。默认关闭，系统通知只显示有新动态。每次最长 6 小时，实际时长受系统和网络影响。可在通知栏或账号页停止。
 
@@ -145,6 +145,8 @@ npm test                            # 端到端测试：注册/登录/目录/收
 
 发送后两分钟内可以撤回自己发出的单聊或群消息，包括文件和语音。服务器按自己的时钟判断期限，删除原消息密文，取消附件下载权限。新客户端同步后在原位置显示撤回提示，同时清除这条消息的本机预览和未发送的草稿引用。
 
+服务端在启动时及随后每小时清理超出保留期的消息。新版客户端同步后会移除过期消息、搜索结果、图片预览和草稿中的相关引用，保留自行输入的草稿文字。开启本地缓存时会先清除包含过期单聊的旧快照，再异步加密当前内容。清理时间以服务端实际执行为准。
+
 离线设备在重新同步前可能仍保留内容。旧版客户端、已保存或转发的副本、已发送的引用、正在传输的文件和历史备份不能远程擦除。
 
 ## 开发与测试
@@ -185,8 +187,8 @@ Chat CI 会检查所有目标分支的 PR 和合入 main 的提交。新增客�
 | QCLB_EXPERIMENTAL_MLS | 0 | 设为 1 仅用于隔离环境验证[临时会话中转](docs/CHAT-API.md#实验性双端临时中转)，请保持生产关闭 |
 | QCLB_TRUST_PROXY | 0 | 部署在 nginx 后面时设为 1，限流按 X-Real-IP 统计 |
 | QCLB_MAX_FILE_MIB | 8 | 单文件明文上限，可设 8–64 的整数。超过 8 MiB 要求双方支持[分块加密](docs/CHAT-API.md#大文件分块加密)，请先阅读[升级说明](docs/CHAT-UPGRADE.md#大文件兼容性) |
-| QCLB_RETENTION_DAYS | 30 | 密文保留天数，0 表示永久保留 |
-| QCLB_SESSION_DAYS | 7 | 登录会话有效期（天） |
+| QCLB_RETENTION_DAYS | 30 | 密文保留天数，正数或 0，0 表示永久保留 |
+| QCLB_SESSION_DAYS | 7 | 新登录会话有效期（天），须为正数，支持小数，详见[期限设置](docs/CHAT-UPGRADE.md#保留期限与登录有效期) |
 | QCLB_DATA_DIR | ./data | 含 db.json、attachments/ 和 upload-progress/ 的数据目录，须在 public/ 之外 |
 | QCLB_REQUIRE_DB | 0 | 已有服务建议设为 1，缺少 db.json 时停止启动，详见[数据目录检查](docs/CHAT-UPGRADE.md#启动时的数据目录检查) |
 
