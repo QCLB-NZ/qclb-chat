@@ -1,0 +1,98 @@
+import { readInvitation } from './invitations.js';
+
+const $ = id => document.getElementById(id);
+
+export function initGroupInbox({ api, account, title, getBase, checkedKeys, refresh }) {
+  const dialog = $('invites-dialog'), list = $('invites-list'), error = $('invites-error');
+  let pending = [], generation = 0, busy = false;
+
+  function close() {
+    generation++;
+    dialog.close();
+    list.replaceChildren();
+    error.textContent = '';
+  }
+  async function resolve(item, action) {
+    if (busy || !pending.includes(item)) return;
+    const { token } = account();
+    if (action === 'accept') {
+      try { checkedKeys([item.from]); }
+      catch (e) { error.textContent = e.message; return; }
+    }
+    busy = true;
+    error.textContent = '正在处理…';
+    try {
+      await api('POST', '/api/groups/invites/resolve',
+        { group:item.group, id:item.id, action }, AbortSignal.timeout(15000));
+      if (account().token !== token) return;
+      close();
+      refresh(action === 'accept' ? item.group : null);
+    } catch (e) {
+      if (account().token !== token) return;
+      error.textContent = e.status === 404 ? '邀请已失效或已处理' : e.message;
+      refresh(null);
+    } finally {
+      if (account().token === token) busy = false;
+    }
+  }
+  function button(label, item, action) {
+    const el = document.createElement('button');
+    el.type = 'button';
+    el.textContent = label;
+    if (action === 'accept') el.className = 'primary';
+    el.onclick = () => resolve(item, action);
+    return el;
+  }
+  async function draw() {
+    const run = ++generation;
+    const { me } = account();
+    const fragment = document.createDocumentFragment();
+    for (const item of pending) {
+      const row = document.createElement('li');
+      const heading = document.createElement('strong');
+      const sub = document.createElement('p');
+      const actions = document.createElement('div');
+      const expires = new Date(item.expiresAt).toLocaleString('zh-CN', {
+        month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit',
+      });
+      if (item.to === me) {
+        try {
+          checkedKeys([item.from]);
+          const plain = await readInvitation(item, me, getBase);
+          if (run !== generation) return;
+          heading.textContent = plain.title;
+          sub.textContent = item.from + ' 邀请你加入 · 加入后 ' + plain.size + ' 人';
+          actions.append(button('接受邀请', item, 'accept'));
+        } catch {
+          heading.textContent = '来自 ' + item.from + ' 的邀请';
+          sub.textContent = '邀请无法核验，请先核对群主指纹或请对方重新邀请。';
+        }
+        actions.append(button('拒绝', item, 'decline'));
+      } else {
+        heading.textContent = title(item.group);
+        sub.textContent = '等待 ' + item.to + ' 确认';
+        actions.append(button('撤回邀请', item, 'cancel'));
+      }
+      const time = document.createElement('small');
+      time.textContent = expires + ' 到期';
+      row.append(heading, sub, time, actions);
+      fragment.append(row);
+    }
+    if (run === generation && dialog.open) list.replaceChildren(fragment);
+  }
+  $('invites-close').onclick = dialog.oncancel = close;
+  $('invites-open').onclick = () => {
+    dialog.showModal();
+    draw();
+  };
+  function sync(items) {
+    if (!account().token) busy = false;
+    if (items.length === pending.length && items.every((item, i) => item.id === pending[i].id)) return;
+    pending = items;
+    $('invites-open').hidden = !items.length;
+    $('invites-open').textContent = '群邀请 · ' + items.length;
+    if (!items.length) close();
+    else if (dialog.open) draw();
+  }
+  return { sync, outgoing:group => pending.find(item => item.group === group && item.from === account().me) };
+}

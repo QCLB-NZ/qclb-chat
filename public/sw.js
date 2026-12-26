@@ -1,7 +1,7 @@
 // QCLB Service Worker：让安卓可“添加到主屏幕”以独立 App 方式运行，并负责系统通知。
 // 只缓存静态外壳；/api/* 一律直连网络，绝不缓存（密文也不进缓存）。
-const VERSION = 'qclb-shell-v17';
-const SHELL = ['/', '/index.html', '/style.css', '/app.js', '/qcrypto.js', '/verify.js', '/devices.js', '/backup.js', '/device-link.js', '/voice.js', '/reactions.js', '/drafts.js', '/upload.js', '/preferences.js', '/vendor/qrcode.js', '/vendor/jsQR.js', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png'];
+const VERSION = 'qclb-shell-v29';
+const SHELL = ['/', '/index.html', '/style.css', '/app.js', '/contacts.js', '/timeline.js', '/message-search.js', '/group-members.js', '/invitations.js', '/group-inbox.js', '/qcrypto.js', '/verify.js', '/devices.js', '/backup.js', '/device-link.js', '/voice.js', '/android-documents.js', '/android-alerts.js', '/reactions.js', '/drafts.js', '/upload.js', '/preferences.js', '/vendor/qrcode.js', '/vendor/jsQR.js', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(VERSION).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

@@ -11,6 +11,9 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
 from browser_recovery import test_recovery
 from browser_voice import test_voice
+from browser_timeline import test_timeline, test_search
+from browser_invites import test_invites
+from browser_moderation import test_moderation
 from browser_upload import test_upload
 
 root = Path(__file__).resolve().parents[1]
@@ -170,7 +173,9 @@ def run(browser, url, data):
     expect(a.locator('blockquote')).to_contain_text('private text')
     a.click('#find')
     a.fill('#query', 'reply')
-    expect(a.locator('.bubble')).to_have_count(1)
+    expect(a.locator('#search-hits button')).to_have_count(1)
+    expect(a.locator('#search-hits mark')).to_have_text('reply')
+    expect(a.locator('#messages')).to_be_hidden()
     a.click('#find')
     # Stay online throughout. Retrying must reuse the identical encrypted request.
     attempts = []
@@ -201,6 +206,8 @@ def run(browser, url, data):
     expect(b.locator('#draft')).not_to_be_visible()
     expect(b.locator('#messages')).not_to_contain_text('temporary message')
     print('direct recall, reconnect and draft quote cleanup OK', flush=True)
+    test_timeline(a, b, send)
+    test_search(a, b, send)
     for page in (a, b):
         page.click('#conversation-settings')
         page.check('#pref-pin')
@@ -223,6 +230,32 @@ def run(browser, url, data):
     expect(b.locator('.muted-count')).to_have_text('1')
     expect(b.locator('#contacts')).not_to_contain_text('retry after offline')
     print('direct, mobile, drafts, read, quote, search, retry OK',flush=True)
+    # The unread count represents conversations. Hidden previews stay private in all filters.
+    b.click('[data-filter=unread]')
+    expect(b.locator('#unread-total')).to_have_text('1')
+    expect(b.locator('#contacts li')).to_have_count(1)
+    expect(b.locator('[data-thread=alice]')).to_contain_text('已隐藏预览')
+    expect(b.locator('[data-thread=alice] time')).to_have_count(1)
+    b.fill('#contact-filter', 'no_match')
+    expect(b.locator('#contacts-empty')).to_contain_text('没有匹配')
+    b.keyboard.press('Escape')
+    b.keyboard.press('ArrowDown')
+    expect(b.locator('[data-thread=alice]')).to_be_focused()
+    b.keyboard.press('Enter')
+    expect(b.locator('#peer-name')).to_have_text('alice')
+    expect(b.locator('#contacts-empty')).to_have_text('暂无未读消息')
+    b.fill('#send-text', 'filter draft')
+    b.keyboard.press('Control+k')
+    expect(b.locator('#contact-filter')).to_be_focused()
+    expect(b.locator('[data-filter=all]')).to_have_attribute('aria-pressed', 'true')
+    b.fill('#contact-filter', 'ALICE')
+    b.keyboard.press('Enter')
+    expect(b.locator('#send-text')).to_have_value('filter draft')
+    b.fill('#send-text', '')
+    b.click('#btn-back')
+    b.fill('#contact-filter', '')
+    b.click('[data-filter=groups]')
+    expect(b.locator('#contacts-empty')).to_have_text('还没有群聊')
     a.click('#create-group')
     a.fill('#group-title','Secret team')
     a.check('#members input[value=bob]')
@@ -231,13 +264,13 @@ def run(browser, url, data):
     send(a, 'before joining')
     expect(a.locator('#contacts li').first).to_contain_text('bob')
     expect(a.locator('#contacts li').first).to_contain_text('置顶')
+    expect(b.locator('#contacts li')).to_have_count(1)
+    expect(b.locator('#contacts [data-thread=alice]')).to_have_count(0)
+    b.click('[data-filter=all]')
     contact(b, 'Secret team')
     expect(b.locator('.bubble')).to_have_text('before joining')
-    a.click('#group-edit')
-    a.check('#members input[value=carol]')
-    a.click('#group-save')
-    expect(a.locator('#peer-fp')).to_contain_text('3 位')
-    contact(c,'Secret team')
+    print('unread filters, live group updates, mobile keyboard navigation and privacy OK', flush=True)
+    test_invites(a, b, c)
     expect(c.locator('.bubble')).to_have_count(0)
     a.locator('.meta').first.get_by_text('回应').click()
     expect(a.locator('#toast')).to_contain_text('新成员无法查看')
@@ -282,6 +315,11 @@ def run(browser, url, data):
     with c.expect_download() as download:
         c.get_by_text('下载 · secret-doc.txt').click()
     assert download.value.path().read_bytes() == b'file content test'*16000
+    c.click('#find')
+    c.fill('#query', 'DOC.TXT')
+    expect(c.locator('#search-hits mark')).to_have_text('doc.txt')
+    c.click('#search-hits button')
+    expect(c.locator('#messages .located')).to_contain_text('保存 · secret-doc.txt')
     assert len(expired) == 1
     b.unroute('**/api/messages', expire_once)
     print('group, new member, encrypted image and file OK',flush=True)
@@ -294,6 +332,7 @@ def run(browser, url, data):
         expect(page.locator('.bubble audio')).to_have_count(0)
     print('group recall and audio disposal OK', flush=True)
     test_upload(b, c)
+    test_moderation(a, b, c)
     a.click('#group-edit')
     a.uncheck('#members input[value=bob]')
     a.click('#group-save')
@@ -308,6 +347,10 @@ def run(browser, url, data):
     expect(a.locator('#peer-fp')).to_contain_text('3 位')
     contact(b, 'Secret team')
     expect(b.locator('.bubble')).to_have_count(0)
+    b.click('#group-edit')
+    expect(b.locator('#members button')).to_have_count(0)
+    expect(b.locator('#group-policy')).to_be_empty()
+    b.click('#group-cancel')
     send(a, 'after rejoin')
     expect(b.locator('.bubble')).to_have_text('after rejoin')
     expect(a.locator('[data-sent]').last).to_have_text('2 人已读')
@@ -508,8 +551,11 @@ def run(browser, url, data):
         if f.is_file():
             raw = f.read_bytes()
             for needle in [b'private text', b'Secret team', b'after removal', b'secret-doc', b'file content test',
-                           b'voice caption', b'unsent draft', '👍'.encode(), '🎉'.encode(), png]:
+                           b'voice caption', b'preserved while muted', b'unsent draft', b'literal [.*]', png]:
                 assert needle not in raw
+            # Check the short UTF-8 emoji in JSON. Four bytes can occur by chance in large binary uploads.
+            if f.name == 'db.json':
+                assert all(symbol.encode() not in raw for symbol in ('👍', '🎉', '表情回应'))
     print('removal, re-login, encrypted storage OK')
 
 
