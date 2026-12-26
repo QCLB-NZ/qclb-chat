@@ -57,7 +57,6 @@ form#auth-form button { width: 100%; padding: 8px; margin-top: 4px; }
 .me-actions { display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); gap:8px; }
 .me-actions button { min-height:44px; }
 #btn-logout { grid-column:1/-1; color:#ad342b; }
-.filter { margin: 10px; width: calc(100% - 20px); }
 .contacts { list-style:none; margin:0; padding:4px 8px max(8px,env(safe-area-inset-bottom)); overflow-y:auto; flex:1; }
 .contacts li { padding:12px 8px; cursor:pointer; display:flex; align-items:center; gap:11px; border-radius:12px; }
 .contacts li::before { content:attr(data-initial); color:#255aa8; background:#e3eeff; }
@@ -104,7 +103,12 @@ form#auth-form button { width: 100%; padding: 8px; margin-top: 4px; }
 .back { display: none; padding: 0 8px; }
 .key-warn { background: #ffebe9; color: #82071e; padding: 10px 16px; border-bottom: 1px solid #ffcecb; }
 .key-warn button { margin-left: 8px; }
-.messages { list-style:none; margin:0; padding:24px; overflow-y:auto; flex:1; display:flex; flex-direction:column; gap:12px; }
+.timeline { position:relative; display:flex; flex:1; min-height:0; }
+#jump-latest { position:absolute; bottom:12px; right:16px; color:#1259ba; background:white; border:1px solid #cadaf2; box-shadow:0 3px 14px #25467426; border-radius:24px; min-height:38px; padding:7px 13px; font-size:13px; font-weight:500; }
+#jump-latest:hover { background:#edf4ff; }
+#jump-latest svg { width:16px; height:16px; margin-left:6px; vertical-align:middle; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; }
+.messages:focus-visible { outline:2px solid #99bfef; outline-offset:-2px; }
+.messages { min-width:0; overscroll-behavior:contain; list-style:none; margin:0; padding:24px; overflow-y:auto; flex:1; display:flex; flex-direction:column; gap:12px; }
 .messages li { max-width: 70%; align-self: flex-start; }
 .messages li.mine { align-self: flex-end; text-align: right; }
 .messages li.recalled { align-self:center; color:#596779; font-size:12px; text-align:center; overflow-wrap:anywhere; }
@@ -180,12 +184,39 @@ form#auth-form button { width: 100%; padding: 8px; margin-top: 4px; }
 dialog { border:none; border-radius:16px; padding:20px; width:min(420px,94vw); color:inherit; }
 dialog::backdrop { background:#12264366; }
 dialog h2 { margin-top:0; font-size:19px; }
+#invites-open { margin:8px 14px 0; padding:8px 12px; text-align:left; background:#edf4ff; color:#195abf; border:none; border-radius:10px; }
+#invites-list { list-style:none; padding:0; margin:0; max-height:54dvh; overflow:auto; }
+#invites-list li { border-top:1px solid #d8dee4; padding:12px 0; overflow-wrap:anywhere; }
+#invites-list p { margin:4px 0; }
+#invites-list small { color:#5b6d84; }
+#invites-list li div { display:flex; gap:8px; margin-top:10px; }
+#invites-error:empty { display:none; }
+#invites-error { color:#a34427; }
+#group-invite-tip { font-size:13px; }
+#members .invite-action { color:#175dc3; }
 #members { overflow:auto; max-height:42dvh; }
-#members label { display:flex; align-items:center; gap:9px; padding:10px; border-bottom:1px solid #eaeef2; overflow-wrap:anywhere; }
+#members [data-member] { display:flex; gap:5px; align-items:center; padding:5px 0; border-bottom:1px solid #eaeef2; }
+#members label { display:flex; align-items:center; flex:1; gap:7px; min-width:0; padding:8px 0; overflow-wrap:anywhere; }
+#members button { flex:none; padding:4px 8px; min-height:34px; font-size:13px; }
+#members .admin-role[aria-pressed=true] { color:#1655b6; background:#eaf2ff; border-color:#7eadf5; }
+#members .muted-member, #members .mute-action { color:#ac451d; font-size:13px; }
+#group-policy:empty { display:none; }
+#group-policy { font-size:13px; margin:8px 0; }
 #members input { width:18px; height:18px; flex:none; }
 #group-form .tools { padding:0; }
 #messages:empty::before { content:'还没有消息'; margin:auto; color:#63738b; }
-#messages.searching:empty::before { content:'没有匹配的消息'; }
+#message-search:not([hidden]) { display:flex; align-items:center; gap:3px; padding:7px 10px; background:#fff; border-bottom:1px solid #e1e7ef; }
+#message-search input { flex:1; min-width:0; border:0; background:#eff4fa; padding:8px 10px; border-radius:10px; }
+#search-count { font-size:12px; color:#4d6079; font-variant-numeric:tabular-nums; padding:0 4px; white-space:nowrap; }
+#message-search button { width:34px; height:36px; border:0; padding:6px; color:#235fae; }
+#message-search svg { width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; vertical-align:middle; }
+#search-hits { flex:1; min-width:0; overflow:auto; padding:12px; text-align:center; color:#536982; }
+#search-hits button { display:block; width:100%; padding:10px 14px; margin-bottom:6px; text-align:left; border:1px solid transparent; border-radius:12px; color:#203455; overflow-wrap:anywhere; }
+#search-hits [aria-current] { background:#e9f2ff; border-color:#649bf3; }
+#search-hits small { display:block; margin-bottom:4px; color:#536982; }
+#search-hits mark { background:#ffe9a1; color:#422c02; border-radius:3px; }
+#messages .located .bubble { outline:3px solid #d79012; outline-offset:3px; }
+#messages .located:focus { outline:none; }
 @media(max-width:700px){ .conv-head .fp {padding-left:0} .heading button {flex:none} }
 #verify-dialog { overflow-wrap:anywhere; }
 #verify-code { display:block; width:min(100%, 280px); margin:auto; image-rendering:pixelated; }

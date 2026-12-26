@@ -3,6 +3,7 @@
 // 服务器职责：账号认证、公钥目录、密文存储与转发（长轮询）、离线缓存。
 // 服务器永远拿不到：消息明文、用户私钥、用户原始口令（客户端只发送 PBKDF2 派生出的认证值）。
 
+import { parentPort, workerData } from 'node:worker_threads';
 import { isDeepStrictEqual } from 'node:util';
 import http from 'node:http';
 import fs from 'node:fs';
@@ -33,7 +34,7 @@ const DB_FILE = path.join(CFG.dataDir, 'db.json');
 fs.mkdirSync(CFG.dataDir, { recursive: true });
 
 /** @type {{users:Object<string,any>, sessions:Object<string,any>, messages:any[], nextId:number}} */
-let db = { groups: {}, reads: {}, users: {}, sessions: {}, messages: [], nextId: 1 };
+let db = { invitations: {}, groups: {}, reads: {}, users: {}, sessions: {}, messages: [], nextId: 1 };
 if (fs.existsSync(DB_FILE)) {
   db = { ...db, ...JSON.parse(fs.readFileSync(DB_FILE, 'utf8')) };
 }
@@ -254,7 +255,7 @@ function syncFor(u) {
       if (pair.includes(u)) reads[pair.find(n => n !== u)] = positions;
     }
   }
-  return { revision: revision(u), directory, groups, reads };
+  return { revision: revision(u), directory, groups, reads, invitations:pendingInvites(u) };
 }
 function changed(users) {
   for (const u of users) revisions.set(u, (revisions.get(u) || 0) + 1);
@@ -286,6 +287,16 @@ function groupCipher(body, members) {
 function groupId(id) {
   return typeof id === 'string' && /^g:[a-f0-9-]{36}$/.test(id);
 }
+// Admins are appointed in an owner-authored group profile. Muting is a
+// separate server-side posting rule and never changes message recipients.
+function groupPolicy(old, owner, members, admins) {
+  if (!Array.isArray(admins) || admins.length >= members.length ||
+      admins.some((name,i) => !members.includes(name) || name === owner || (i && name <= admins[i-1])))
+    throw new HttpError(400, '管理员须是不同的普通群成员，并按账号排序');
+  const muted = (old?.muted || []).filter(name => members.includes(name) && !admins.includes(name));
+  return { admins, muted, moderationVersion:old?.moderationVersion || 0 };
+}
+
 const filePattern = /^[a-f0-9-]{36}$/;
 const fileDir = path.join(CFG.dataDir, 'attachments');
 fs.mkdirSync(fileDir, { recursive: true });
@@ -577,6 +588,112 @@ const alertRoutes = {
   },
 };
 
+// One proposal per group. The owner pre-encrypts the next roster, but it
+// grants no access until the named recipient accepts the same proposal.
+const inviteTtl = 24 * 3600_000;
+function pendingInvites(user) {
+  const result = [];
+  const now = Date.now();
+  for (const { group, id, from, to, version, note, expiresAt } of Object.values(db.invitations)) {
+    if (expiresAt <= now || (user !== from && user !== to)) continue;
+    result.push({ group, id, from, to, version, expiresAt, ...(user === to ? { note } : {}) });
+  }
+  return result;
+}
+function expireInvites() {
+  const invitations = { ...db.invitations };
+  const users = new Set();
+  for (const entry of Object.values(invitations)) {
+    if (entry.expiresAt > Date.now()) continue;
+    delete invitations[entry.group];
+    users.add(entry.from);
+    users.add(entry.to);
+  }
+  if (users.size) {
+    saveNow({ ...db, invitations });
+    changed(users);
+  }
+}
+function publishGroup(updated) {
+  const { group, members } = updated;
+  const positions = { ...db.reads[group] };
+  for (const name of Object.keys(positions)) if (!members.includes(name)) delete positions[name];
+  const reads = { ...db.reads };
+  if (Object.keys(positions).length) reads[group] = positions;
+  else delete reads[group];
+  const recipients = new Set([...members, ...(db.groups[group]?.members || [])]);
+  const invitations = { ...db.invitations };
+  if (invitations[group]) {
+    recipients.add(invitations[group].to);
+    delete invitations[group];
+  }
+  saveNow({ ...db, groups:{ ...db.groups, [group]:updated }, invitations, reads });
+  changed(recipients);
+}
+
+const inviteRoutes = {
+  'POST /api/groups/invites': async req => {
+    const body = await readJson(req);
+    const { username:from } = authUser(req);
+    const { id, group, to, version } = body;
+    const old = groupId(group) && db.groups[group];
+    if (!old || !old.members.includes(from)) throw new HttpError(404, '群聊不存在');
+    if (old.from !== from) throw new HttpError(403, '仅群主可以邀请成员');
+    if (typeof id !== 'string' || !filePattern.test(id) || !validUser(to) || old.members.includes(to))
+      throw new HttpError(400, '邀请对象或编号无效');
+    if (old.members.length >= 24) throw new HttpError(409, '群成员已达上限');
+    if (version !== old.version + 1) throw new HttpError(409, '群资料已更新，请重新打开');
+    const members = [...old.members, to].sort();
+    const sealed = groupCipher(body, members);
+    const note = ciphertext(body.note || {});
+    if (note.ct.length > 4096) throw new HttpError(400, '邀请内容过长');
+    const now = Date.now();
+    const active = db.invitations[group];
+    if (active?.expiresAt > now) {
+      if (active.id === id && active.to === to && isDeepStrictEqual(active.note, note) &&
+          isDeepStrictEqual(active.sealed, sealed)) return { id, expiresAt:active.expiresAt };
+      throw new HttpError(409, '本群已有待处理邀请，请先撤销或等待对方处理');
+    }
+    const entries = Object.values(db.invitations).filter(i => i.expiresAt > now);
+    if (entries.length >= 256 || entries.filter(i => i.to === to || i.from === from).length >= 24 ||
+        limited('invite:' + from, 20, 60000)) throw new HttpError(429, '邀请过多，请稍后重试');
+    const keys = Object.fromEntries(members.map(name => [name, body.keys[name]]));
+    const expiresAt = now + inviteTtl;
+    const entry = { group, id, from, to, version, expiresAt, note, sealed, keys };
+    saveNow({ ...db, invitations:{ ...db.invitations, [group]:entry } });
+    changed(new Set([from, to, ...(active ? [active.to] : [])]));
+    return { id, expiresAt };
+  },
+
+  'POST /api/groups/invites/resolve': async req => {
+    const { group, id, action } = await readJson(req);
+    const { username } = authUser(req);
+    const entry = groupId(group) && db.invitations[group];
+    if (!entry || entry.id !== id || entry.expiresAt <= Date.now() ||
+        (username !== entry.from && username !== entry.to)) throw new HttpError(404, '群邀请已过期或不存在');
+    if (!['accept','decline','cancel'].includes(action)) throw new HttpError(400, '未知邀请操作');
+    if (username !== (action === 'cancel' ? entry.from : entry.to))
+      throw new HttpError(403, '不能代替对方处理邀请');
+    if (action !== 'accept') {
+      const invitations = { ...db.invitations };
+      delete invitations[group];
+      saveNow({ ...db, invitations });
+      changed([entry.from, entry.to]);
+      return { ok:true };
+    }
+    const old = db.groups[group];
+    const { from, to, version } = entry;
+    if (!old || old.from !== from || old.version + 1 !== version || old.members.includes(to) || old.members.length >= 24)
+      throw new HttpError(409, '群资料已更新，请重新邀请');
+    const members = [...old.members, to].sort();
+    checkKeys(entry.keys, members);
+    const joined = Object.fromEntries(members.map(name => [name, name === to ? version : old.joined?.[name] ?? 1]));
+    const policy = groupPolicy(old, from, members, old.admins || []);
+    publishGroup({ group, members, joined, version, from, ...policy, ...entry.sealed });
+    return { ok:true, group, version };
+  },
+};
+
 const sessionRoutes = {
   'GET /api/sessions': async req => {
     const me = authUser(req);
@@ -612,7 +729,7 @@ const sessionRoutes = {
 const routes = {
   'GET /api/health': async () => ({ ok: true, time: Date.now() }),
 
-  'GET /api/config': async () => ({ inviteRequired: !!CFG.invite, retentionDays: CFG.retentionDays, chunkSize, groupLeave:true }),
+  'GET /api/config': async () => ({ inviteRequired: !!CFG.invite, retentionDays: CFG.retentionDays, chunkSize, groupLeave:true, groupModeration:true, groupInvites:true }),
 
   'POST /api/register': async (req) => {
     const ip = clientIp(req);
@@ -683,7 +800,11 @@ const routes = {
     const updated = { ...u, pubKey: pk, keyUpdatedAt: Date.now() };
     const removed = new Set(Object.keys(db.sessions).filter(key =>
       key !== me.sessionKey && db.sessions[key].u === me.username));
-    endSessions(removed, { ...db, users: { ...db.users, [me.username]: updated } });
+    const invitations = { ...db.invitations };
+    for (const entry of Object.values(invitations)) {
+      if (Object.hasOwn(entry.keys, me.username)) delete invitations[entry.group];
+    }
+    endSessions(removed, { ...db, invitations, users: { ...db.users, [me.username]: updated } });
     closeAlert(alertSessions.get(me.sessionKey));
     for (const [id, item] of deviceLinks) if (item.username === me.username) removeLink(id);
     directoryChanged();
@@ -692,6 +813,7 @@ const routes = {
 
   ...sessionRoutes,
   ...alertRoutes,
+  ...inviteRoutes,
   ...linkRoutes,
   ...attachmentRoutes,
 
@@ -706,19 +828,39 @@ const routes = {
     const old = db.groups[group];
     if (old && old.from !== username) throw new HttpError(403, '仅群主可以修改成员');
     if (version !== (old?.version || 0) + 1) throw new HttpError(409, '群资料已更新，请重新打开');
+    if (body.admins === undefined && old?.admins?.length)
+      throw new HttpError(409, '请使用支持管理员的客户端编辑此群');
+    const policy = groupPolicy(old, username, members, body.admins === undefined ? [] : body.admins);
     if (limited('groups:' + username, 20, 60000)) throw new HttpError(429, '操作过于频繁');
     // Older databases lack join versions. Their original boxes still gate access.
     const joined = Object.fromEntries(members.map(name => [name,
       old?.members.includes(name) ? old.joined?.[name] ?? 1 : version]));
-    const updated = { group, members, joined, version, from: username, ...groupCipher(body, members) };
-    const positions = { ...db.reads[group] };
-    for (const name of Object.keys(positions)) if (!members.includes(name)) delete positions[name];
-    const reads = { ...db.reads };
-    if (Object.keys(positions).length) reads[group] = positions;
-    else delete reads[group];
-    saveNow({ ...db, groups: { ...db.groups, [group]: updated }, reads });
-    changed(new Set([...members, ...(old?.members || [])]));
+    const updated = { group, members, joined, version, from:username, ...policy, ...groupCipher(body, members) };
+    publishGroup(updated);
     return { group, version };
+  },
+
+  'PUT /api/groups/mute': async req => {
+    const { group, version, moderationVersion, member, muted } = await readJson(req);
+    const { username } = authUser(req);
+    const old = groupId(group) && db.groups[group];
+    if (!old || !old.members.includes(username)) throw new HttpError(404, '群聊不存在');
+    if (old.from !== username && !old.admins?.includes(username))
+      throw new HttpError(403, '仅群主和管理员可以操作');
+    if (version !== old.version || moderationVersion !== (old.moderationVersion || 0))
+      throw new HttpError(409, '群权限已变化，请刷新后重试');
+    if (typeof muted !== 'boolean' || !old.members.includes(member)) throw new HttpError(400, '无效的群成员或操作');
+    if (member === old.from || old.admins?.includes(member))
+      throw new HttpError(403, '只能对普通成员设置禁言');
+    if (limited('mute:' + username, 60, 60000)) throw new HttpError(429, '操作过于频繁');
+    const list = new Set(old.muted);
+    if (muted === list.has(member)) return { moderationVersion };
+    if (muted) list.add(member);
+    else list.delete(member);
+    const updated = { ...old, muted:[...list].sort(), moderationVersion:moderationVersion + 1 };
+    saveNow({ ...db, groups:{ ...db.groups, [group]:updated } });
+    changed(old.members);
+    return { moderationVersion:updated.moderationVersion };
   },
 
   'POST /api/groups/leave': async req => {
@@ -737,14 +879,9 @@ const routes = {
     const leaves = (old.leaves || []).map(entry => ({ ...entry, boxes:withoutUser(entry.boxes) }));
     leaves.push(leave);
     const joined = Object.fromEntries(members.map(name => [name, old.joined?.[name] ?? 1]));
-    const updated = { ...old, version, members, joined, boxes:withoutUser(old.boxes), leaves };
-    const positions = { ...db.reads[group] };
-    delete positions[username];
-    const reads = { ...db.reads };
-    if (Object.keys(positions).length) reads[group] = positions;
-    else delete reads[group];
-    saveNow({ ...db, groups:{ ...db.groups, [group]:updated }, reads });
-    changed(old.members);
+    const policy = groupPolicy(old, old.from, members, (old.admins || []).filter(name => name !== username));
+    const updated = { ...old, version, members, joined, ...policy, boxes:withoutUser(old.boxes), leaves };
+    publishGroup(updated);
     return { ok:true };
   },
 
@@ -814,6 +951,7 @@ const routes = {
     if (group !== undefined) {
       const g = groupId(group) && db.groups[group];
       if (!g || !g.members.includes(from)) throw new HttpError(403, '不在该群中');
+      if (g.muted?.includes(from)) throw Object.assign(new HttpError(403, '你已被本群禁言'), { code:'GROUP_MUTED' });
       if (!clientId || version !== g.version) throw new HttpError(409, '群成员已更新，请重新发送');
       if (g.members.length < 2) throw new HttpError(409, '请先添加群成员');
       payload = { group, version, ...groupCipher(body, g.members) };
@@ -951,10 +1089,24 @@ function runHousekeeping() {
   try { housekeeping(); }
   catch (err) { console.error('定期清理失败', err); }
 }
-runHousekeeping();
-setInterval(runHousekeeping, 3600_000).unref();
+function pruneInvitations() {
+  try { expireInvites(); }
+  catch (err) { console.error('过期群邀请清理失败', err); }
+}
+if (parentPort && workerData?.checkUpgrade) {
+  // Only tools/backup.mjs launches this worker, on its verified scratch copy.
+  expireInvites();
+  housekeeping();
+  saveNow();
+  parentPort.postMessage('checked');
+} else {
+  pruneInvitations();
+  setInterval(pruneInvitations, 60_000).unref();
+  runHousekeeping();
+  setInterval(runHousekeeping, 3600_000).unref();
 
-server.listen(CFG.port, CFG.host, () => {
-  console.log(`[qclb-chat] listening on http://${CFG.host}:${server.address().port}  data=${CFG.dataDir}` +
-    (CFG.invite ? '  (注册需要邀请码)' : ''));
-});
+  server.listen(CFG.port, CFG.host, () => {
+    console.log(`[qclb-chat] listening on http://${CFG.host}:${server.address().port}  data=${CFG.dataDir}` +
+      (CFG.invite ? '  (注册需要邀请码)' : ''));
+  });
+}
