@@ -1,0 +1,215 @@
+// Run on stopped data or on a consistent filesystem snapshot. No production API or credentials.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { Worker } from 'node:worker_threads';
+import { isDeepStrictEqual } from 'node:util';
+import { fileURLToPath } from 'node:url';
+
+class CheckError extends Error {}
+function requireCheck(condition, message) {
+  if (!condition) throw new CheckError(message);
+}
+function directory(root) {
+  requireCheck(fs.lstatSync(root).isDirectory(), '目录无效或为符号链接');
+  return fs.realpathSync(root);
+}
+function requireOutside(root, child) {
+  const rel = path.relative(root, child);
+  requireCheck(rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel), '目标目录必须在源目录之外');
+}
+const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+function hashFile(file) {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+  try {
+    const hash = createHash('sha256');
+    const bytes = Buffer.alloc(65536);
+    for (;;) {
+      const count = fs.readSync(fd, bytes);
+      if (!count) return hash.digest('hex');
+      hash.update(bytes.subarray(0, count));
+    }
+  } finally { fs.closeSync(fd); }
+}
+
+// Never trust path strings parsed from a manifest. Walk the real tree instead.
+function inventory(root, destination) {
+  const items = [];
+  function walk(relative) {
+    const dir = path.join(root, relative);
+    for (const name of fs.readdirSync(dir).sort()) {
+      const key = relative ? relative + '/' + name : name;
+      const src = path.join(root, key);
+      const dest = destination && path.join(destination, key);
+      const stat = fs.lstatSync(src);
+      if (stat.isDirectory()) {
+        items.push({ path:key, dir:true });
+        if (dest) fs.mkdirSync(dest, { mode:0o700 });
+        walk(key);
+      } else {
+        requireCheck(stat.isFile(), '不接受符号链接或特殊文件');
+        items.push({ path:key, size:stat.size, sha256:hashFile(src) });
+        if (dest) {
+          fs.copyFileSync(src, dest, fs.constants.COPYFILE_EXCL);
+          fs.chmodSync(dest, 0o600);
+          fs.utimesSync(dest, stat.atime, stat.mtime);
+        }
+      }
+    }
+  }
+  walk('');
+  return items;
+}
+
+const record = value => value && typeof value === 'object' && !Array.isArray(value);
+function database(root, files) {
+  const sizes = new Map(files.filter(f => !f.dir).map(f => [f.path, f.size]));
+  requireCheck(sizes.has('db.json'), '缺少 db.json');
+  let db;
+  try { db = JSON.parse(fs.readFileSync(path.join(root, 'db.json'), 'utf8')); }
+  catch { throw new CheckError('无法读取数据库 JSON'); }
+  requireCheck(record(db) && record(db.users) && record(db.sessions) && Array.isArray(db.messages) &&
+    ['groups','reads','invitations'].every(k => db[k] === undefined || record(db[k])), '数据库结构不受支持');
+  let previous = 0;
+  for (const m of db.messages) {
+    requireCheck(record(m) && Number.isSafeInteger(m.id) && m.id > previous && Number.isFinite(m.ts) &&
+      Object.hasOwn(db.users, m.from) && (m.group ? Object.hasOwn(db.groups || {}, m.group) : Object.hasOwn(db.users, m.to)),
+      '消息顺序、时间或引用无效');
+    previous = m.id;
+    if (!m.file) continue;
+    const size = sizes.get('attachments/' + m.file);
+    requireCheck(typeof m.file === 'string' && /^[a-f0-9-]{36}$/.test(m.file) &&
+      size >= 16 && size <= 8 * 1024 * 1024 + 16, '存在缺失或大小异常的已绑定附件');
+  }
+  requireCheck(Number.isSafeInteger(db.nextId) && db.nextId > previous, '下一消息编号无效');
+  return db;
+}
+function counts(db) {
+  return { users:Object.keys(db.users).length, sessions:Object.keys(db.sessions).length,
+    groups:Object.keys(db.groups || {}).length, messages:db.messages.length,
+    invitations:Object.keys(db.invitations || {}).length, attachments:db.messages.filter(m => m.file).length };
+}
+
+export function create(source, output) {
+  const root = directory(source);
+  const dest = path.join(directory(path.dirname(path.resolve(output))), path.basename(path.resolve(output)));
+  requireOutside(root, dest);
+  const before = inventory(root);
+  const db = database(root, before);
+  fs.mkdirSync(dest, { mode:0o700 }); // exclusive, including after a previously interrupted run
+  const data = path.join(dest, 'data');
+  fs.mkdirSync(data, { mode:0o700 });
+  const copied = inventory(root, data);
+  requireCheck([copied, inventory(data), inventory(root)].every(list => isDeepStrictEqual(list, before)),
+    '复制期间数据发生变化，请停写并使用新目录重试');
+  const manifest = JSON.stringify({ version:1, createdAt:new Date().toISOString(), files:before }) + '\n';
+  // This file is the completion marker. An interrupted copy cannot pass verification.
+  fs.writeFileSync(path.join(dest, 'manifest.json'), manifest, { flag:'wx', mode:0o600 });
+  return { sha256:digest(manifest), files:before.filter(x => !x.dir).length, ...counts(db) };
+}
+
+function load(snapshot, expected) {
+  const root = directory(snapshot);
+  const file = path.join(root, 'manifest.json');
+  requireCheck(fs.lstatSync(file).isFile(), '缺少有效清单');
+  const bytes = fs.readFileSync(file);
+  const sha256 = digest(bytes);
+  if (expected !== undefined) requireCheck(sha256 === expected, '清单与外部保存的摘要不匹配');
+  let manifest;
+  try { manifest = JSON.parse(bytes); }
+  catch { throw new CheckError('清单 JSON 损坏'); }
+  const data = directory(path.join(root, 'data'));
+  const files = inventory(data);
+  requireCheck(manifest?.version === 1 && isDeepStrictEqual(manifest.files, files), '清单与实际文件不一致');
+  return { data, files, sha256, db:database(data, files) };
+}
+export function verify(snapshot, expected) {
+  const { sha256, files, db } = load(snapshot, expected);
+  return { sha256, files:files.filter(x => !x.dir).length, ...counts(db) };
+}
+
+async function upgrade(scratch, days) {
+  // Use the real startup and retention logic without opening any socket.
+  const worker = new Worker(new URL('../server.js', import.meta.url), {
+    workerData:{ checkUpgrade:true }, execArgv:[], stdout:true, stderr:true,
+    env:{ QCLB_DATA_DIR:scratch, QCLB_RETENTION_DAYS:String(days) },
+  });
+  worker.stdout.resume();
+  worker.stderr.resume();
+  await new Promise((resolve, reject) => {
+    let finished = false;
+    const fail = () => reject(new CheckError('临时副本升级失败'));
+    worker.once('message', result => { finished = result === 'checked'; });
+    worker.once('error', fail);
+    worker.once('exit', code => code === 0 && finished ? resolve() : fail());
+  });
+}
+
+export async function rehearse(snapshot, expected, days = Number(process.env.QCLB_RETENTION_DAYS || 30)) {
+  requireCheck(Number.isFinite(days) && days >= 0, '保留天数无效');
+  const original = load(snapshot, expected);
+  requireOutside(directory(snapshot), directory(os.tmpdir()));
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'qclb-rehearsal-'));
+  try {
+    requireCheck(isDeepStrictEqual(inventory(original.data, scratch), original.files) &&
+      isDeepStrictEqual(inventory(scratch), original.files), '临时副本与清单不一致');
+    const startedAt = Date.now();
+    await upgrade(scratch, days);
+    const upgradedFiles = inventory(scratch);
+    const after = database(scratch, upgradedFiles);
+    requireCheck(isDeepStrictEqual(original.db.users, after.users) && original.db.nextId === after.nextId &&
+      isDeepStrictEqual(original.db.groups || {}, after.groups), '升级改变了账号、群资料或消息编号');
+    const endedAt = Date.now();
+    const validAt = (m, time) => !days || m.ts >= time - days * 86400_000;
+    const messages = new Map(after.messages.map(m => [m.id, m]));
+    for (const m of original.db.messages) {
+      const retained = messages.get(m.id);
+      requireCheck(retained ? validAt(m, startedAt) && isDeepStrictEqual(m, retained) : !validAt(m, endedAt),
+        '升级改变消息或清理范围不正确');
+      messages.delete(m.id);
+    }
+    requireCheck(!messages.size, '升级产生了额外消息');
+    const afterFiles = new Map(upgradedFiles.map(f => [f.path, f]));
+    const attached = new Set(after.messages.filter(m => m.file).map(m => 'attachments/' + m.file));
+    const linked = new Set(original.db.messages.filter(m => m.file).map(m => 'attachments/' + m.file));
+    for (const file of original.files) {
+      if (!linked.has(file.path)) continue;
+      requireCheck(attached.has(file.path) ? isDeepStrictEqual(file, afterFiles.get(file.path)) : !afterFiles.has(file.path),
+        '升级修改了存留附件或未能清理过期附件');
+    }
+    const visible = new Set(after.messages.map(m => m.recalledId ?? m.id));
+    const reads = {};
+    for (const [thread, positions] of Object.entries(original.db.reads || {})) {
+      const expectedPositions = Object.entries(positions).filter(([user, id]) =>
+        visible.has(id) && (!thread.startsWith('g:') || after.groups[thread]?.members.includes(user)));
+      if (expectedPositions.length) reads[thread] = Object.fromEntries(expectedPositions);
+    }
+    requireCheck(isDeepStrictEqual(reads, after.reads), '升级后已读位置不符合保留规则');
+    for (const name of ['sessions','invitations']) {
+      requireCheck(Object.keys(after[name]).every(key => Object.hasOwn(original.db[name] || {}, key)),
+        '升级产生了额外登录会话或群邀请');
+      for (const [key, entry] of Object.entries(original.db[name] || {})) {
+        const exp = name === 'sessions' ? entry.exp : entry.expiresAt;
+        const retained = after[name][key];
+        requireCheck(retained ? exp >= startedAt && isDeepStrictEqual(entry, retained) : exp <= endedAt,
+          '登录会话或群邀请保留范围不正确');
+      }
+    }
+    verify(snapshot, original.sha256);
+    return { sha256:original.sha256, retentionDays:days, before:counts(original.db), after:counts(after) };
+  } finally { fs.rmSync(scratch, { recursive:true, force:true }); }
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
+  const [command, root, arg, ...extra] = process.argv.slice(2);
+  try {
+    requireCheck(root && !extra.length && ['create','verify','rehearse'].includes(command) &&
+      (command !== 'create' || arg), '用法：create 数据目录 新目录，或 verify|rehearse 备份目录 [清单摘要]');
+    const result = await ({ create, verify, rehearse })[command](root, arg);
+    console.log(JSON.stringify(result, null, 2));
+  } catch (error) {
+    console.error(error instanceof CheckError ? error.message : '操作失败，请检查目录、权限及可用空间。' + (error.code || ''));
+    process.exitCode = 1;
+  }
+}
