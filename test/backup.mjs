@@ -1,0 +1,93 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { create, verify, rehearse } from '../tools/backup.mjs';
+
+function fixture(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qclb-backup-test-'));
+  t.after(() => fs.rmSync(dir, { recursive:true, force:true }));
+  const root = path.join(dir, 'source');
+  const dest = path.join(dir, 'snapshot');
+  const files = path.join(root, 'attachments');
+  fs.mkdirSync(files, { recursive:true });
+  const now = Date.now();
+  const file = randomUUID();
+  const contents = {
+    users:{ alice:{ salt:'private-test-value' }, bob:{} },
+    sessions:{ expired:{ u:'bob', exp:now - 5000 }, active:{ u:'alice', exp:now + 3600000 } },
+    messages:[
+      { id:1, from:'alice', to:'bob', ts:now - 3 * 86400000, file },
+      { id:3, from:'bob', to:'alice', ts:now },
+    ],
+    nextId:4,
+  };
+  fs.writeFileSync(path.join(root, 'db.json'), JSON.stringify(contents));
+  fs.writeFileSync(path.join(files, file), Buffer.alloc(64, 100));
+  fs.mkdirSync(path.join(root, 'extra'));
+  fs.writeFileSync(path.join(root, 'extra', 'other'), 'other private file');
+  return { root, dest, file, files };
+}
+
+test('backup copies all files, preserves old data and rehearses retention only in scratch space', async t => {
+  const { root, dest, file, files } = fixture(t);
+  const before = fs.readFileSync(path.join(root, 'db.json'));
+  const created = create(root, dest);
+  assert.equal(created.files, 3);
+  assert.deepEqual(verify(dest, created.sha256), created);
+  const first = await rehearse(dest, created.sha256, 1);
+  assert.equal(first.after.messages, 1);
+  assert.equal(first.after.sessions, 1);
+  assert.equal(first.after.attachments, 0);
+  const keep = await rehearse(dest, created.sha256, 0);
+  assert.equal(keep.after.messages, 2);
+  assert.equal(keep.after.attachments, 1);
+  assert.deepEqual(fs.readFileSync(path.join(root, 'db.json')), before);
+  assert.deepEqual(fs.readFileSync(path.join(dest, 'data/db.json')), before);
+  assert.ok(fs.existsSync(path.join(files, file)));
+  assert.deepEqual(verify(dest, created.sha256), created);
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(dest).mode & 0o077, 0);
+    assert.equal(fs.statSync(path.join(dest, 'data/db.json')).mode & 0o077, 0);
+  }
+});
+
+test('verification rejects file changes, unexpected files, changed manifest and missing attachments', t => {
+  const { root, dest, file, files } = fixture(t);
+  const created = create(root, dest);
+  assert.throws(() => verify(dest, '0'.repeat(64)), /摘要/);
+  fs.writeFileSync(path.join(dest, 'data', 'extra', 'other'), 'damaged');
+  assert.throws(() => verify(dest), /文件/);
+  fs.copyFileSync(path.join(root, 'extra/other'), path.join(dest, 'data/extra/other'));
+  fs.writeFileSync(path.join(dest, 'data/unexpected'), 'new');
+  assert.throws(() => verify(dest), /文件/);
+  fs.unlinkSync(path.join(files, file));
+  assert.throws(() => create(root, dest + '-new'), /附件/);
+});
+
+test('backup never overwrites or recurses into the source and rejects links', t => {
+  const { root, dest } = fixture(t);
+  assert.throws(() => create(root, path.join(root, 'nested')), /之外/);
+  create(root, dest);
+  assert.throws(() => create(root, dest), { code:'EEXIST' });
+  if (process.platform !== 'win32') {
+    fs.symlinkSync(path.join(root, 'db.json'), path.join(root, 'copy'));
+    assert.throws(() => create(root, dest + '-link'), /链接/);
+  }
+});
+
+test('backup CLI reports counts and checksums without names or private values', t => {
+  const { root, dest } = fixture(t);
+  const run = (...args) => spawnSync(process.execPath, ['tools/backup.mjs', ...args], { encoding:'utf8' });
+  const first = run('create', root, dest);
+  assert.equal(first.status, 0);
+  const pin = JSON.parse(first.stdout).sha256;
+  assert.match(pin, /^[a-f0-9]{64}$/);
+  const result = run('rehearse', dest, pin);
+  assert.equal(result.status, 0);
+  assert.doesNotMatch(first.stdout + result.stdout, /alice|bob|private-test-value|other private file/);
+  assert.equal(run('verify', dest, 'incorrect').status, 1);
+});
