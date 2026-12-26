@@ -4,7 +4,7 @@
 // 服务器永远拿不到：消息明文、用户私钥、用户原始口令（客户端只发送 PBKDF2 派生出的认证值）。
 
 import { parentPort, workerData } from 'node:worker_threads';
-import { isDeepStrictEqual } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -14,15 +14,25 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 // ---------------- 配置（环境变量） ----------------
+function daysSetting(name, fallback, allowZero = false) {
+  const input = (process.env[name] ?? String(fallback)).trim();
+  if (allowZero && /^0+(?:\.0+)?$/.test(input)) return 0;
+  const days = Number(input), ms = days * 86400_000;
+  if (!/^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(input) ||
+      !Number.isFinite(ms) || ms < 1 || Date.now() + ms > 8.64e15)
+    throw new Error(name + ' 天数无效，请检查配置');
+  return days;
+}
 const CFG = {
   host: process.env.HOST || '127.0.0.1',
   port: Number(process.env.PORT || 8787),
   dataDir: path.resolve(process.env.QCLB_DATA_DIR || path.join(__dirname, 'data')),
+  requireDatabase: process.env.QCLB_REQUIRE_DB || '0',
   publicDir: path.join(__dirname, 'public'),
   invite: process.env.QCLB_INVITE || '',               // 非空则注册需要邀请码
   trustProxy: process.env.QCLB_TRUST_PROXY === '1',     // 在 nginx 后面时设为 1，读取 X-Real-IP
-  retentionDays: Number(process.env.QCLB_RETENTION_DAYS || 30),
-  sessionTtlMs: Number(process.env.QCLB_SESSION_DAYS || 7) * 86400_000,
+  retentionDays: daysSetting('QCLB_RETENTION_DAYS', 30, true),
+  sessionTtlMs: Math.floor(daysSetting('QCLB_SESSION_DAYS', 7) * 86400_000),
   maxBody: 128 * 1024,
   maxCiphertextB64: 48 * 1024,
   recallWindowMs: 2 * 60_000,
@@ -30,21 +40,84 @@ const CFG = {
   experimentalMls: process.env.QCLB_EXPERIMENTAL_MLS === '1',
 };
 
+if (!Number.isInteger(CFG.port) || CFG.port < 0 || CFG.port > 65535)
+  throw new Error('PORT 端口号无效，请检查配置');
+
 // ---------------- 存储 ----------------
 const DB_FILE = path.join(CFG.dataDir, 'db.json');
-fs.mkdirSync(CFG.dataDir, { recursive: true });
+const fileDir = path.join(CFG.dataDir, 'attachments');
+const progressDir = path.join(CFG.dataDir, 'upload-progress');
+const publicRoot = fs.existsSync(CFG.publicDir) ? fs.realpathSync(CFG.publicDir) : CFG.publicDir;
+function insidePublic(file) {
+  const relative = path.relative(publicRoot, file);
+  return !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep);
+}
+
+function checkDataPaths() {
+  if (!['0', '1'].includes(CFG.requireDatabase)) throw new Error('QCLB_REQUIRE_DB 只能为 0 或 1');
+  if (CFG.requireDatabase === '1' && !fs.existsSync(DB_FILE))
+    throw new Error('QCLB_REQUIRE_DB 要求已有 db.json，请先核对挂载点和 QCLB_DATA_DIR');
+  for (const file of [CFG.dataDir, DB_FILE, DB_FILE + '.tmp', fileDir, progressDir]) {
+    let parent = file;
+    while (!fs.existsSync(parent) && path.dirname(parent) !== parent) parent = path.dirname(parent);
+    if (insidePublic(file) || insidePublic(fs.realpathSync(parent)))
+      throw new Error('QCLB_DATA_DIR 及其数据文件必须位于 public 目录之外');
+  }
+}
+
+// A missing database must not turn an existing attachment store into orphans.
+// Check before creating subdirectories, resuming uploads or applying retention.
+function loadDatabase() {
+  checkDataPaths();
+  const root = fs.existsSync(CFG.dataDir) ? fs.realpathSync(CFG.dataDir) : CFG.dataDir;
+  const staging = name => /^\.incomplete-/.test(name);
+  const parent = path.dirname(root);
+  if (staging(path.basename(root)) || (path.basename(root) === 'data' && fs.existsSync(parent) &&
+      (!fs.existsSync(root) && fs.readdirSync(parent).some(staging))))
+    throw new Error('恢复尚未完成，请核对 QCLB_DATA_DIR 并重新验证备份');
+  if (path.basename(root) === 'data' && fs.existsSync(path.join(parent, 'manifest.json'))) {
+    let manifest;
+    try { manifest = JSON.parse(fs.readFileSync(path.join(parent, 'manifest.json'), 'utf8')); }
+    catch { throw new Error('无法核对备份清单，请检查 QCLB_DATA_DIR'); }
+    if (Array.isArray(manifest?.files) && manifest.files.some(item => item?.path === 'db.json'))
+      throw new Error('不能直接启动备份，请先 restore 到新目录');
+  }
+  if (!fs.existsSync(DB_FILE)) {
+    if (fs.existsSync(DB_FILE + '.tmp') || fs.existsSync(path.join(root, 'data', 'db.json')) ||
+        (fs.existsSync(root) && fs.readdirSync(root).some(staging)) ||
+        [fileDir, progressDir].some(dir => fs.existsSync(dir) && fs.readdirSync(dir).length))
+      throw new Error('缺少 db.json 但检测到已有数据，请核对 QCLB_DATA_DIR 或从备份恢复');
+    return { users:{}, sessions:{}, messages:[], nextId:1 };
+  }
+  let data;
+  try { data = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); }
+  catch { throw new Error('无法读取 db.json，请检查文件和备份'); }
+  const record = value => value && typeof value === 'object' && !Array.isArray(value);
+  if (!record(data) || !record(data.users) || !record(data.sessions) || !Array.isArray(data.messages) ||
+      !['groups','reads','invitations'].every(key => data[key] === undefined || record(data[key])))
+    throw new Error('db.json 数据库结构不完整，已停止启动');
+  let last = 0;
+  for (const m of data.messages) {
+    if (!record(m) || !Number.isSafeInteger(m.id) || m.id <= last || !Number.isFinite(m.ts) ||
+        !Object.hasOwn(data.users, m.from) ||
+        !(m.group ? Object.hasOwn(data.groups || {}, m.group) : Object.hasOwn(data.users, m.to)))
+      throw new Error('db.json 消息顺序、时间或引用无效，已停止启动');
+    last = m.id;
+  }
+  if (!Number.isSafeInteger(data.nextId) || data.nextId <= last)
+    throw new Error('db.json 下一消息编号无效，已停止启动');
+  return data;
+}
 
 /** @type {{users:Object<string,any>, sessions:Object<string,any>, messages:any[], nextId:number}} */
-let db = { invitations: {}, groups: {}, reads: {}, users: {}, sessions: {}, messages: [], nextId: 1 };
-if (fs.existsSync(DB_FILE)) {
-  db = { ...db, ...JSON.parse(fs.readFileSync(DB_FILE, 'utf8')) };
-}
+let db = { invitations:{}, groups:{}, reads:{}, ...loadDatabase() };
+fs.mkdirSync(CFG.dataDir, { recursive:true, mode:0o700 });
 
 let saveTimer = null;
 // Publish staged changes only after the atomic rename succeeds.
 function saveNow(next = db) {
   const tmp = DB_FILE + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(next));
+  fs.writeFileSync(tmp, JSON.stringify(next), { mode:0o600, flush:true });
   fs.renameSync(tmp, DB_FILE); // 原子替换，防止写一半断电
   db = next;
   clearTimeout(saveTimer);
@@ -78,10 +151,26 @@ const sha256hex = (s) => crypto.createHash('sha256').update(s).digest('hex');
 const b64len = (s) => Buffer.from(s, 'base64').length;
 const isB64 = (s, bytes) => typeof s === 'string' && B64_RE.test(s) && (bytes == null || b64len(s) === bytes);
 
-function hashAuth(authB64, saltB64) {
-  // 客户端已做 PBKDF2(310k)，这里再做一次 scrypt：即使数据库泄露也无法直接拿 auth 值登录
-  return crypto.scryptSync(Buffer.from(authB64, 'base64'), Buffer.from(saltB64, 'base64'), 32,
-    { N: 16384, r: 8, p: 1 }).toString('base64');
+// Keep expensive password checks off the chat event loop. Limit memory and
+// reserve room in Node's default thread pool for attachment and static file I/O.
+const scrypt = promisify(crypto.scrypt);
+let hashing = 0;
+const hashWaiters = [];
+async function hashAuth(authB64, saltB64) {
+  if (hashing < 2) hashing++;
+  else {
+    if (hashWaiters.length >= 8) throw new HttpError(503, '账号验证繁忙，请稍后重试');
+    await new Promise(resolve => hashWaiters.push(resolve));
+  }
+  const input = Buffer.from(authB64, 'base64');
+  try {
+    return await scrypt(input, Buffer.from(saltB64, 'base64'), 32, { N:16384, r:8, p:1 });
+  } finally {
+    input.fill(0);
+    const next = hashWaiters.shift();
+    if (next) next();
+    else hashing--;
+  }
 }
 
 /** 校验并规范化 P-256 公钥 JWK，非法返回 null */
@@ -165,12 +254,16 @@ function readJson(req) {
   });
 }
 
+function activeSession(session, now = Date.now()) {
+  return Number.isFinite(session?.exp) && session.exp > now && session.exp <= 8.64e15 && validUser(session.u);
+}
+
 function authUser(req) {
   const m = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization || '');
   if (!m) throw new HttpError(401, '未登录');
   const key = sha256hex(m[1]); // 数据库里只存 token 的哈希
   const s = db.sessions[key];
-  if (!s || s.exp <= Date.now() || !validUser(s.u)) {
+  if (!activeSession(s)) {
     if (s) { delete db.sessions[key]; save(); }
     throw new HttpError(401, '登录已过期');
   }
@@ -233,9 +326,10 @@ const revisions = new Map();
 let directory = crypto.randomUUID();
 const revision = u => directory + ':' + (revisions.get(u) || 0);
 const participants = m => m.group ? m.boxes.map(b => b.to) : [m.from, m.to];
+const currentMember = (m, u) => db.groups[m.group]?.members.includes(u) &&
+  m.version >= (db.groups[m.group].joined?.[u] ?? 1);
 const includesUser = (m, u) => m.group
-  ? db.groups[m.group]?.members.includes(u) &&
-    m.version >= (db.groups[m.group].joined?.[u] ?? 1) && m.boxes.some(b => b.to === u)
+  ? currentMember(m, u) && m.boxes.some(b => b.to === u)
   : m.from === u || m.to === u;
 const forUser = (m, u) => {
   if (!m.group) return m;
@@ -257,7 +351,7 @@ function syncFor(u) {
       if (pair.includes(u)) reads[pair.find(n => n !== u)] = positions;
     }
   }
-  return { revision: revision(u), directory, groups, reads, invitations:pendingInvites(u) };
+  return { revision: revision(u), directory, groups, reads, invitations:pendingInvites(u), historyBefore };
 }
 function changed(users) {
   for (const u of users) revisions.set(u, (revisions.get(u) || 0) + 1);
@@ -300,8 +394,7 @@ function groupPolicy(old, owner, members, admins) {
 }
 
 const filePattern = /^[a-f0-9-]{36}$/;
-const fileDir = path.join(CFG.dataDir, 'attachments');
-fs.mkdirSync(fileDir, { recursive: true });
+fs.mkdirSync(fileDir, { recursive:true, mode:0o700 });
 const uploads = new Map();
 const uploadTTL = 3600_000;
 const fileLimit = 8 * 1024 * 1024 + 16;
@@ -322,7 +415,6 @@ function validUploadSize(size, fileVersion) {
 const filePath = id => path.join(fileDir, id);
 // Keep small per-upload checkpoints separate from db.json. Never checkpoint a file
 // handle, a credential, the original filename, or any decryption material.
-const progressDir = path.join(CFG.dataDir, 'upload-progress');
 fs.mkdirSync(progressDir, { recursive:true, mode:0o700 });
 const progressFile = id => path.join(progressDir, id + '.json');
 function removeCheckpoint(file) {
@@ -416,7 +508,7 @@ const attachmentRoutes = {
     }
     checkUpload(username, size, fileVersion);
     const id = crypto.randomUUID();
-    fs.writeFileSync(filePath(id), '', { flag:'wx' });
+    fs.writeFileSync(filePath(id), '', { flag:'wx', mode:0o600 });
     const u = { username, clientId, size, fileVersion, offset:0, at:Date.now() };
     try { checkpoint(id, u, 0); }
     catch (err) { fs.rmSync(filePath(id), { force:true }); throw err; }
@@ -466,7 +558,7 @@ const attachmentRoutes = {
     const length = Number(req.headers['content-length']);
     checkUpload(username, length);
     const id = crypto.randomUUID();
-    const handle = await fs.promises.open(filePath(id), 'wx');
+    const handle = await fs.promises.open(filePath(id), 'wx', 0o600);
     let complete = false;
     try {
       await handle.writeFile(req);
@@ -516,7 +608,7 @@ function activeLink(id) {
   const entry = deviceLinks.get(id);
   if (!entry) return;
   const session = db.sessions[entry.owner];
-  if (!session || session.exp <= Date.now() || entry.expiresAt <= Date.now()) {
+  if (!activeSession(session) || entry.expiresAt <= Date.now()) {
     removeLink(id);
     return;
   }
@@ -581,13 +673,14 @@ function deviceName(req) {
   return [platform, browser].filter(Boolean).join(' · ') || '其他客户端';
 }
 
-function reauthenticate(me, auth, status = 403) {
+async function reauthenticate(me, auth, status = 403) {
   const u = db.users[me.username];
   const key = 'reauth:' + me.sessionKey;
   if (limited(key, 8, 600000)) throw new HttpError(429, '尝试次数过多，请稍后再试');
   if (!isB64(auth, 32) || !crypto.timingSafeEqual(
-    Buffer.from(hashAuth(auth, u.salt), 'base64'), Buffer.from(u.hash, 'base64')))
+    await hashAuth(auth, u.salt), Buffer.from(u.hash, 'base64')))
     throw new HttpError(status, '口令验证失败');
+  if (db.users[me.username] !== u) throw new HttpError(409, '验证期间密钥已更换，请重新登录');
   resetLimit(key);
 }
 
@@ -619,7 +712,7 @@ function closeAlert(lease) {
 }
 function liveAlert(lease) {
   const session = lease && db.sessions[lease.sessionKey];
-  if (session && session.u === lease.username && session.exp > Date.now() &&
+  if (activeSession(session) && session.u === lease.username &&
       lease.expiresAt > Date.now() && alertLeases.get(lease.key) === lease) return true;
   closeAlert(lease);
   return false;
@@ -915,7 +1008,7 @@ const sessionRoutes = {
     const now = Date.now();
     const sessions = [];
     for (const [key, s] of Object.entries(db.sessions)) {
-      if (s.u !== me.username || s.exp <= now) continue;
+      if (!activeSession(s, now) || s.u !== me.username) continue;
       sessions.push({ id: sessionHandle(key), current: key === me.sessionKey,
         device: s.device || '旧版客户端', createdAt: s.createdAt || null, expiresAt: s.exp });
     }
@@ -928,7 +1021,8 @@ const sessionRoutes = {
     const me = authUser(req);
     const one = typeof id === 'string' && /^[a-f0-9]{32}$/.test(id) && others === undefined;
     if (!one && !(others === true && id === undefined)) throw new HttpError(400, '请选择要退出的其他会话');
-    reauthenticate(me, auth);
+    await reauthenticate(me, auth);
+    authUser(req); // The requesting session may have ended during verification.
     const keys = new Set();
     for (const [key, s] of Object.entries(db.sessions)) {
       if (key === me.sessionKey || s.u !== me.username) continue;
@@ -959,8 +1053,11 @@ const routes = {
     if (!pk) throw new HttpError(400, '公钥格式错误（需要 P-256 JWK 公钥）');
     if (Object.hasOwn(db.users, username)) throw new HttpError(409, '用户名已被占用');
     const salt = crypto.randomBytes(16).toString('base64');
+    const hash = (await hashAuth(auth, salt)).toString('base64');
+    // Two registrations can pass the initial check before either hash finishes.
+    if (Object.hasOwn(db.users, username)) throw new HttpError(409, '用户名已被占用');
     const now = Date.now();
-    const user = { username, salt, hash: hashAuth(auth, salt), pubKey: pk, createdAt: now, keyUpdatedAt: now };
+    const user = { username, salt, hash, pubKey: pk, createdAt: now, keyUpdatedAt: now };
     saveNow({ ...db, users: { ...db.users, [username]: user } });
     directoryChanged();
     return { ok: true, user: publicUser(db.users[username]) };
@@ -976,9 +1073,10 @@ const routes = {
     const u = validUser(username) && db.users[username];
     // 用户不存在时也做一次 scrypt，避免通过耗时判断用户是否存在
     const salt = u ? u.salt : 'AAAAAAAAAAAAAAAAAAAAAA==';
-    const h = Buffer.from(hashAuth(auth, salt), 'base64');
+    const h = await hashAuth(auth, salt);
     const ok = u && crypto.timingSafeEqual(h, Buffer.from(u.hash, 'base64'));
     if (!ok) throw new HttpError(401, '用户名或口令错误');
+    if (db.users[username] !== u) throw new HttpError(409, '验证期间密钥已更换，请重新登录');
     resetLimit(lk);
     const token = crypto.randomBytes(32).toString('base64url');
     const createdAt = Date.now();
@@ -1006,7 +1104,8 @@ const routes = {
     authUser(req);
     const { auth, pubKey, previous } = await readJson(req);
     const me = authUser(req);
-    reauthenticate(me, auth, 401);
+    await reauthenticate(me, auth, 401);
+    authUser(req);
     const u = db.users[me.username];
     const pk = normalizePubJwk(pubKey);
     if (!pk) throw new HttpError(400, '公钥格式错误');
@@ -1216,23 +1315,27 @@ const MIME = {
   '.ico': 'image/x-icon', '.json': 'application/json; charset=utf-8', '.txt': 'text/plain; charset=utf-8',
   '.webmanifest': 'application/manifest+json; charset=utf-8',
 };
-function serveStatic(req, res, pathname) {
+async function serveStatic(req, res, pathname) {
   if (pathname === '/') pathname = '/index.html';
   let rel;
   try { rel = decodeURIComponent(pathname); } catch { return send(res, 400, { error: '路径错误' }); }
   const file = path.join(CFG.publicDir, path.normalize(rel));
   if (!file.startsWith(CFG.publicDir + path.sep)) return send(res, 403, { error: '禁止访问' });
-  fs.stat(file, (err, st) => {
-    if (err || !st.isFile()) return send(res, 404, { error: '未找到' });
-    res.writeHead(200, {
-      ...SEC_HEADERS,
-      'Content-Type': MIME[path.extname(file)] || 'application/octet-stream',
-      'Content-Length': st.size,
-      'Cache-Control': 'no-cache',
-    });
-    if (req.method === 'HEAD') return res.end();
-    fs.createReadStream(file).on('error', () => res.destroy()).pipe(res);
+  let target, stat;
+  try {
+    target = await fs.promises.realpath(file);
+    if (!insidePublic(target)) return send(res, 403, { error:'禁止访问' });
+    stat = await fs.promises.stat(target);
+  } catch { return send(res, 404, { error:'未找到' }); }
+  if (!stat.isFile()) return send(res, 404, { error:'未找到' });
+  res.writeHead(200, {
+    ...SEC_HEADERS,
+    'Content-Type': MIME[path.extname(file)] || 'application/octet-stream',
+    'Content-Length': stat.size,
+    'Cache-Control': 'no-cache',
   });
+  if (req.method === 'HEAD') return res.end();
+  fs.createReadStream(target).on('error', () => res.destroy()).pipe(res);
 }
 
 // ---------------- 服务器 ----------------
@@ -1248,7 +1351,7 @@ const server = http.createServer(async (req, res) => {
     } else if (url.pathname.startsWith('/api/')) {
       send(res, 404, { error: '接口不存在' });
     } else if (req.method === 'GET' || req.method === 'HEAD') {
-      serveStatic(req, res, url.pathname);
+      await serveStatic(req, res, url.pathname);
     } else {
       send(res, 405, { error: '方法不允许' });
     }
@@ -1263,32 +1366,53 @@ const server = http.createServer(async (req, res) => {
 });
 
 // 定期清理：过期会话、超过保留期的离线密文
+// This timestamp is a client hint only. The configured lifetime, never the
+// stored hint, controls deletion. Remember the boundary across policy changes.
+let historyBefore = Number.isSafeInteger(db.historyBefore) && db.historyBefore > 0 && db.historyBefore <= Date.now() &&
+  db.messages.every(m => m.ts >= db.historyBefore) ? db.historyBefore : 0;
 function housekeeping() {
   const now = Date.now();
-  let changed = false;
-  for (const [k, s] of Object.entries(db.sessions)) if (s.exp < now) { delete db.sessions[k]; changed = true; }
-  const expired = new Set();
+  let dirty = false;
+  for (const [k, s] of Object.entries(db.sessions)) {
+    if (activeSession(s, now)) continue;
+    delete db.sessions[k];
+    dirty = true;
+  }
+  const expired = new Set(), affected = new Set();
   if (CFG.retentionDays > 0) {
-    const cutoff = now - CFG.retentionDays * 86400_000;
+    const cutoff = Math.ceil(now - CFG.retentionDays * 86400_000);
     const before = db.messages.length;
-    for (const m of db.messages) if (m.ts < cutoff && m.file) expired.add(m.file);
-    db.messages = db.messages.filter((m) => m.ts >= cutoff);
-    if (db.messages.length !== before) changed = true;
+    db.messages = db.messages.filter(m => {
+      if (m.ts >= cutoff) return true;
+      if (m.file) expired.add(m.file);
+      for (const user of participants(m)) {
+        if (!m.group || currentMember(m, user)) affected.add(user);
+      }
+      return false;
+    });
+    historyBefore = Math.max(historyBefore, cutoff);
+    if (db.messages.length !== before) {
+      db.historyBefore = historyBefore;
+      dirty = true;
+    }
   }
   const retained = new Set(db.messages.map(m => m.recalledId ?? m.id));
   for (const [thread, positions] of Object.entries(db.reads)) {
     for (const [name, id] of Object.entries(positions)) {
       if (!retained.has(id) || (thread.startsWith('g:') && !db.groups[thread]?.members.includes(name))) {
         delete positions[name];
-        changed = true;
+        dirty = true;
+        for (const user of thread.startsWith('g:') ? db.groups[thread]?.members || [] : thread.split(':'))
+          affected.add(user);
       }
     }
     if (!Object.keys(positions).length) delete db.reads[thread];
   }
-  if (changed) {
+  if (dirty) {
     // Keep expired content inaccessible while persisting the deletion again.
     try { saveNow(); }
     catch (err) { save(); throw err; }
+    finally { if (affected.size) changed(affected); }
   }
   const linked = new Set(db.messages.map(m => m.file).filter(Boolean));
   for (const id of fs.readdirSync(fileDir)) {
@@ -1317,7 +1441,9 @@ if (parentPort && workerData?.checkUpgrade) {
   expireInvites();
   housekeeping();
   saveNow();
-  parentPort.postMessage('checked');
+  // Report only the state actually admitted by startup, within this process.
+  parentPort.postMessage({ checked:true, maxAttachmentBytes,
+    resumed:new Map([...uploads].map(([id, upload]) => [id, upload.offset])) });
 } else {
   pruneInvitations();
   setInterval(pruneInvitations, 60_000).unref();

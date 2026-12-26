@@ -1,0 +1,167 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { create, verify } from '../tools/backup.mjs';
+
+function temporary(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qclb-startup-'));
+  t.after(() => fs.rmSync(root, { recursive:true, force:true }));
+  return root;
+}
+
+function refused(dir, reason, settings = {}, cwd = process.cwd()) {
+  const result = spawnSync(process.execPath, ['server.js'], { cwd, encoding:'utf8', timeout:5000,
+    env:{ HOST:'127.0.0.1', PORT:'0', QCLB_DATA_DIR:dir, ...settings } });
+  assert.equal(result.status, 1, result.error?.message);
+  assert.match(result.stderr, reason);
+  assert.doesNotMatch(result.stdout + result.stderr, /listening on|private-test-value/);
+}
+
+function writeOldFile(dir, subdir, name) {
+  const folder = path.join(dir, subdir);
+  fs.mkdirSync(folder, { recursive:true });
+  const file = path.join(folder, name);
+  fs.writeFileSync(file, 'private-test-value');
+  fs.utimesSync(file, new Date(0), new Date(0));
+  return file;
+}
+
+test('a missing database does not orphan old ciphertext, discard upload checkpoints or overwrite a pending save', t => {
+  const root = temporary(t);
+  for (const [folder, name] of [['attachments', randomUUID()], ['upload-progress', randomUUID() + '.json'],
+                               ['', 'db.json.tmp']]) {
+    const dir = path.join(root, randomUUID());
+    const file = writeOldFile(dir, folder, name);
+    refused(dir, /缺少 db.json/);
+    assert.deepEqual(fs.readdirSync(dir), [folder || name]);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'private-test-value');
+  }
+});
+
+test('invalid database input stops before upload recovery and never prints the JSON', t => {
+  const dir = temporary(t);
+  const file = writeOldFile(dir, 'upload-progress', randomUUID() + '.json');
+  const base = { users:{ alice:{}, bob:{} }, sessions:{}, messages:[], nextId:1 };
+  const msg = { id:1, from:'alice', to:'bob', ts:Date.now() };
+  for (const bytes of ['private-test-value', 'null', '{}', JSON.stringify({ ...base, reads:[] }),
+    JSON.stringify({ ...base, messages:[msg] }),
+    JSON.stringify({ ...base, messages:[msg, msg], nextId:2 }),
+    JSON.stringify({ ...base, messages:[{ ...msg, ts:null }], nextId:2 }),
+    JSON.stringify({ ...base, messages:[{ ...msg, group:'absent' }], nextId:2 })]) {
+    const db = path.join(dir, 'db.json');
+    fs.writeFileSync(db, bytes);
+    refused(dir, /db\.json/);
+    assert.equal(fs.readFileSync(db, 'utf8'), bytes);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'private-test-value');
+    assert.ok(!fs.existsSync(path.join(dir, 'attachments')));
+  }
+});
+
+test('the original snapshot and unfinished restore directories cannot become live stores', t => {
+  const dir = temporary(t);
+  const source = path.join(dir, 'source'), copy = path.join(dir, 'backup');
+  fs.mkdirSync(source);
+  const bytes = JSON.stringify({ users:{}, sessions:{}, messages:[], nextId:1 });
+  fs.writeFileSync(path.join(source, 'db.json'), bytes);
+  const expected = create(source, copy);
+  refused(copy, /缺少 db.json/);
+  refused(path.join(copy, 'data'), /不能直接启动备份/);
+  if (process.platform !== 'win32') {
+    const link = path.join(dir, 'linked');
+    fs.symlinkSync(path.join(copy, 'data'), link);
+    refused(link, /不能直接启动备份/);
+  }
+  assert.deepEqual(verify(copy, expected.sha256), expected);
+  const trial = path.join(dir, 'trial');
+  fs.mkdirSync(trial);
+  const incomplete = fs.mkdtempSync(path.join(trial, '.incomplete-'));
+  fs.writeFileSync(path.join(incomplete, 'db.json'), bytes);
+  refused(trial, /缺少 db.json/);
+  refused(incomplete, /恢复尚未完成/);
+  refused(path.join(trial, 'data'), /恢复尚未完成/);
+  assert.deepEqual(fs.readdirSync(incomplete), ['db.json']);
+  assert.deepEqual(fs.readdirSync(trial), [path.basename(incomplete)]);
+});
+
+test('an existing deployment can require a database even on an empty or unmounted volume', t => {
+  const root = temporary(t);
+  const dir = path.join(root, 'unmounted');
+  refused(dir, /QCLB_REQUIRE_DB/, { QCLB_REQUIRE_DB:'1' });
+  refused(dir, /QCLB_REQUIRE_DB/, { QCLB_REQUIRE_DB:'yes' });
+  assert.ok(!fs.existsSync(dir));
+  fs.mkdirSync(dir);
+  refused(dir, /QCLB_REQUIRE_DB/, { QCLB_REQUIRE_DB:'1' });
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
+
+function webFixture(t) {
+  const root = temporary(t);
+  for (const name of ['package.json', 'server.js']) fs.copyFileSync(name, path.join(root, name));
+  const web = path.join(root, 'public');
+  fs.mkdirSync(web);
+  return { root, web };
+}
+
+test('data paths inside the public web root are refused before writes, including directory links', t => {
+  const { root, web } = webFixture(t);
+  refused(path.join(web, 'missing', 'data'), /public 目录之外/, {}, root);
+  if (process.platform !== 'win32') {
+    const dir = path.join(root, 'private');
+    fs.mkdirSync(dir);
+    fs.symlinkSync(web, path.join(dir, 'attachments'));
+    refused(dir, /public 目录之外/, {}, root);
+    refused(path.join(dir, 'attachments', 'subfolder'), /public 目录之外/, {}, root);
+  }
+  assert.deepEqual(fs.readdirSync(web), []);
+});
+
+test('static files stay within the web directory', { skip:process.platform === 'win32' }, async t => {
+  const { root, web } = webFixture(t);
+  const dir = path.join(root, 'private');
+  fs.writeFileSync(path.join(web, 'index.html'), 'ok');
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, 'personal'), 'private-test-value');
+  fs.symlinkSync(dir, path.join(web, 'external'));
+  const service = spawn(process.execPath, ['server.js'], { cwd:root,
+    env:{ HOST:'127.0.0.1', PORT:'0', QCLB_DATA_DIR:dir } });
+  const exit = once(service, 'exit');
+  try {
+    const lines = createInterface({ input:service.stdout });
+    const [line] = await once(lines, 'line', { signal:AbortSignal.timeout(5000) });
+    const base = line.match(/http:\/\/127\.0\.0\.1:\d+/)[0];
+    assert.equal(await (await fetch(base)).text(), 'ok');
+    for (const method of ['GET', 'HEAD']) {
+      const response = await fetch(base + '/external/personal', { method });
+      assert.equal(response.status, 403);
+      assert.doesNotMatch(await response.text(), /private-test-value/);
+    }
+  } finally {
+    service.kill();
+    await exit;
+  }
+});
+
+test('invalid time limits and port fail before startup can touch stored messages', t => {
+  const dir = temporary(t);
+  const db = path.join(dir, 'db.json');
+  const bytes = JSON.stringify({ users:{ alice:{}, bob:{} }, sessions:{},
+    messages:[{ id:1, from:'alice', to:'bob', ts:1 }], nextId:2 });
+  fs.writeFileSync(db, bytes);
+  for (const [name, inputs] of [
+    ['QCLB_RETENTION_DAYS', ['-1', ' ', 'null', 'Infinity', '1e-1000', '0x10']],
+    ['QCLB_SESSION_DAYS', ['0', 'private-test-value', '1e300', '-7', '', '1e-12']],
+    ['PORT', ['65536', 'NaN', '1.2']],
+  ]) {
+    for (const input of inputs) {
+      refused(dir, new RegExp(name), { [name]:input });
+      assert.deepEqual(fs.readdirSync(dir), ['db.json']);
+      assert.equal(fs.readFileSync(db, 'utf8'), bytes);
+    }
+  }
+});
