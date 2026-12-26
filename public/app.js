@@ -4,6 +4,7 @@ import { identityCode, drawCode, readCode } from './verify.js';
 import { parseLink, unpackLink } from './device-link.js';
 import { initDevices } from './devices.js';
 import { initVoice } from './voice.js';
+import { draftKey, localDrafts } from './drafts.js';
 import { reactionText, emojis, canReact, makeReaction, applyReaction, counts } from './reactions.js';
 import { backupEnvelope, readBackup, initBackupCheck } from './backup.js';
 import * as Q from './qcrypto.js';
@@ -123,6 +124,7 @@ function storeIdentity(blob, changed) {
     if (changed) {
       localStorage.removeItem(LS_BACKUP(username));
       localStorage.removeItem(cacheKey(username));
+      localStorage.removeItem(draftKey(username));
     }
     localStorage.setItem(LS_ID(username), JSON.stringify(blob));
     localStorage.removeItem(pendingIdentity(username, pub));
@@ -385,8 +387,45 @@ async function offlineRead() {
   } catch (err) { authMsg(err.name === 'Error' ? err.message : '缓存无法解锁，可能已损坏或更换密钥'); }
 }
 
-let closeDevices, closeBackup, cancelVoice;
+let closeDevices, closeBackup, cancelVoice, draftStore;
+function draftBinding(name) {
+  const g = S.groups.get(name);
+  if (g?.invalid || (isGroup(name) && !g)) return;
+  const members = g?.members || [name];
+  if (members.some(n => !S.users.has(n) || S.users.get(n).keyChanged)) return;
+  return JSON.stringify([g?.version, ...members.map(n => [n, S.users.get(n).fp])]);
+}
+function draftStatus(name, value) {
+  const draft = S.drafts.get(name);
+  if (!draft) return;
+  draft.status = value;
+  if (name === S.active) $('draft-state').textContent = value;
+}
+function storageButtons() {
+  renderCacheButton();
+  $('draft-toggle').textContent = draftStore.enabled() ? '清除并停用草稿' : '开启草稿';
+}
+function toggleDrafts() {
+  try {
+    if (draftStore.enabled()) {
+      if (!confirm('删除本机已保存的文字草稿并停用保存？当前输入框不受影响。')) return;
+      draftStore.clear();
+      for (const draft of S.drafts.values()) delete draft.status;
+      $('draft-state').textContent = '';
+    } else {
+      if (!confirm('在此浏览器加密保存单聊和群聊的文字草稿？退出后仍保留，共用设备请勿开启。')) return;
+      draftStore.enable();
+      for (const [name, draft] of S.drafts) {
+        if (draft.text && draft.stamp === draftBinding(name)) draftStore.save(name, draft.text);
+      }
+    }
+    storageButtons();
+  } catch { toast('浏览器存储不可用'); }
+}
 async function logout(expired = false) {
+  draftStore?.close();
+  draftStore = null;
+  $('storage-dialog').close();
   closeDevices?.();
   closeBackup?.();
   ++cacheRevision;
@@ -413,6 +452,8 @@ async function logout(expired = false) {
 
 // ---------------- 聊天主界面 ----------------
 async function enterChat() {
+  draftStore = localDrafts({ user:S.me, identity:{ privateKey:S.priv, pubJwk:S.myPub },
+    binding:draftBinding, status:draftStatus, warn:toast });
   renderCacheButton();
   S.known = JSON.parse(localStorage.getItem(LS_KNOWN(S.me)) || '{}');
   $('me-name').textContent = S.me;
@@ -527,9 +568,23 @@ async function syncState(r, token, gen) {
     if (next && (next.joined?.[S.me] ?? 1) === (previous.joined?.[S.me] ?? 1)) continue;
     if (S.active === name) closeConv();
     S.msgs.delete(name); S.drafts.delete(name); S.queue.delete(name);
+    draftStore.forget(name);
     if (editing?.group === name) $('group-dialog').close();
   }
   S.groups = groups;
+  if (!S.revision) {
+    const stored = await draftStore.restore();
+    if (!current(token) || gen !== S.pollGen) return;
+    for (const [name, text] of stored) {
+      if (!S.drafts.has(name)) S.drafts.set(name, { text, stamp:draftBinding(name), status:'已恢复本机文字草稿' });
+    }
+  }
+  for (const [name, draft] of S.drafts) {
+    if (draft.stamp && draft.stamp !== draftBinding(name)) {
+      draftStore.forget(name);
+      draftStatus(name, '会话已变化，请核对后再发送');
+    }
+  }
   S.directory = r.directory;
   S.reads = r.reads;
   S.revision = r.revision;
@@ -741,6 +796,7 @@ function closeConv() {
   clearUrls();
   $('messages').replaceChildren(); $('queue').replaceChildren();
   $('send-text').value = ''; $('query').value = '';
+  $('draft-state').textContent = '';
   renderContacts();
 }
 
@@ -982,13 +1038,16 @@ function addAttachment(b, m) {
 
 function updateDraft(patch) {
   if (!S.active) return;
-  const draft = { ...S.drafts.get(S.active), ...patch };
+  const draft = { stamp:draftBinding(S.active), ...S.drafts.get(S.active), ...patch };
+  if (!draft.text) delete draft.status;
   if (draft.file || draft.text || draft.quote) S.drafts.set(S.active,draft);
   else S.drafts.delete(S.active);
+  if ('text' in patch && draft.stamp === draftBinding(S.active)) draftStore.save(S.active, draft.text);
   renderDraft();
 }
 function renderDraft() {
   const d = S.drafts.get(S.active) || {};
+  $('draft-state').textContent = d.status || '';
   $('voice').disabled = $('attach').disabled || !!d.file;
   if ($('send-text').value !== (d.text || '')) $('send-text').value = d.text || '';
   autoGrow();
@@ -1035,6 +1094,8 @@ function onSend(ev) {
   const draft = S.drafts.get(name) || {};
   const text = $('send-text').value.trimEnd();
   if (!name || $('send-btn').disabled || (!text.trim() && !draft.file)) return;
+  if (draft.stamp && draft.stamp !== draftBinding(name) &&
+      !confirm('输入草稿后群资料或联系人密钥已变化。确认要发送给当前会话吗？')) return;
   enqueue(name, { ...draft, text });
 }
 function enqueue(name, content) {
@@ -1045,6 +1106,7 @@ function enqueue(name, content) {
     version:group?.version, keys:checkedKeys(peers(name)) };
   queue.push(job); S.queue.set(name,queue);
   if (!job.reaction) {
+    draftStore.forget(name);
     S.drafts.delete(name); renderDraft();
     $('send-text').focus();
   }
@@ -1259,10 +1321,18 @@ async function init() {
     $('offline-list').replaceChildren();
   };
   $('cache-toggle').onclick = toggleCache;
+  $('storage-open').onclick = () => { storageButtons(); $('storage-dialog').showModal(); };
+  $('storage-close').onclick = () => $('storage-dialog').close();
+  $('draft-toggle').onclick = toggleDrafts;
+  window.addEventListener('pagehide', () => draftStore?.flush());
   $('link-receive').onclick = () => $('link-file').click();
   $('link-file').onchange = onImport;
   $('f-import').addEventListener('change', onImport);
-  $('btn-logout').addEventListener('click', () => logout(false));
+  $('btn-logout').addEventListener('click', async () => {
+    const token = S.token;
+    await draftStore?.flush();
+    if (current(token)) logout(false);
+  });
   $('btn-export').addEventListener('click', onExport);
   $('verify').onclick = openVerification;
   $('verify-close').onclick = closeVerification;

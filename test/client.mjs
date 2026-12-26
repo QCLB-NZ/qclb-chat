@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { applyReaction, canReact, counts, makeReaction } from '../public/reactions.js';
+import { draftKey, localDrafts } from '../public/drafts.js';
+import { generateIdentity, sealDraft, openDraft, openSnapshot } from '../public/qcrypto.js';
 
 const target = () => ({ id:10, clientId:'m1', from:'alice', version:2 });
 
@@ -42,4 +44,49 @@ test('a new or rejoining group member must not receive a reference to older mess
   assert.ok(!canReact(m, { ...g, joined:{alice:1,bob:3} }));
   assert.ok(!canReact(m, { ...g, joined:undefined }));
   assert.ok(!canReact({ ...m, recalled:true }));
+});
+
+test('draft keys are separated by account, peer and storage purpose', async () => {
+  const id = await generateIdentity();
+  const row = { text:'unsent private text' };
+  const box = await sealDraft(id, 'alice', 'bob', row);
+  assert.deepEqual(await openDraft(id, 'alice', 'bob', box), row);
+  await assert.rejects(openDraft(id, 'alice', 'carol', box));
+  await assert.rejects(openDraft(id, 'carol', 'bob', box));
+  await assert.rejects(openSnapshot(id, 'alice', box));
+  await assert.rejects(openDraft(await generateIdentity(), 'alice', 'bob', box));
+});
+
+test('draft store is opt-in, drops expired or changed threads, and cancels obsolete writes', async () => {
+  const map = new Map();
+  const storage = { getItem:k => map.get(k) ?? null, setItem:(k,v) => map.set(k,v), removeItem:k => map.delete(k) };
+  const identity = await generateIdentity();
+  const user = 'alice', key = draftKey(user);
+  const stamps = { bob:'key1', group:'v1' };
+  const store = localDrafts({ user, identity, storage, binding:p => stamps[p], status:() => {}, warn:assert.fail });
+  store.save('bob', 'disabled');
+  assert.equal(map.size, 0);
+  store.enable();
+  store.save('bob', 'first text');
+  store.save('bob', 'latest draft');
+  store.save('group', 'group draft');
+  await store.flush();
+  assert.ok(!map.get(key).includes('draft'));
+  assert.equal((await store.restore()).size, 2);
+  stamps.group = 'v2';
+  assert.deepEqual([...(await store.restore())], [['bob', 'latest draft']]);
+  const data = JSON.parse(map.get(key));
+  data.rows[0].box = await sealDraft(identity, user, 'bob', { text:'old', stamp:'key1', at:1 });
+  map.set(key, JSON.stringify(data));
+  assert.equal((await store.restore()).size, 0);
+  store.save('bob', 'just sent');
+  const pending = store.flush();
+  store.forget('bob');
+  await pending;
+  assert.equal((await store.restore()).size, 0);
+  store.save('bob', 'cleared');
+  const saving = store.flush();
+  store.clear();
+  await saving;
+  assert.equal(map.size, 0);
 });

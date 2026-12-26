@@ -51,7 +51,7 @@
         <div class="me-actions">
           <button id="btn-export" type="button">导出密钥备份</button>
           <button id="backup-open" type="button">验证备份</button>
-          <button id="cache-toggle" type="button">开启缓存</button>
+          <button id="storage-open" type="button">本机存储</button>
           <button id="devices-open" type="button">设备</button>
           <button id="btn-logout" type="button">退出</button>
         </div>
@@ -80,6 +80,7 @@
         <input class="filter hidden" type="search" id="query" placeholder="仅在本机搜索本会话" aria-label="搜索消息">
         <ol id="messages" class="messages"></ol>
         <div id="queue"></div>
+        <div id="draft-state" role="status"></div>
         <div id="draft" class="hidden"><span id="draft-summary"></span><button id="clear-draft">取消</button></div>
         <form id="send-form" class="send">
           <button type="button" id="attach" aria-label="添加图片或文件" title="加密附件，最大 8 MiB">＋</button>
@@ -95,6 +96,24 @@
       </div>
     </main>
   </section>
+
+  <dialog id="storage-dialog" aria-labelledby="storage-title">
+    <div class="dialog-head">
+      <h2 id="storage-title">本机存储</h2>
+      <button id="storage-close">关闭</button>
+    </div>
+    <p class="muted">仅保存在当前浏览器，退出后仍保留密文。共用设备请勿开启。</p>
+    <section>
+      <strong>离线阅读</strong>
+      <p>最近 7 天的单聊文字，最多 100 条。</p>
+      <button id="cache-toggle">开启缓存</button>
+    </section>
+    <section>
+      <strong>加密文字草稿</strong>
+      <p>最多 20 个会话，保留 7 天。只保存输入框文字，联系人或群编号可在本机存储中看到。</p>
+      <button id="draft-toggle">开启草稿</button>
+    </section>
+  </dialog>
 
   <dialog id="reaction-dialog" aria-labelledby="reaction-title">
     <div class="dialog-head">

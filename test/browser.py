@@ -257,7 +257,21 @@ def run(browser, url, data):
     expect(b.locator('.bubble')).to_have_text('after rejoin')
     expect(a.locator('[data-sent]').last).to_have_text('2 人已读')
     expect(a.locator('[data-sent]').first).to_have_text('已发送')
+    assert a.evaluate("localStorage.getItem('qclb.drafts.v1.alice')") is None
+    a.click('#storage-open')
+    a.once('dialog', lambda dialog: dialog.accept())
+    a.click('#draft-toggle')
+    a.click('#storage-close')
+    a.fill('#send-text', 'group draft before key change')
+    expect(a.locator('#draft-state')).to_contain_text('已加密保存')
+    contact(a, 'carol')
+    a.set_input_files('#file', {'name':'draft-file.txt', 'mimeType':'text/plain', 'buffer':b'private file'})
+    a.fill('#send-text', 'saved locally only')
     a.click('#btn-logout')
+    expect(a.locator('#auth-view')).to_be_visible()
+    raw_drafts = a.evaluate("localStorage.getItem('qclb.drafts.v1.alice')")
+    assert len(json.loads(raw_drafts)['rows']) == 2
+    assert all(value not in raw_drafts for value in ('saved locally only', 'group draft', 'draft-file.txt'))
     # Simulate a previously pinned key differing from the current directory.
     a.evaluate("""() => {
         const known = JSON.parse(localStorage['qclb.known.alice']);
@@ -270,6 +284,19 @@ def run(browser, url, data):
     contact(a,'Secret team')
     expect(a.locator('.bubble').last).to_have_text('after rejoin')
     expect(a.locator('.reactions button')).to_have_text('👍 2')
+    expect(a.locator('#send-text')).to_have_value('')
+    contact(a, 'carol')
+    expect(a.locator('#send-text')).to_have_value('saved locally only')
+    expect(a.locator('#draft')).to_be_hidden()
+    a.fill('#send-text', '')
+    assert a.evaluate("JSON.parse(localStorage['qclb.drafts.v1.alice']).rows.length") == 0
+    a.click('#storage-open')
+    a.once('dialog', lambda dialog: dialog.accept())
+    a.click('#draft-toggle')
+    a.click('#storage-close')
+    assert a.evaluate("localStorage.getItem('qclb.drafts.v1.alice')") is None
+    contact(a, 'Secret team')
+    print('opt-in encrypted draft restore, key binding and clear OK', flush=True)
     expect(a.locator('[data-sent]').first).to_have_text('已发送')
     expect(a.locator('.badge')).to_have_count(0)
     expect(a.locator('#send-btn')).to_be_disabled()
@@ -294,8 +321,10 @@ def run(browser, url, data):
     print('QR explicit key confirmation OK')
     check_shell(a)
     assert a.evaluate("localStorage.getItem('qclb.cache.v1.alice')") is None
+    a.click('#storage-open')
     a.once('dialog', lambda dialog: dialog.accept())
     a.click('#cache-toggle')
+    a.click('#storage-close')
     with a.expect_download() as backup:
         a.click('#btn-export')
     original = backup.value.path().read_bytes()
@@ -334,9 +363,11 @@ def run(browser, url, data):
     expect(a.locator('#connection')).to_contain_text('已连接')
     contact(a, 'bob')
     expect(a.locator('.bubble').first).to_contain_text('private text')
+    a.click('#storage-open')
     for _ in range(2):
         a.once('dialog', lambda dialog: dialog.accept())
         a.click('#cache-toggle')
+    a.click('#storage-close')
     assert a.evaluate("localStorage.getItem('qclb.cache.v1.alice')") is None
     print('offline cache, clear, backup validation and restore OK')
     # Independent cookie/storage contexts for two devices of the same user.

@@ -114,6 +114,9 @@ form#auth-form button { width: 100%; padding: 8px; margin-top: 4px; }
 .bubble audio { display:block; width:min(60vw,300px); margin:6px 0; }
 #send-text { min-width:0; }
 #send-btn { flex:none; }
+#storage-dialog section { padding:12px 0; border-top:1px solid #d8dee4; }
+#storage-dialog section p { margin:5px 0 10px; color:#596779; }
+#draft-state:not(:empty) { padding:3px 12px; color:#4c6080; text-align:right; font-size:12px; }
 .bubble blockquote { margin:0 0 6px; padding:4px 8px; border-left:3px solid currentColor; opacity:.85; font-size:12px; }
 .bubble img { display:block; max-width:min(55vw,360px); max-height:300px; object-fit:contain; margin:6px 0; border-radius:6px; }
 .bubble button { margin-top:5px; display:block; max-width:100%; overflow-wrap:anywhere; }

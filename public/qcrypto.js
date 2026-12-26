@@ -182,23 +182,28 @@ export async function openGroup(base, me, m) {
 }
 
 // Local snapshots use their own HKDF context, distinct from chat messages.
-async function snapshotKey(identity, username, salt) {
+async function snapshotKey(identity, context, salt) {
   const base = await derivePairBase(identity.privateKey, identity.pubJwk);
-  const info = te.encode('qclb/local-cache/v1|' + username);
+  const info = te.encode(context);
   return { key: await msgKey(base, salt, info), info };
 }
-export async function sealSnapshot(identity, username, rows) {
+async function sealLocal(identity, context, rows) {
   const salt = randomBytes(16), iv = randomBytes(12);
-  const { key, info } = await snapshotKey(identity, username, salt);
+  const { key, info } = await snapshotKey(identity, context, salt);
   const ct = await subtle.encrypt({ name:'AES-GCM', iv, additionalData:info }, key,
     te.encode(JSON.stringify(rows)));
   return JSON.stringify({ v:1, salt:b64enc(salt), iv:b64enc(iv), ct:b64enc(ct) });
 }
-export async function openSnapshot(identity, username, raw) {
+async function openLocal(identity, context, raw) {
   const box = JSON.parse(raw);
   if (box.v !== 1) throw new Error('缓存版本不兼容');
-  const { key, info } = await snapshotKey(identity, username, b64dec(box.salt));
+  const { key, info } = await snapshotKey(identity, context, b64dec(box.salt));
   const data = await subtle.decrypt({ name:'AES-GCM', iv:b64dec(box.iv), additionalData:info },
     key, b64dec(box.ct));
   return JSON.parse(td.decode(data));
 }
+
+export const sealSnapshot = (id, user, rows) => sealLocal(id, 'qclb/local-cache/v1|' + user, rows);
+export const openSnapshot = (id, user, raw) => openLocal(id, 'qclb/local-cache/v1|' + user, raw);
+export const sealDraft = (id, user, peer, row) => sealLocal(id, 'qclb/local-draft/v1|' + user + '|' + peer, row);
+export const openDraft = (id, user, peer, raw) => openLocal(id, 'qclb/local-draft/v1|' + user + '|' + peer, raw);
