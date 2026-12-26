@@ -1,9 +1,11 @@
 package com.qclb.chat;
 
+import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Insets;
 import android.net.Uri;
 import android.provider.DocumentsContract;
@@ -11,6 +13,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.view.WindowInsets;
 import android.webkit.CookieManager;
+import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -28,6 +31,10 @@ import java.util.Map;
 
 public final class MainActivity extends Activity {
     private static final int PICK_FILE = 501;
+    private static final int RECORD_AUDIO = 503;
+    private PermissionRequest audio;
+    private boolean requestingAudio;
+    private boolean foreground;
     private ValueCallback<Uri[]> picker;
     private DocumentSaver saver;
     private WebView web;
@@ -52,6 +59,30 @@ public final class MainActivity extends Activity {
         settings.setUserAgentString(settings.getUserAgentString() + " QCLBAndroid/1");
         CookieManager.getInstance().setAcceptCookie(false);
         web.setWebChromeClient(new WebChromeClient() {
+            @Override public void onPermissionRequest(PermissionRequest request) {
+                if (!foreground || requestingAudio || audio != null || !allowedAudio(request)) {
+                    request.deny();
+                    return;
+                }
+                audio = request;
+                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                    finishAudio(true);
+                    return;
+                }
+                requestingAudio = true;
+                try {
+                    requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, RECORD_AUDIO);
+                } catch (SecurityException unavailable) {
+                    requestingAudio = false;
+                    finishAudio(false);
+                }
+            }
+
+            @Override public void onPermissionRequestCanceled(PermissionRequest request) {
+                // Never give a late Android result to a different WebView request.
+                if (audio == request) audio = null;
+            }
+
             @Override public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback,
                                                        FileChooserParams params) {
                 if (picker != null || !ShellPolicy.HOME.equals(view.getUrl())
@@ -74,6 +105,7 @@ public final class MainActivity extends Activity {
         });
         web.setWebViewClient(new WebViewClient() {
             @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap icon) {
+                finishAudio(false);
                 saver.disconnect();
             }
 
@@ -119,6 +151,33 @@ public final class MainActivity extends Activity {
         web.loadUrl(ShellPolicy.HOME);
     }
 
+    private boolean allowedAudio(PermissionRequest request) {
+        return web != null && request.getOrigin() != null && ShellPolicy.audioOnly(
+                web.getUrl(), request.getOrigin().toString(), request.getResources());
+    }
+
+    private void finishAudio(boolean granted) {
+        PermissionRequest pending = audio;
+        if (pending == null) return;
+        audio = null;
+        if (granted && foreground && allowedAudio(pending)
+                && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            pending.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+        } else {
+            pending.deny();
+        }
+    }
+
+    @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (request != RECORD_AUDIO || !requestingAudio) return;
+        requestingAudio = false;
+        boolean allowed = permissions.length == 1 && Manifest.permission.RECORD_AUDIO.equals(permissions[0])
+                && results.length == 1 && results[0] == PackageManager.PERMISSION_GRANTED;
+        // A system prompt can pause the activity. Resume only the original pending request.
+        if (!allowed || foreground) finishAudio(allowed);
+    }
+
     private void finishPicker(Uri uri) {
         ValueCallback<Uri[]> pending = picker;
         picker = null;
@@ -161,9 +220,24 @@ public final class MainActivity extends Activity {
     }
 
     @Override public void onBackPressed() { back(); }
-    @Override protected void onPause() { web.onPause(); super.onPause(); }
-    @Override protected void onResume() { super.onResume(); web.onResume(); }
+    @Override protected void onPause() {
+        foreground = false;
+        web.onPause();
+        super.onPause();
+    }
+    @Override protected void onResume() {
+        super.onResume();
+        foreground = true;
+        web.onResume();
+        if (!requestingAudio) finishAudio(true);
+    }
+    @Override protected void onStop() {
+        finishAudio(false);
+        web.evaluateJavascript("window.dispatchEvent(new Event('qclb-background'))", null);
+        super.onStop();
+    }
     @Override protected void onDestroy() {
+        finishAudio(false);
         finishPicker(null);
         saver.disconnect();
         web.stopLoading();

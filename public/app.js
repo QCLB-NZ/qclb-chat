@@ -1546,7 +1546,7 @@ async function init() {
     renderMessages(); markRead();
   };
   $('query').oninput = () => { renderMessages(); markRead(); };
-  if (!androidShell) cancelVoice = initVoice({ attach:file => updateDraft({ file }), toast });
+  cancelVoice = initVoice({ attach:file => updateDraft({ file }), toast });
   $('reaction-close').onclick = $('reaction-dialog').oncancel = closeReactions;
   $('attach').onclick = () => $('file').click();
   $('file').onchange = () => {

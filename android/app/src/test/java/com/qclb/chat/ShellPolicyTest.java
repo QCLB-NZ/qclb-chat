@@ -14,6 +14,19 @@ public class ShellPolicyTest {
         assertEquals(ShellPolicy.BLOCK, ShellPolicy.route(root + "app.js", "GET", true));
     }
 
+    @Test public void onlyAudioFromBundledPage() {
+        String home = ShellPolicy.HOME, origin = ShellPolicy.ORIGIN;
+        String audio = "android.webkit.resource.AUDIO_CAPTURE";
+        String[] mic = {audio};
+        org.junit.Assert.assertTrue(ShellPolicy.audioOnly(home, origin, mic));
+        org.junit.Assert.assertTrue(ShellPolicy.audioOnly(home, home, mic));
+        org.junit.Assert.assertFalse(ShellPolicy.audioOnly(home, "https://other.example", mic));
+        org.junit.Assert.assertFalse(ShellPolicy.audioOnly(home + "api/config", origin, mic));
+        org.junit.Assert.assertFalse(ShellPolicy.audioOnly(home, origin, new String[]{audio, "extra"}));
+        org.junit.Assert.assertFalse(ShellPolicy.audioOnly(home, origin, new String[]{"camera"}));
+        org.junit.Assert.assertFalse(ShellPolicy.audioOnly(home, origin, null));
+    }
+
     @Test public void onlyChatApiUsesNetwork() {
         String root = ShellPolicy.HOME;
         assertEquals(ShellPolicy.API, ShellPolicy.route(root + "api/messages?since=1", "GET", false));
