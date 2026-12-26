@@ -1,0 +1,76 @@
+name: Prepare release
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qclb-release
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+          cache-read-only: true
+      - name: Test and assemble
+        run: |
+          npm test
+          python3 tools/package-release.py dist
+          gradle -p android --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
+      - name: Verify, name and checksum the assets
+        run: |
+          apk=android/app/build/outputs/apk/debug/app-debug.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"
+          python3 android/check-assets.py "$apk"
+          version=$(node -p "require('./package.json').version")
+          cp "$apk" "dist/QCLB-Chat-v$version-android-debug.apk"
+          cp docs/RELEASE.md dist/
+          cd dist
+          sha256sum *.apk *.zip > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  draft:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+      - name: Prepare a draft for maintainer review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          sha256sum --check SHA256SUMS
+          tag=$(ls QCLB-Chat-v*.zip | sed -E 's/^QCLB-Chat-(v[0-9]+\.[0-9]+\.[0-9]+)\.zip$/\1/')
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          grep -Fxq "# QCLB Chat $tag" RELEASE.md
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --draft --title "QCLB Chat $tag · 公开体验版" --notes-file RELEASE.md \
+            "QCLB-Chat-$tag-android-debug.apk" "QCLB-Chat-$tag.zip" SHA256SUMS
