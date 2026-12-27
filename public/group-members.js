@@ -80,9 +80,20 @@ export function groupMembers({ list, group, names, me, enabled, onMute, onInvite
     box.onchange = refresh;
     refresh();
     list.append(row);
-    controls.push({ name, box, selected, refresh });
+    controls.push({ name, row, box, selected, refresh });
   }
   return {
+    filter(value) {
+      const query = value.trim().toLowerCase();
+      let count = 0;
+      for (const { name, row } of controls) {
+        const matches = name.toLowerCase().includes(query);
+        row.classList.toggle('hidden', !matches);
+        if (matches) count++;
+      }
+      list.scrollTop = 0;
+      return count;
+    },
     members:() => controls.filter(c => c.box.checked).map(c => c.name).sort(),
     admins:() => controls.filter(c => c.selected()).map(c => c.name).sort(),
     invitations(item) {

@@ -9,6 +9,8 @@ def test_moderation(owner, admin, member):
     grant.click()
     expect(grant).to_have_attribute('aria-pressed', 'true')
     expect(owner.locator('[data-member=bob] .mute-action')).not_to_be_visible()
+    owner.fill('#member-search', 'carol')
+    expect(grant).not_to_be_visible()
     owner.click('#group-save')
     expect(owner.locator('#group-dialog')).not_to_be_visible()
     # Wait for both other sessions to receive and verify the owner-authored role list.
@@ -23,6 +25,8 @@ def test_moderation(owner, admin, member):
     expect(admin.locator('[data-member=alice] .mute-action')).to_have_count(0)
     expect(admin.locator('#members [data-member=carol] input')).to_be_disabled()
     admin.set_viewport_size({'width':320, 'height':600})
+    admin.fill('#member-search', 'ROL')
+    expect(admin.locator('#member-results')).to_have_text('找到 1 个账号')
     assert admin.locator('#group-dialog').evaluate('e => e.scrollWidth <= e.clientWidth')
     mute = admin.locator('[data-member=carol] .mute-action')
     member.fill('#send-text', 'preserved while muted')

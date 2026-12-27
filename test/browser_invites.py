@@ -5,6 +5,8 @@ from playwright.sync_api import expect
 def test_invites(owner, member, target):
     def invite():
         owner.click('#group-edit')
+        expect(owner.locator('#member-search')).to_have_value('')
+        owner.fill('#member-search', 'car')
         button = owner.locator('[data-member=carol] .invite-action')
         owner.once('dialog', lambda d: d.accept())
         button.click()

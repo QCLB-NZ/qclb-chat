@@ -336,8 +336,8 @@ dialog h2 { margin-top:0; font-size:19px; }
 #members button { flex:none; padding:4px 8px; min-height:34px; font-size:13px; }
 #members .admin-role[aria-pressed=true] { color:#1655b6; background:#eaf2ff; border-color:#7eadf5; }
 #members .muted-member, #members .mute-action { color:#ac451d; font-size:13px; }
-#group-policy:empty { display:none; }
-#group-policy { font-size:13px; margin:8px 0; }
+#member-results:empty, #group-policy:empty { display:none; }
+#member-results, #group-policy { font-size:13px; margin:8px 0; }
 #members input { width:18px; height:18px; flex:none; }
 #group-form .tools { padding:0; }
 #messages:empty::before { content:'还没有消息'; margin:auto; color:#63738b; }
