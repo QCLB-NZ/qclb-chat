@@ -485,6 +485,7 @@ async function logout(expired = false) {
   draftStore?.close();
   draftStore = null;
   $('storage-dialog').close();
+  closeResumePicker();
   $('account-dialog').close();
   $('me-avatar').textContent = '';
   closeDevices?.();
@@ -931,14 +932,66 @@ function showContactList(focus) {
   focus();
 }
 const contactList = initContacts({ rows:contactRows, open:openConv, showList:showContactList });
+function closeResumePicker() {
+  $('resume-dialog').close();
+  $('resume-list').replaceChildren();
+}
+function openPaused(name) {
+  closeResumePicker();
+  if (!S.queue.get(name)?.some(job => job.paused)) return;
+  openConv(name);
+  const row = $('queue').querySelector('.paused-upload');
+  row?.scrollIntoView({ block:'nearest' });
+  row?.querySelector('button')?.focus({ preventScroll:true });
+}
+function pausedThreads() {
+  const threads = [];
+  for (const [name, jobs] of S.queue) {
+    const count = jobs.filter(job => job.paused).length;
+    if (count) threads.push({ name, count });
+  }
+  return threads;
+}
+function drawResumePicker(threads) {
+  const list = $('resume-list');
+  // Keep keyboard focus and tap targets stable while other chats sync.
+  const existing = new Map([...list.children].map(b => [b.dataset.threadKey, b]));
+  for (const { name, count } of threads) {
+    let item = existing.get(name);
+    if (!item) {
+      item = button('', () => openPaused(name));
+      item.dataset.threadKey = name;
+      item.append(document.createElement('bdi'), document.createElement('small'));
+      list.append(item);
+    }
+    existing.delete(name);
+    item.firstChild.textContent = title(name);
+    item.lastChild.textContent = (isGroup(name) ? '群聊' : '单聊') + ' · ' + count + ' 件';
+  }
+  for (const stale of existing.values()) stale.remove();
+}
+$('resume-close').onclick = closeResumePicker;
+$('resume-dialog').oncancel = closeResumePicker;
+$('resume-inbox').onclick = () => {
+  const threads = pausedThreads();
+  if (threads.length === 1) return openPaused(threads[0].name);
+  if (!threads.length) return;
+  drawResumePicker(threads);
+  $('resume-dialog').showModal();
+};
 function renderContacts() {
   contactList.draw();
   const control = $('resume-inbox');
-  const paused = [...S.queue.values()].flat().filter(job => job.paused);
-  control.hidden = !paused.length;
-  control.textContent = paused.length ? '待续传附件 · ' + paused.length : '';
-  const next = (paused.find(job => job.name !== S.active) || paused[0])?.name;
-  control.onclick = next ? () => openConv(next) : null;
+  const threads = pausedThreads();
+  const count = threads.reduce((n, t) => n + t.count, 0);
+  control.hidden = !count;
+  control.textContent = count ? '待续传附件 · ' + count : '';
+  if (threads.length > 1) control.setAttribute('aria-haspopup', 'dialog');
+  else control.removeAttribute('aria-haspopup');
+  if ($('resume-dialog').open) {
+    if (!count) closeResumePicker();
+    else drawResumePicker(threads);
+  }
 }
 const closeEmoji = initEmojiPanel({
   toggle:$('emoji-toggle'), panel:$('emoji-panel'), input:$('send-text'), warn:toast,

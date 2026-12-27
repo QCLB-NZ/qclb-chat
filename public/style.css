@@ -285,6 +285,10 @@ button.primary:hover { background:#1d50d2; }
 .pending progress { width:min(100px,20vw); height:8px; accent-color:#1f6feb; }
 .pending button { flex:none; }
 .paused-upload { background:#eff6ff; color:#214672; }
+#resume-list { display:grid; gap:8px; grid-template-columns:minmax(0,1fr); }
+#resume-list button { display:flex; gap:12px; align-items:center; justify-content:space-between; min-height:48px; text-align:left; }
+#resume-list bdi { overflow-wrap:anywhere; white-space:normal; }
+#resume-list small { color:var(--accent); flex:none; }
 .pending .saved-file { display:grid; min-width:0; gap:3px; }
 .saved-file strong, .saved-file small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .saved-file strong { font-size:14px; font-weight:550; }
