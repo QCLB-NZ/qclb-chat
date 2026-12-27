@@ -484,6 +484,7 @@ def run(browser, url, data):
         expect(page.locator('.recalled')).to_have_count(1)
         expect(page.locator('#messages')).not_to_contain_text('voice caption')
         expect(page.locator('.bubble audio')).to_have_count(0)
+        expect(page.locator('.voice-speeds')).to_have_count(0)
     print('group recall and audio disposal OK', flush=True)
     test_upload(b, c)
     test_moderation(a, b, c)

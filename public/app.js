@@ -1399,6 +1399,20 @@ function clearUrls() {
   for (const url of urls.values()) URL.revokeObjectURL(url);
   urls.clear();
 }
+function playbackSpeeds(player) {
+  const speeds = document.createElement('div');
+  speeds.className = 'voice-speeds';
+  speeds.setAttribute('role', 'group');
+  speeds.setAttribute('aria-label', '语音播放速度');
+  for (const rate of [1, 1.5, 2]) {
+    const option = button(rate + ' 倍', () => { player.playbackRate = rate; });
+    const sync = () => option.setAttribute('aria-pressed', String(player.playbackRate === rate));
+    player.addEventListener('ratechange', sync);
+    sync();
+    speeds.append(option);
+  }
+  return speeds;
+}
 function addAttachment(b, m) {
   const a = m.attachment;
   if (a.v === 2) return transfers.add(b, m);
@@ -1439,7 +1453,13 @@ function addAttachment(b, m) {
         player.controls = true;
         player.src = url;
         player.onerror = () => { if (player.isConnected) toast('当前浏览器无法播放，请保存后收听'); };
-        b.insertBefore(player, btn);
+        player.onplay = () => {
+          if (player.paused || !player.isConnected) return;
+          for (const other of $('messages').querySelectorAll('audio')) {
+            if (other !== player && !other.paused) other.pause();
+          }
+        };
+        btn.before(player, playbackSpeeds(player));
       }
       const save = () => {
         if (documents) return saveDocument(blob, a.name, () => current(token) && b.isConnected && !m.recalled);

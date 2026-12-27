@@ -318,6 +318,9 @@ button.primary:hover { background:#1d50d2; }
 .bubble blockquote { margin:0 0 6px; padding:4px 8px; border-left:3px solid currentColor; opacity:.85; font-size:12px; }
 .bubble img { display:block; max-width:min(100%,55vw,360px); max-height:300px; object-fit:contain; margin:6px 0; border-radius:6px; }
 .bubble button { color:#2859a5; border-color:#dbe7fb; border-radius:10px; margin-top:5px; display:block; max-width:100%; overflow-wrap:anywhere; }
+.voice-speeds { display:flex; flex-wrap:wrap; gap:5px; }
+.voice-speeds button { min-height:36px; min-width:44px; padding:4px 8px; margin:0; font-size:13px; background:#fff; }
+.voice-speeds button[aria-pressed=true] { background:#eaf2ff; border-color:#7eadf5; font-weight:650; }
 dialog { border:none; border-radius:20px; padding:22px; width:min(440px,94vw); color:inherit; max-height:90dvh; box-shadow:0 16px 60px #1b31532b; }
 dialog button { border-radius:10px; border-color:#dbe2ee; min-height:36px; }
 .dialog-head button { color:var(--accent); background:#eff4ff; border:0; }
