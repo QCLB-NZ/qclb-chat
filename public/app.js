@@ -1507,12 +1507,14 @@ function addAttachment(b, m) {
 
 function updateDraft(patch) {
   if (!S.active) return;
+  const hadDraft = S.drafts.has(S.active);
   const draft = { stamp:draftBinding(S.active), ...S.drafts.get(S.active), ...patch };
   if (!draft.text) delete draft.status;
   if (draft.file || draft.text || draft.quote) S.drafts.set(S.active,draft);
   else S.drafts.delete(S.active);
   if ('text' in patch && draft.stamp === draftBinding(S.active)) draftStore.save(S.active, draft.text);
   renderDraft();
+  if (hadDraft !== S.drafts.has(S.active)) contactList.draw();
 }
 function renderDraft() {
   const d = S.drafts.get(S.active) || {};
