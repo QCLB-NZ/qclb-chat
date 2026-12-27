@@ -79,8 +79,8 @@ function claim(id) {
 }
 
 function description(job, until) {
-  const { id, from, name, keys, version, text, quote, quoteId, uploadId, body, file, prepared } = job;
-  return { id, from, name, keys, version, text, quote, quoteId, uploadId, body, until,
+  const { id, from, name, keys, version, text, quote, quoteId, replyTo, uploadId, body, file, prepared } = job;
+  return { id, from, name, keys, version, text, quote, quoteId, replyTo, uploadId, body, until,
     file:{ name:file.name, size:file.size, type:file.type }, encryption:prepared.keys };
 }
 

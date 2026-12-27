@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { applyReaction, canReference, counts, makeReaction } from '../public/reactions.js';
+import { quoteFor, replyReference, quotedMessage } from '../public/quotes.js';
 import { draftKey, localDrafts } from '../public/drafts.js';
 import { generateIdentity, sealDraft, openDraft, openSnapshot } from '../public/qcrypto.js';
 import { uploadChunks } from '../public/upload.js';
@@ -212,4 +213,23 @@ test('late OS notifications are closed on logout without touching a different lo
   tab.sync({}, 'carol', new Map([['bob', { muted:true }]]));
   await Promise.resolve();
   assert.equal(reg.items.size, 0);
+});
+
+test('reply links require an earlier matching source in this conversation', () => {
+  const first = { id:11, from:'bob', clientId:'one', text:'same' };
+  const last = { ...first, id:24, clientId:'two' };
+  const messages = [first, last];
+  const draft = { quoteId:11, quote:quoteFor(first) };
+  const ref = replyReference(messages, draft);
+  const reply = { id:30, quote:draft.quote, replyTo:ref };
+  assert.equal(quotedMessage(messages, reply), first);
+  assert.equal(quotedMessage([last], reply), undefined);
+  for (const mutation of [{ from:'alice' }, { clientId:'two' }, { id:24 }, { id:'11' }])
+    assert.equal(quotedMessage(messages, { ...reply, replyTo:{ ...ref, ...mutation } }), undefined);
+  for (const mutation of [{ id:10 }, { id:11 }, { quote:'changed' }, { replyTo:undefined }])
+    assert.equal(quotedMessage(messages, { ...reply, ...mutation }), undefined);
+  for (const mutation of [{ recalled:true }, { bad:true }, { clientId:undefined }, { text:'changed' }]) {
+    assert.equal(replyReference([{ ...first, ...mutation }], draft), undefined);
+    assert.equal(quotedMessage([{ ...first, ...mutation }], reply), undefined);
+  }
 });

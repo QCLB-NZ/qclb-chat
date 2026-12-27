@@ -20,6 +20,7 @@ import { attachmentLimit, regularLimit, uploadParts, validParts, fileContext, pr
 import { fileTransfers, fileSize } from './file-transfer.js';
 import { browserNotices } from './notifications.js';
 import { preferenceKey, readPreferences, savePreference, notificationText } from './preferences.js';
+import { quoteFor, replyReference, quotedMessage } from './quotes.js';
 import { draftKey, localDrafts } from './drafts.js';
 import { reactionText, emojis, canReference, makeReaction, applyReaction, counts } from './reactions.js';
 import { backupEnvelope, readBackup, initBackupCheck } from './backup.js';
@@ -581,7 +582,6 @@ const isGroup = name => name?.startsWith('g:');
 const title = name => S.groups.get(name)?.title || name;
 const peers = name => isGroup(name) ? S.groups.get(name).members : [S.me, name];
 const label = m => m.text || m.attachment?.name || '附件';
-const quoteFor = m => m.from + '：' + label(m).slice(0, 160);
 const current = token => token && S.token === token;
 function check(token) {
   if (!current(token)) throw new Error('会话已结束');
@@ -750,6 +750,7 @@ function remember(name, m) {
   if (!isGroup(name)) scheduleCache();
   const list = S.msgs.get(name) || [];
   S.msgs.set(name, list);
+  if (m.replyTo && !quotedMessage(list, m)) hideLinkedQuote(m);
   const outOfOrder = list.length && list.at(-1).id > m.id;
   list.push(m);
   if (outOfOrder) list.sort((a,b) => a.id - b.id);
@@ -776,6 +777,7 @@ async function receive(m, initial, token, gen) {
     item.text = data.t;
     item.attachment = data.attachment;
     item.quote = typeof data.quote === 'string' ? data.quote : '';
+    if (item.quote && data.replyTo) item.replyTo = data.replyTo;
     if (data.reaction && data.t === reactionText && !m.file && !item.quote) item.reaction = data.reaction;
   } catch {
     item.text = '⚠ 无法解密（密钥不匹配或内容被篡改）'; item.bad = true;
@@ -1176,6 +1178,21 @@ function discardReferences(name, removed) {
   if (S.active === name) renderDraft();
 }
 
+function hideLinkedQuote(m) {
+  delete m.replyTo;
+  delete m.quote;
+  m.quoteHidden = true;
+}
+function hideSourcePreviews(name, removed) {
+  for (const m of S.msgs.get(name) || []) {
+    if (!m.replyTo || !removed.has(m.replyTo.id)) continue;
+    hideLinkedQuote(m);
+    if (S.active === name) {
+      const q = $('messages').querySelector('[data-message="' + m.id + '"] blockquote');
+      if (q) q.textContent = '原消息不可用';
+    }
+  }
+}
 function applyRetention(before) {
   if (!Number.isSafeInteger(before) || before <= S.historyBefore) return;
   S.historyBefore = before;
@@ -1194,6 +1211,7 @@ function applyRetention(before) {
     if (kept.length) S.msgs.set(name, kept);
     else S.msgs.delete(name);
     discardReferences(name, removed);
+    hideSourcePreviews(name, removed);
     if (S.active !== name) continue;
     const saved = timeline.position();
     // Leave unaffected players, previews and transfers mounted.
@@ -1221,7 +1239,9 @@ function applyRecall(name, event) {
   if (index >= 0 && list[index].recalled) return;
   const notice = { id, from, ts, clientId, recalled:true, text:(from === S.me ? '我' : from) + '撤回了一条消息' };
   if (from === S.me && clientId) clearPending(name, clientId);
-  discardReferences(name, new Set([id]));
+  const removed = new Set([id]);
+  discardReferences(name, removed);
+  hideSourcePreviews(name, removed);
   if (!isGroup(name)) invalidateCache();
   if (index < 0) remember(name, notice);
   else {
@@ -1298,8 +1318,19 @@ function appendMessage(m, scroll) {
   }
   const b = document.createElement('div');
   b.className = 'bubble' + (m.bad ? ' bad' : '');
-  if (m.quote) {
-    const q = document.createElement('blockquote'); q.textContent = m.quote; b.append(q);
+  if (m.quote || m.quoteHidden) {
+    const q = document.createElement('blockquote');
+    if (m.replyTo) {
+      const link = button(m.quote, () => {
+        const source = quotedMessage(S.msgs.get(S.active), m);
+        if (!source || !li.isConnected) return toast('原消息不可用');
+        messageSearch.close(source);
+      });
+      link.title = '定位原消息';
+      link.setAttribute('aria-label', '定位原消息 · ' + m.quote);
+      q.append(link);
+    } else q.textContent = m.quoteHidden ? '原消息不可用' : m.quote;
+    b.append(q);
   }
   b.append(m.text);
   if (m.attachment) addAttachment(b, m);
@@ -1815,7 +1846,8 @@ async function transmit(job, refreshUpload = true) {
     if (!job.body) {
       if (job.file && !job.attachment) job.attachment = await upload(job);
       checkDestination(job);
-      const details = { quote:job.quote, attachment:job.attachment, reaction:job.reaction };
+      if (job.quote) job.replyTo = replyReference(S.msgs.get(name), job);
+      const details = { quote:job.quote, replyTo:job.replyTo, attachment:job.attachment, reaction:job.reaction };
       const base = { clientId:id, keys, file:job.attachment?.id };
       if (group) {
         const meta = { group:name, version, from, clientId:id };
@@ -1832,7 +1864,7 @@ async function transmit(job, refreshUpload = true) {
     if (!current(token) || (group && (!S.groups.has(name) ||
         S.groups.get(name).joined?.[from] > version))) return;
     if (!Number.isSafeInteger(result.id)) throw new Error('未收到发送确认');
-    remember(name, { ...result, from, text, version, recipients:group?.members, quote:job.quote,
+    remember(name, { ...result, from, text, version, recipients:group?.members, quote:job.quote, replyTo:job.replyTo,
       attachment:job.attachment, reaction:job.reaction, clientId:id });
     clearPending(name,id);
   } catch (e) {

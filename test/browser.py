@@ -229,8 +229,14 @@ def run(browser, url, data):
     expect(b.locator('.reactions button')).to_have_count(0)
     print('encrypted reactions, replacement, removal and draft preservation OK', flush=True)
     b.locator('.meta').last.get_by_text('回复').click()
-    send(b, 'reply 🙂')
+    with b.expect_request(lambda r: r.method == 'POST' and r.url == url + '/api/messages') as quoted:
+        send(b, 'reply 🙂')
+    assert all(word not in quoted.value.post_data for word in ['replyTo', 'private text', 'quote'])
     expect(a.locator('blockquote')).to_contain_text('private text')
+    for visitor in (a, b):
+        visitor.locator('blockquote button').press('Enter')
+        expect(visitor.locator('.located .bubble')).to_have_text('private text')
+        expect(visitor.locator('.located')).to_be_focused()
     a.click('#find')
     a.fill('#query', 'reply')
     expect(a.locator('#search-hits button')).to_have_count(1)
@@ -437,6 +443,9 @@ def run(browser, url, data):
     for member in (a, b):
         expect(member.locator('.bubble').last).to_contain_text('reply to group')
         expect(member.locator('.bubble').last.locator('blockquote')).to_have_text('alice：new group message')
+        member.locator('.bubble').last.locator('blockquote button').click()
+        expect(member.locator('.located .bubble')).to_contain_text('new group message')
+        expect(member.locator('.located')).to_be_in_viewport()
     react(a, '👍')
     react(b, '👍')
     expect(c.locator('.reactions button')).to_have_text('👍 2')
