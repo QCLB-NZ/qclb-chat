@@ -179,6 +179,22 @@ public final class WebViewSmoke extends Instrumentation {
         expect("!document.getElementById('chat-view').classList.contains('in-conv')", "back to inbox");
     }
 
+    private void testUploadRecovery() throws InterruptedException, IOException {
+        String fixture;
+        try (Scanner script = new Scanner(getContext().getAssets().open("resume-upload.js"), "UTF-8")) {
+            fixture = script.useDelimiter("\\A").next();
+        }
+        js("window.uploadPhase = 'save';" + fixture);
+        expect("!!window.uploadFixture", "save pending upload");
+        check("true".equals(js("window.uploadFixture === 'saved'")), "upload checkpoint");
+        runOnMainSync(() -> view.reload());
+        expect("document.readyState === 'complete' && !window.uploadPhase"
+                + " && !!document.querySelector('#verify-photo')?.hidden", "reload local shell");
+        js("window.uploadPhase = 'restore';" + fixture);
+        expect("!!window.uploadFixture", "restore pending upload");
+        check("true".equals(js("window.uploadFixture === 'restored'")), "resumed upload contents");
+    }
+
     private void exercise() throws InterruptedException, IOException {
         Intent intent = new Intent(getTargetContext(), MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         screen = (OfflineActivity) startActivitySync(intent);
@@ -228,6 +244,7 @@ public final class WebViewSmoke extends Instrumentation {
         check(mixed.denied && !mixed.granted && single.granted && !single.denied, "audio permission");
         js("document.getElementById('account-open').click();document.getElementById('btn-logout').click()");
         expect("!document.querySelector('#auth-view').classList.contains('hidden')", "logout");
+        testUploadRecovery();
     }
 
     @Override public void onStart() {
