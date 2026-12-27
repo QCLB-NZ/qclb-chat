@@ -97,11 +97,21 @@ function loadDatabase() {
       !['groups','reads','invitations'].every(key => data[key] === undefined || record(data[key])))
     throw new Error('db.json 数据库结构不完整，已停止启动');
   let last = 0;
+  const used = new Set();
   for (const m of data.messages) {
     if (!record(m) || !Number.isSafeInteger(m.id) || m.id <= last || !Number.isFinite(m.ts) ||
         !Object.hasOwn(data.users, m.from) ||
         !(m.group ? Object.hasOwn(data.groups || {}, m.group) : Object.hasOwn(data.users, m.to)))
       throw new Error('db.json 消息顺序、时间或引用无效，已停止启动');
+    // A recall consumes both the replaced position and its own poll cursor.
+    // Check before building byPosition so a damaged row cannot shadow another.
+    if (m.recalledId !== undefined) {
+      if (!Number.isSafeInteger(m.recalledId) || m.recalledId < 1 ||
+          m.recalledId >= m.id || used.has(m.recalledId))
+        throw new Error('db.json 撤回消息编号无效或冲突，已停止启动');
+      used.add(m.recalledId);
+    }
+    used.add(m.id);
     last = m.id;
   }
   if (!Number.isSafeInteger(data.nextId) || data.nextId <= last)
