@@ -5,6 +5,7 @@ import tempfile
 from time import monotonic
 from urllib.parse import parse_qs, urlparse
 from playwright.sync_api import expect
+from browser_reconnect import test_reconnect
 
 chunk = 524288
 password = 'resume-test-only'
@@ -306,6 +307,7 @@ def test_upload_resume(browser, base, data):
             expect(sender.locator('#messages')).not_to_contain_text(text)
             assert len(history) == 1 and offsets == [0, chunk]
         expect(receiver.locator('#messages')).not_to_contain_text('never forward this')
+        test_reconnect(sender, receiver, 'uploader')
 
         # Replace the other account's test identity while no sender is running.
         def replace_recipient_key():

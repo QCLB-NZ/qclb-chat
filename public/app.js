@@ -47,7 +47,7 @@ const S = {
   preferences: new Map(),
   active: null, reads: {}, revision: '', directory: '', ready: false, nextGroup: null,
   recallWindowMs: 0, clockOffset: 0,
-  pollGen: 0, pollAbort: null,
+  pollGen: 0, pollAbort: null, syncBeforeRetry:false,
   swReg: null, installPrompt: null,
 };
 
@@ -501,7 +501,8 @@ async function logout(expired = false) {
   Object.assign(S, { me: null, priv: null, myPub: null, myFp: '', active: null, lastId: 0, historyBefore: 0, known: {} });
   [S.users, S.bases, S.msgs, S.groups, S.queue, S.reading, S.drafts].forEach((m) => m.clear());
   S.seen.clear();
-  Object.assign(S, { reads:{}, revision:'', directory:'', ready:false, nextGroup:null, recallWindowMs:0, clockOffset:0 });
+  Object.assign(S, { reads:{}, revision:'', directory:'', ready:false, nextGroup:null, recallWindowMs:0, clockOffset:0,
+    syncBeforeRetry:false });
   $('group-dialog').close(); editing = memberControls = null;
   for (const id of ['group-title','contact-filter','file']) $(id).value = '';
   for (const id of ['members','draft-summary','me-name','me-fp','peer-name','peer-fp']) $(id).replaceChildren();
@@ -765,6 +766,22 @@ async function receive(m, initial, token, gen) {
   if (!mine && !initial && !item.reaction && !item.bad) notifyIncoming(name, item.id);
 }
 
+// An online event does not mean that recipients, recalls and delivery ACKs are
+// up to date. Keep this barrier across poll restarts until the last short page.
+function deferRetries() {
+  S.syncBeforeRetry = true;
+  for (const queue of S.queue.values()) {
+    for (const job of queue) clearTimeout(job.retryTimer);
+  }
+}
+function resumeRetries() {
+  if (!S.syncBeforeRetry || !navigator.onLine) return;
+  S.syncBeforeRetry = false;
+  for (const queue of S.queue.values()) {
+    for (const job of queue) if (job.retryOnline) transmit(job);
+  }
+}
+
 async function pollLoop() {
   const token = S.token;
   const gen = ++S.pollGen;
@@ -788,15 +805,16 @@ async function pollLoop() {
       }
       // Only sends ahead of the ordered poll cursor still need deduplication.
       for (const id of S.seen) if (id <= S.lastId) S.seen.delete(id);
-      if (!S.ready && r.messages.length < 200) {
+      immediate = r.messages.length >= 200;
+      if (!S.ready && !immediate) {
         S.ready = true;
         scheduleCache();
         recoverUploads(token);
       }
       await liveChat.sync(r.live);
       if (!current(token) || gen !== S.pollGen) break;
-      immediate = false;
-      connection(S.ready ? '已连接 · 端到端加密' : '同步历史消息…');
+      if (!immediate) resumeRetries();
+      connection(immediate ? '同步历史消息…' : '已连接 · 端到端加密');
       $('create-group').disabled = !S.directory;
       if (r.messages.length) renderContacts();
       if (S.ready && S.nextGroup && S.groups.has(S.nextGroup)) {
@@ -806,6 +824,7 @@ async function pollLoop() {
     } catch {
       if (!current(token) || gen !== S.pollGen) break;
       immediate = true;
+      deferRetries();
       connection('连接中断 · 正在重连', true);
       await sleep(2500);
     }
@@ -1630,6 +1649,8 @@ function enqueue(name, content) {
 }
 function checkDestination({ token, name, version, keys }) {
   check(token);
+  if (S.syncBeforeRetry && navigator.onLine)
+    throw Object.assign(new Error('正在同步，稍后发送'), { code:'WAIT_SYNC' });
   const group = S.groups.get(name);
   if (group?.muted?.includes(S.me)) throw new Error('你已被本群禁言');
   if (version !== group?.version || JSON.stringify(keys) !== JSON.stringify(checkedKeys(peers(name))))
@@ -1683,8 +1704,8 @@ async function transmit(job, refreshUpload = true) {
     const transient = chunkRetry || e instanceof TypeError || e.name === 'TimeoutError' ||
       [408, 500, 502, 503, 504].includes(e.status);
     job.retries ??= 0;
-    job.retryOnline = transient && job.retries < 3;
-    if (job.retryOnline && navigator.onLine && S.queue.get(name)?.includes(job)) {
+    job.retryOnline = e.code === 'WAIT_SYNC' || (transient && job.retries < 3);
+    if (job.retryOnline && !S.syncBeforeRetry && navigator.onLine && S.queue.get(name)?.includes(job)) {
       const delay = 1000 * 2 ** job.retries++;
       job.retryTimer = setTimeout(() => transmit(job), delay);
     }
@@ -2025,13 +2046,16 @@ async function init() {
   $('clear-draft').onclick = () => updateDraft({ file:null, quote:'', quoteId:null });
   window.addEventListener('online', () => {
     if (!S.me) return;
+    deferRetries();
+    connection('正在同步');
     pollLoop();
-    for (const queue of S.queue.values()) {
-      for (const job of queue) if (job.retryOnline) transmit(job);
-    }
   });
   window.addEventListener('pagehide', () => { transfers.clear(); notices.clear(); });
-  window.addEventListener('offline', () => connection('已离线 · 可稍后重试', true));
+  window.addEventListener('offline', () => {
+    if (!S.me) return;
+    deferRetries();
+    connection('已离线 · 可稍后重试', true);
+  });
   $('send-form').addEventListener('submit', onSend);
   $('send-text').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('send-form').requestSubmit(); }
