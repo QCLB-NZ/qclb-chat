@@ -1,0 +1,39 @@
+name: Proxy integration
+
+on:
+  pull_request:
+    paths:
+      - 'deploy/nginx-qclb.conf'
+      - 'tools/check-proxy.py'
+      - 'server.js'
+      - '.github/workflows/proxy.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  proxy:
+    name: nginx TLS and attachment integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Unpack the distribution nginx binary without installing a service
+        run: |
+          if ! command -v nginx; then
+            cd "$RUNNER_TEMP"
+            if ! apt-get download nginx; then
+              sudo apt-get update -q
+              apt-get download nginx
+            fi
+            dpkg-deb -x nginx_*.deb proxy
+            echo "QCLB_TEST_NGINX=$RUNNER_TEMP/proxy/usr/sbin/nginx" >> "$GITHUB_ENV"
+          fi
+      - name: Test the template on ephemeral loopback ports
+        run: python3 tools/check-proxy.py
