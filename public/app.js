@@ -1610,6 +1610,15 @@ function renderQueue() {
       const local = job.paused === 'manual';
       fileInfo(info, job, local ? '已暂停 ' + job.percent + '% · ' + resumeScope(job) :
         '待确认续传 · ' + fileSize(job.file.size));
+      const until = job.saved && uploadStore.expiresAt(job.id);
+      if (until) {
+        const expiry = document.createElement('time'), date = new Date(until);
+        expiry.dateTime = date.toISOString();
+        const clock = date.toTimeString().slice(0, 8);
+        expiry.textContent = '本机副本 ' + clock + ' 到期';
+        info.title += ' · ' + expiry.textContent;
+        info.append(expiry);
+      }
       const resume = button(local ? '继续' : '续传', () => resumeUpload(job));
       resume.disabled = job.busy || !!S.groups.get(job.name)?.muted?.includes(S.me);
       line.append(info, resume, button('放弃', () => abandon(job)));
@@ -2148,6 +2157,7 @@ async function init() {
   // 从后台切回：安卓会冻结后台页面导致长轮询挂死，立即重建
   document.addEventListener('visibilitychange', () => {
     if (document.hidden || !S.me) return;
+    uploadStore?.expireDue();
     pollLoop();
     markRead();
   });

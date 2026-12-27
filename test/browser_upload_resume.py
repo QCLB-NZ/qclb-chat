@@ -112,6 +112,10 @@ def test_upload_resume(browser, base, data):
                 sender.context.set_offline(False)
             expect(sender.locator('#connection')).to_contain_text('已连接')
             expect(sender.locator('.paused-upload')).to_contain_text('已保存')
+            expiry = sender.locator('.paused-upload time')
+            expect(expiry).to_contain_text('本机副本')
+            assert expiry.evaluate('el => el.scrollWidth <= el.clientWidth')
+            deadline = expiry.get_attribute('datetime')
             assert sender.evaluate('document.body.scrollWidth <= innerWidth')
             assert status.evaluate('el => el.scrollWidth <= el.clientWidth')
             sender.set_viewport_size(previous)
@@ -123,6 +127,10 @@ def test_upload_resume(browser, base, data):
             assert len(history) == 1 and offsets == [0, chunk]
         mode = ''
         relogin(between)
+        if pause:
+            sender.click('[data-thread=recipient]')
+            expect(sender.locator('.paused-upload time')).to_have_attribute('datetime', deadline)
+            sender.click('#btn-back')
         if not pause:
             held.pop().abort()
 
