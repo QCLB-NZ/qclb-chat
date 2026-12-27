@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
-import { attachmentLimit, regularLimit, uploadParts, validParts, downloadParts } from '../public/file-parts.js';
+import { attachmentLimit, regularLimit, uploadParts, validParts, downloadParts, prepareFile, verifyPreparedFile, fileContext } from '../public/file-parts.js';
+import { uploadChunks } from '../public/upload.js';
+import { openBytes } from '../public/qcrypto.js';
 
 const chunk = 524288;
 const size = regularLimit + 105;
@@ -132,4 +134,67 @@ test('cancelling a transfer prevents subsequent block requests', async () => {
   await assert.rejects(downloadParts({ ...sender, attachment, signal:ctrl.signal,
     progress:() => ctrl.abort(), request:async i => { calls++; return response(data[i]); } }), { name:'AbortError' });
   assert.equal(calls, 1);
+});
+
+for (const length of [chunk + 123, size]) {
+  const version = length > regularLimit ? 2 : undefined;
+  test('prepared v' + (version || 1) + ' ciphertext resumes exactly after losing the first acknowledgement', async () => {
+    const input = new Blob([bytes.subarray(0, length)]);
+    const signal = new AbortController().signal;
+    const prepared = await prepareFile({ ...sender, file:input, signal });
+    const stored = structuredClone(prepared);
+    const check = values => verifyPreparedFile({ ...sender, size:length, signal, ...stored, ...values });
+    await check();
+    await assert.rejects(check({ clientId:randomUUID() }));
+    await assert.rejects(check({ from:'other' }));
+    await assert.rejects(check({ blob:stored.blob.slice(1) }));
+    const first = new Uint8Array(await stored.blob.slice(0,1).arrayBuffer());
+    first[0] ^= 1;
+    await assert.rejects(check({ blob:new Blob([first, stored.blob.slice(1)]) }));
+    const remote = { id:randomUUID(), offset:0, chunkSize:chunk, size:stored.blob.size, fileVersion:version };
+    let persisted = false;
+    const blocks = [];
+    async function request(method, url, body) {
+      if (method === 'POST') {
+        assert.equal(body.clientId, sender.clientId);
+        assert.equal(body.fileVersion, version);
+        assert.equal(body.size, remote.size);
+        return { ...remote };
+      }
+      assert.equal(method, 'PUT');
+      assert.ok(persisted);
+      assert.equal(url, '/api/files/upload?id=' + remote.id + '&offset=' + remote.offset);
+      assert.ok(body instanceof ArrayBuffer);
+      blocks.push(body);
+      remote.offset += body.byteLength;
+      if (blocks.length === 1) throw new TypeError('lost reply');
+      return { ...remote };
+    }
+    const options = { ...sender, request, fileVersion:version, expectedChunkSize:chunk,
+      progress:async () => { await Promise.resolve(); persisted = true; } };
+    await assert.rejects(uploadChunks({ ...options, ct:prepared.blob }), /lost reply/);
+    persisted = false;
+    assert.equal(await uploadChunks({ ...options, ct:stored.blob }), remote.id);
+    assert.equal(blocks.length, Math.ceil(stored.blob.size / chunk));
+    const encrypted = Buffer.concat(blocks.map(block => Buffer.from(block)));
+    assert.deepEqual(encrypted, Buffer.from(await prepared.blob.arrayBuffer()));
+    const plain = version === 2
+      ? await (await downloadParts({ ...sender, signal, attachment:{ id:remote.id, ...stored.keys },
+          request:async i => response(blocks[i]), progress:() => {} })).arrayBuffer()
+      : await openBytes(stored.keys, encrypted, fileContext(sender.from, sender.clientId));
+    assert.deepEqual(Buffer.from(plain), bytes.subarray(0, length));
+    await assert.rejects(uploadChunks({ ...options, ct:stored.blob, expectedChunkSize:chunk/2 }), /进度/);
+    remote.fileVersion = version ? undefined : 2;
+    await assert.rejects(uploadChunks({ ...options, ct:stored.blob }), /进度/);
+  });
+}
+
+test('a cancelled preparation never publishes a partial file', async () => {
+  const control = new AbortController();
+  const seen = [];
+  await assert.rejects(prepareFile({ ...sender, file, signal:control.signal, progress:i => {
+    seen.push(i);
+    control.abort();
+  } }), { name:'AbortError' });
+  assert.deepEqual(seen, [1]);
 });

@@ -15,7 +15,7 @@ import { androidAlerts } from './android-alerts.js';
 import { androidDocuments } from './android-documents.js';
 import { initVoice } from './voice.js';
 import { uploadChunks } from './upload.js';
-import { attachmentLimit, regularLimit, uploadParts, validParts } from './file-parts.js';
+import { attachmentLimit, regularLimit, uploadParts, validParts, fileContext } from './file-parts.js';
 import { fileTransfers, fileSize } from './file-transfer.js';
 import { browserNotices } from './notifications.js';
 import { preferenceKey, readPreferences, savePreference, notificationText } from './preferences.js';
@@ -1200,7 +1200,6 @@ function clearUrls() {
   for (const url of urls.values()) URL.revokeObjectURL(url);
   urls.clear();
 }
-const fileContext = (from,id) => 'qclb/file/v1|' + from + '|' + id;
 function addAttachment(b, m) {
   const a = m.attachment;
   if (a.v === 2) return transfers.add(b, m);
