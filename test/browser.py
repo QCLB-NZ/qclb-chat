@@ -504,15 +504,40 @@ def run(browser, url, data):
     with c.expect_download() as download:
         c.get_by_text('下载 · secret-doc.txt').click()
     assert download.value.path().read_bytes() == b'file content test'*16000
+    size = c.viewport_size
+    c.set_viewport_size({'width':320, 'height':568})
     c.click('#find')
+    c.click('#search-files')
+    expect(c.locator('#search-hits button span')).to_have_text(['secret-doc.txt', 'secret-photo.png'])
+    expect(c.locator('#search-hits mark')).to_have_count(0)
+    assert c.locator('#message-search').evaluate('e => e.scrollWidth <= e.clientWidth')
+    c.click('#search-next')
+    expect(c.locator('#search-count')).to_have_text('2 / 2')
+    c.fill('#query', 'new group')
+    expect(c.locator('#search-hits mark')).to_have_text('new group')
+    c.click('#search-files')
+    expect(c.locator('#search-hits mark')).to_have_count(2)  # includes quoted caption
+    c.click('#search-files')
+    c.fill('#query', 'reply to group')
+    expect(c.locator('#search-hits')).to_have_text('没有匹配的附件')
     c.fill('#query', 'DOC.TXT')
     expect(c.locator('#search-hits mark')).to_have_text('doc.txt')
     c.click('#search-hits button')
     expect(c.locator('#messages .located')).to_contain_text('保存 · secret-doc.txt')
+    c.set_viewport_size(size)
     assert len(expired) == 1
     b.unroute('**/api/messages', expire_once)
     print('group, new member, encrypted image and file OK',flush=True)
+    c.click('#find')
+    expect(c.locator('#search-files')).to_have_attribute('aria-pressed', 'false')
+    c.click('#search-files')
+    downloads.clear()
+    c.on('request', track_photo)
     test_voice(a, b, url)
+    expect(c.locator('#search-hits button')).to_have_count(4)  # photo, document, two recordings
+    expect(a.locator('[data-sent]').last).to_have_text('1 人已读')
+    c.fill('#query', 'VOICE CAPTION')
+    expect(c.locator('#search-hits mark')).to_have_text('voice caption')
     a.once('dialog', lambda dialog: dialog.accept())
     a.locator('[data-recall]').last.click()
     for page in (a, b, c):
@@ -520,6 +545,10 @@ def run(browser, url, data):
         expect(page.locator('#messages')).not_to_contain_text('voice caption')
         expect(page.locator('.bubble audio')).to_have_count(0)
         expect(page.locator('.voice-speeds')).to_have_count(0)
+    expect(c.locator('#search-count')).to_have_text('0')
+    c.remove_listener('request', track_photo)
+    assert not downloads
+    c.click('#search-close')
     print('group recall and audio disposal OK', flush=True)
     test_upload(b, c)
     test_moderation(a, b, c)

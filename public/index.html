@@ -202,6 +202,7 @@
         </div>
         <div id="message-search" role="search" hidden>
           <input type="search" id="query" placeholder="搜索本会话" aria-label="在本机搜索消息、引用或文件名" maxlength="128" autocomplete="off" spellcheck="false" enterkeyhint="go">
+          <button type="button" id="search-files" aria-pressed="false" aria-controls="search-hits" title="按文件名或说明筛选，留空查看全部附件">只看附件</button>
           <span id="search-count" role="status" aria-label="搜索结果"></span>
           <button type="button" id="search-prev" aria-label="上一条结果" title="上一条结果（↑）"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m4 13 6-6 6 6"/></svg></button>
           <button type="button" id="search-next" aria-label="下一条结果" title="下一条结果（↓）"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m4 7 6 6 6-6"/></svg></button>
