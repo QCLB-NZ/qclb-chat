@@ -112,12 +112,18 @@ export function localUploads({ user, identity, expired, warn }) {
   function retain(id, scope, until, unlock) {
     const owner = { scope, until, unlock };
     held.set(id, owner);
-    owner.timer = setTimeout(() => {
-      if (held.get(id) !== owner) return;
-      forget(id);
-      expired(id);
-    }, Math.max(0, until - Date.now()));
+    owner.timer = setTimeout(() => expire(id, owner), Math.max(0, until - Date.now()));
     return owner;
+  }
+  function expire(id, owner) {
+    if (held.get(id) !== owner) return;
+    forget(id);
+    expired(id);
+  }
+  // Mobile browsers can suspend timers while the tab is in the background.
+  function expireDue() {
+    const now = Date.now();
+    for (const [id, owner] of held) if (owner.until <= now) expire(id, owner);
   }
   const current = (id, owner) => owner && held.get(id) === owner && owner.until > Date.now() &&
     !controller.signal.aborted && scopeNow() === owner.scope;
@@ -226,5 +232,6 @@ export function localUploads({ user, identity, expired, warn }) {
   function owns(id) {
     try { return !!current(id, held.get(id)); } catch { return false; }
   }
-  return { enabled, pendingClear, enable, clear, save, restore, checkpoint, forget, owns, close };
+  const expiresAt = id => owns(id) ? held.get(id).until : null;
+  return { enabled, pendingClear, enable, clear, save, restore, checkpoint, forget, owns, expiresAt, expireDue, close };
 }

@@ -293,6 +293,7 @@ button.primary:hover { background:#1d50d2; }
 .saved-file strong, .saved-file small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .saved-file strong { font-size:14px; font-weight:550; }
 .saved-file small { font-size:12px; }
+.saved-file time { color:#455f80; font-size:12px; font-variant-numeric:tabular-nums; white-space:normal; }
 .saved-file:not(.failed) small { color:#455f80; }
 .pending .saved-file progress { width:100%; height:6px; }
 .paused-upload button:first-of-type { background:#1f6feb; color:white; border-color:#1f6feb; }

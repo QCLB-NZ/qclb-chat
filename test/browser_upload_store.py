@@ -61,6 +61,8 @@ def test_upload_store(browser, base):
             assert(!((await blob.slice(0,50).text()).includes('private file bytes')), 'no plaintext bytes');
           }
           const row = records.find(r => r.id === a.id);
+          assert(first.expiresAt(a.id) === row.until && second.expiresAt(a.id) === null,
+            'show only the current owner’s actual expiry');
           const data = await Q.openUpload(identity, 'one', row.scope, a.id, row.box);
           assert(!('token' in data) && !('privateKey' in data), 'only approved fields');
           const contexts = await Promise.allSettled([
@@ -77,6 +79,7 @@ def test_upload_store(browser, base):
           await first.forget(b.id);
           first.close();
           await second.restore(accept);
+          assert(second.expiresAt(a.id) === row.until, 'restoring cannot renew a saved copy');
           assert(found.length === 1 && found[0].id === a.id &&
             found[0].body.ct === a.body.ct && found[0].prepared.keys.key === a.prepared.keys.key,
             'complete recovery after owner goes away');
@@ -107,6 +110,22 @@ def test_upload_store(browser, base):
           const final = store();
           try { await final.restore(accept); } finally { Date.now = now; }
           assert(found.length === 1 && (await inspect()).every(v => !v.length), 'expired rows removed');
+          const expired = [];
+          const hidden = localUploads({ user:'one', identity, expired:id => expired.push(id), warn:message => warnings.push(message) });
+          assert(await hidden.save(c, signal), 'save before freezing the tab');
+          const deadline = hidden.expiresAt(c.id);
+          try {
+            Date.now = () => deadline - 1;
+            hidden.expireDue();
+            assert(hidden.owns(c.id) && !expired.length, 'valid until the final millisecond');
+            Date.now = () => deadline;
+            hidden.expireDue();
+            hidden.expireDue();
+            assert(expired.length === 1 && expired[0] === c.id && hidden.expiresAt(c.id) === null,
+              'foreground wake expires exactly once without a timer tick');
+          } finally { Date.now = now; }
+          assert((await inspect()).every(v => !v.length), 'wake removes expired ciphertext and metadata');
+          hidden.close();
           await final.save(a, signal);
           final.close();
           const changed = store('one', await Q.generateIdentity());
