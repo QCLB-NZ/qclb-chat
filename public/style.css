@@ -313,6 +313,8 @@ button.primary:hover { background:#1d50d2; }
 #storage-dialog section:last-child { padding-bottom:0; }
 #storage-dialog section p { margin:5px 0 8px; color:#596779; }
 #draft-state:not(:empty) { padding:3px 12px; color:#4c6080; text-align:right; font-size:12px; }
+.bubble blockquote button { width:100%; min-height:30px; margin:0; padding:3px 5px; background:#5577aa14; border:0; border-radius:5px; text-align:left; white-space:pre-wrap; color:inherit; font:inherit; }
+.bubble blockquote button:hover { text-decoration:underline; }
 .bubble blockquote { margin:0 0 6px; padding:4px 8px; border-left:3px solid currentColor; opacity:.85; font-size:12px; }
 .bubble img { display:block; max-width:min(100%,55vw,360px); max-height:300px; object-fit:contain; margin:6px 0; border-radius:6px; }
 .bubble button { color:#2859a5; border-color:#dbe7fb; border-radius:10px; margin-top:5px; display:block; max-width:100%; overflow-wrap:anywhere; }
