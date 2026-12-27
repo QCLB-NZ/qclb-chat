@@ -728,7 +728,7 @@ async function syncState(r, token, gen) {
   if (S.active) {
     renderConvHead();
     for (const node of $('messages').querySelectorAll('[data-sent]')) {
-      node.textContent = receipt(sentMessages.get(node));
+      updateReceipt(node, sentMessages.get(node));
     }
   }
   renderContacts();
@@ -897,14 +897,45 @@ function markRead() {
   }).catch(() => { if (current(token)) S.reading.delete(name); });
 }
 const sentMessages = new WeakMap();
-function receipt(message) {
+function updateReceipt(node, message) {
   const group = S.groups.get(S.active);
-  const count = Object.entries(S.reads[S.active] || {}).filter(([name, last]) => {
+  const readers = Object.entries(S.reads[S.active] || {}).filter(([name, last]) => {
     if (name === S.me || last < message.id) return false;
     return !group || (group.members.includes(name) && message.recipients?.includes(name) &&
       message.version >= (group.joined?.[name] ?? 1));
-  }).length;
-  return count ? (isGroup(S.active) ? count + ' 人已读' : '已读') : '已发送';
+  }).map(([name]) => name);
+  const control = node.firstElementChild;
+  if (!group || !readers.length) {
+    if (control) node.closest('li').querySelector('.readers')?.remove();
+    node.textContent = readers.length ? '已读' : '已发送';
+    return;
+  }
+  const label = readers.length + ' 人已读';
+  if (!control) {
+    const toggle = button(label, () => {
+      const saved = timeline.position();
+      const open = toggle.getAttribute('aria-expanded') === 'true';
+      toggle.setAttribute('aria-expanded', String(!open));
+      if (open) node.closest('li').querySelector('.readers').remove();
+      else updateReceipt(node, message);
+      timeline.restore(saved);
+    });
+    toggle.setAttribute('aria-expanded', 'false');
+    toggle.title = '查看已读成员';
+    node.replaceChildren(toggle);
+    return;
+  }
+  if (control.textContent !== label) control.textContent = label;
+  if (control.getAttribute('aria-expanded') === 'false') return;
+  const row = node.closest('li');
+  let list = row.querySelector('.readers');
+  if (!list) {
+    list = document.createElement('div');
+    list.className = 'readers';
+    row.append(list);
+  }
+  const names = readers.sort().join('、');
+  if (list.textContent !== names) list.textContent = names;
 }
 
 function loadConversationSettings() {
@@ -1351,7 +1382,7 @@ function appendMessage(m, scroll) {
   if (mine) {
     const state = document.createElement('span'); state.dataset.sent = m.id;
     sentMessages.set(state, m);
-    state.textContent = receipt(m); meta.append(state);
+    updateReceipt(state, m); meta.append(state);
   }
   if (!m.bad) meta.append(messageAction('回复', 'reply', () => {
     const group = S.groups.get(S.active);
