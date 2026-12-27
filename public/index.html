@@ -471,9 +471,12 @@
   <dialog id="image-dialog" aria-label="查看大图">
     <div class="dialog-head">
       <strong id="image-name" dir="auto"></strong>
+      <button type="button" id="image-zoom" aria-controls="image-view">实际像素</button>
       <button type="button" id="image-close" autofocus>关闭</button>
     </div>
-    <img id="image-full" alt="">
+    <div id="image-view" role="region" aria-label="图片浏览区" tabindex="-1">
+      <img id="image-full" alt="">
+    </div>
   </dialog>
   <dialog id="group-dialog">
     <form id="group-form">
