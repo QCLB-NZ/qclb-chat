@@ -678,7 +678,7 @@ async function syncState(r, token, gen) {
   for (const jobs of S.queue.values()) {
     for (const job of jobs) {
       if (!job.paused || matchesDestination(job)) continue;
-      clearPending(job.name, job.id);
+      abandon(job);
       toast('收件人已变化，原续传任务已移除');
     }
   }
@@ -1360,7 +1360,11 @@ async function recoverUploads(token) {
     await store.restore(job => {
       if (!current(token) || store !== uploadStore) return false;
       if (S.msgs.get(job.name)?.some(m => m.from === S.me && m.clientId === job.id)) return false;
-      if (!matchesDestination(job)) { invalid++; return false; }
+      if (!matchesDestination(job)) {
+        cancelUnboundUpload(job.uploadId, token);
+        invalid++;
+        return false;
+      }
       const queue = S.queue.get(job.name) || [];
       if (job.body) job.attachment = attachmentFor(job);
       Object.assign(job, { paused:true, saved:true, token });
@@ -1378,7 +1382,7 @@ async function recoverUploads(token) {
 function resumeUpload(job) {
   if (!job.paused || !current(job.token) || !S.queue.get(job.name)?.includes(job)) return;
   if (!uploadStore.owns(job.id) || !matchesDestination(job)) {
-    clearPending(job.name, job.id);
+    abandon(job);
     return toast('任务已过期或收件人已变化，请重新选择附件');
   }
   if (!supportsCheckpoints(S.config) || job.file.size > maxFileSize())
@@ -1419,8 +1423,11 @@ function clearPending(name,id) {
 function abandon(job) {
   job.uploadAbort?.abort();
   clearPending(job.name, job.id);
-  if (job.uploadId && current(job.token)) {
-    api('DELETE', '/api/files/upload?id=' + job.uploadId, null, AbortSignal.timeout(10000))
+  cancelUnboundUpload(job.uploadId, job.token);
+}
+function cancelUnboundUpload(id, token) {
+  if (id && current(token)) {
+    api('DELETE', '/api/files/upload?id=' + id, null, AbortSignal.timeout(10000))
       .catch(() => {}); // Busy, already bound or offline. Unbound files expire automatically.
   }
 }
