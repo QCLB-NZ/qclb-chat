@@ -171,11 +171,26 @@ public final class WebViewSmoke extends Instrumentation {
         expect("!!document.querySelector('.file-transfer button')", "encrypted file received");
         screen.saveFile = true;
         js("document.querySelector('.file-transfer button').click()");
+        expect("downloadFixture.requests.join(',') === '0,1'"
+                + " && document.querySelector('.file-transfer button').textContent === '暂停下载'", "second file block");
+        js("document.querySelector('.file-transfer button').click()");
+        expect("downloadFixture.aborted && document.querySelector('.file-transfer button').textContent === '继续下载'",
+                "download pause");
+        js("window.dispatchEvent(new Event('online'))");
+        expect("!!downloadFixture.synced && document.querySelector('#connection').textContent.includes('已连接')",
+                "download reconnect sync");
+        check(screen.destinations.isEmpty() && "true".equals(js("downloadFixture.requests.length === 2"
+                + " && document.querySelector('.file-transfer progress').value === 524288 - 16"
+                + " && document.querySelector('.file-transfer').textContent.includes('已暂停')"
+                + " && document.documentElement.scrollWidth <= innerWidth")), "hold verified part on reconnect");
+        js("document.querySelector('.file-transfer button').click()");
         Intent save = screen.destinations.poll(20, TimeUnit.SECONDS);
         check(save != null && Intent.ACTION_CREATE_DOCUMENT.equals(save.getAction())
                 && "application/octet-stream".equals(save.getType())
                 && "verified.bin".equals(save.getStringExtra(Intent.EXTRA_TITLE)), "large file chooser");
         expect("document.querySelector('.file-transfer').textContent.includes('文件已保存')", "large file save");
+        check("true".equals(js("downloadFixture.requests.join(',') === [0,1,...Array.from({length:16},(_,i)=>i+1)].join(',')")),
+                "resume download without repeated prefix");
         check(screen.closed && screen.savedBytes == 8 * 1024 * 1024 + 123, "large file contents");
         testUploadPause();
         js("document.getElementById('btn-back').click()");

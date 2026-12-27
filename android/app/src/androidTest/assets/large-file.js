@@ -23,14 +23,31 @@
   const message = { from, to, clientId, file:id, fileVersion:2, ts:Date.now(), id:1,
     ...await Q.encryptMessage(base, from, to, '', { attachment }) };
   const previous = window.fetch;
+  const download = window.downloadFixture = { requests:[], aborted:false };
   const json = obj => new Response(JSON.stringify(obj));
   window.fetch = async (path, opts) => {
     if (path === '/api/users') return json({ users:[{ username:to, pubKey:window.fixturePublicKey },
       { username:from, pubKey:peer.pubJwk }] });
     if (path.startsWith('/api/messages?since=0&')) return json({ groups:[], reads:{}, messages:[message],
       revision:'fixture', directory:'fixture' });
+    if (path.startsWith('/api/messages?since=1&') && path.endsWith('&wait=0')) {
+      download.synced = true;
+      return json({ messages:[] });
+    }
     if (path.startsWith('/api/files?message=1&part=')) {
-      const part = parts[Number(path.split('part=')[1])];
+      const index = Number(path.split('part=')[1]);
+      download.requests.push(index);
+      if (index === 1 && download.requests.length === 2) {
+        // Keep the second GET open until the user pauses it. The first
+        // verified part must survive without opening the document picker.
+        return new Promise((resolve, reject) => {
+          opts.signal.addEventListener('abort', () => {
+            download.aborted = true;
+            reject(opts.signal.reason);
+          }, { once:true });
+        });
+      }
+      const part = parts[index];
       return new Response(part, { headers:{ 'Content-Length':String(part.byteLength) } });
     }
     return previous(path, opts);
