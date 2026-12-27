@@ -183,7 +183,7 @@ async function fetchBlock(request, i, expected, signal) {
 
 // Retry only the current transport request. A failed authentication or invalid
 // manifest ends the whole download, with no partial result exposed to the UI.
-export async function downloadParts({ attachment:a, from, clientId, request, signal, progress, wait = pause }) {
+export async function downloadParts({ attachment:a, from, clientId, request, signal, progress, wait = pause, waitForRetry }) {
   if (!validParts(a) || !validId(clientId)) throw new Error('附件分块信息无效');
   const blobs = [];
   for (let i = 0; i < a.parts.length; i++) {
@@ -197,8 +197,14 @@ export async function downloadParts({ attachment:a, from, clientId, request, sig
         signal.throwIfAborted();
         const transient = e instanceof TypeError || e.name === 'TimeoutError' ||
           [408, 500, 502, 503, 504].includes(e.status);
-        if (!transient || attempt === 3) throw e;
-        await wait(1000 * 2 ** attempt, signal);
+        if (!transient) throw e;
+        if (attempt === 3) {
+          // Keep the verified prefix private to this invocation and its original signal.
+          if (!i || !waitForRetry) throw e;
+          await waitForRetry();
+          signal.throwIfAborted();
+          attempt = -1;
+        } else await wait(1000 * 2 ** attempt, signal);
       }
     }
     signal.throwIfAborted();

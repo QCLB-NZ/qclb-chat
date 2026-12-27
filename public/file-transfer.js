@@ -30,7 +30,9 @@ export function fileTransfers({ token, expired, toast, documents }) {
     meter.setAttribute('aria-label', '附件下载进度');
     const button = document.createElement('button');
     button.type = 'button';
-    box.append(name, status, meter, button);
+    const actions = document.createElement('div');
+    actions.append(button);
+    box.append(name, status, meter, actions);
     bubble.append(box);
     function idle() {
       describe('分块加密');
@@ -61,12 +63,37 @@ export function fileTransfers({ token, expired, toast, documents }) {
         meter.value = done;
         describe('已校验 ' + Math.floor(done * 100 / total) + '%');
       }
+      function waitForRetry() {
+        if (!valid()) return reset();
+        task.busy = false;
+        describe('网络中断，进度仅在本页保留 2 分钟');
+        const resume = document.createElement('button');
+        resume.type = 'button';
+        resume.textContent = '继续下载';
+        actions.prepend(resume);
+        timer = setTimeout(reset, 120000);
+        return new Promise(resolve => {
+          function finish() {
+            clearTimeout(timer);
+            resume.remove();
+            ctrl.signal.removeEventListener('abort', finish);
+            resolve();
+          }
+          ctrl.signal.addEventListener('abort', finish);
+          resume.onclick = () => {
+            if (!valid()) return reset();
+            task.busy = true;
+            progress(meter.value, a.size);
+            finish();
+          };
+        });
+      }
       progress(0, a.size);
       button.onclick = reset;
       button.textContent = '取消下载';
       try {
         const blob = await downloadParts({
-          attachment:a, from:m.from, clientId:m.clientId, signal:ctrl.signal, progress,
+          attachment:a, from:m.from, clientId:m.clientId, signal:ctrl.signal, progress, waitForRetry,
           request:(part, signal) => fetch('/api/files?message=' + m.id + '&part=' + part,
             { signal, headers:{ Authorization:'Bearer ' + session }, cache:'no-store' }),
         });

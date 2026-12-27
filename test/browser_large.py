@@ -104,7 +104,9 @@ def run(browser, base, data, source):
             response = route.fetch()
             body = response.body()
             route.fulfill(response=response, body=bytes([body[0] ^ 1]) + body[1:])
-        elif mode == 'retry' and part == 1 and requests.count(1) == 1:
+        elif mode == 'interrupted' and part == 2:
+            route.abort('internetdisconnected')
+        elif mode == 'retry' and part == 3 and requests.count(3) == 1:
             route.fulfill(status=503)
         else:
             route.continue_()
@@ -136,11 +138,22 @@ def run(browser, base, data, source):
     button.click()
     expect(b.locator('.file-transfer')).to_contain_text('分块校验失败')
     assert requests == [0, 1] and not saved
-    mode = 'retry'
-    requests.clear()
-    with b.expect_download() as download:
+    mode = 'interrupted'
+    resume = b.get_by_role('button', name='继续下载', exact=True)
+    for cancel in (True, False):
+        requests.clear()
         button.click()
-    assert requests == [0, 1, *range(1, 17)]
+        expect(resume).to_be_visible(timeout=18000)
+        assert requests == [0, 1, 2, 2, 2, 2] and not saved
+        expect(b.locator('.file-transfer progress')).to_have_js_property('value', 2 * (chunk-16))
+        assert b.evaluate('document.querySelector("#messages").scrollWidth <= document.querySelector("#messages").clientWidth')
+        if cancel:
+            b.get_by_role('button', name='取消下载', exact=True).click()
+            expect(button).to_have_text('下载文件')
+    mode = 'retry'
+    with b.expect_download() as download:
+        resume.click()
+    assert requests == [0, 1, 2, 2, 2, 2, 2, 3, *range(3, 17)]
     assert download.value.path().read_bytes() == contents and saved == [source.name]
     expect(button).to_have_text('重新保存')
     # Return to the conversation to discard the verified Blob, then recall
