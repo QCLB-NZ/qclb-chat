@@ -30,6 +30,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          # Only the released-version compatibility test needs the old commits.
+          fetch-depth: ${{ matrix.node == 22 && '0' || '1' }}
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
@@ -42,6 +44,9 @@ jobs:
       - name: Run protocol and API tests from the source tree
         if: matrix.node == 22
         run: npm test
+      - name: Upgrade and roll back databases created by released servers
+        if: matrix.node == 22
+        run: node tools/check-upgrades.mjs
       - name: Reproduce the pinned experimental MLS bundle
         if: matrix.node == 24
         run: |

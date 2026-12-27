@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { applyReaction, canReact, counts, makeReaction } from '../public/reactions.js';
+import { applyReaction, canReference, counts, makeReaction } from '../public/reactions.js';
 import { draftKey, localDrafts } from '../public/drafts.js';
 import { generateIdentity, sealDraft, openDraft, openSnapshot } from '../public/qcrypto.js';
 import { uploadChunks } from '../public/upload.js';
@@ -57,11 +57,14 @@ test('only match a valid target in this conversation', () => {
 test('a new or rejoining group member must not receive a reference to older messages', () => {
   const m = target();
   const g = { members:['alice','bob'], version:3, joined:{alice:1,bob:2} };
-  assert.ok(canReact(m));
-  assert.ok(canReact(m, g));
-  assert.ok(!canReact(m, { ...g, joined:{alice:1,bob:3} }));
-  assert.ok(!canReact(m, { ...g, joined:undefined }));
-  assert.ok(!canReact({ ...m, recalled:true }));
+  assert.ok(canReference(m));
+  assert.ok(canReference(m, g));
+  assert.ok(!canReference(m, { ...g, joined:{alice:1,bob:3} }));
+  assert.ok(!canReference(m, { ...g, joined:undefined }));
+  assert.ok(canReference({ ...m, version:3 }, { ...g, joined:undefined }));
+  assert.ok(!canReference(m, { ...g, invalid:true }));
+  assert.ok(!canReference({ ...m, recalled:true }));
+  assert.ok(!canReference({ ...m, bad:true }));
 });
 
 test('draft keys are separated by account, peer and storage purpose', async () => {

@@ -96,11 +96,11 @@
           <button id="tab-login" class="tab active" type="button" aria-pressed="true">登录</button>
           <button id="tab-register" class="tab" type="button" aria-pressed="false">注册</button>
         </div>
-        <form id="auth-form" autocomplete="on">
+        <form id="auth-form" autocomplete="on" novalidate>
           <label for="f-username">用户名</label>
           <div class="entry-field">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21v-2a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v2"/></svg>
-            <input id="f-username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required minlength="3" maxlength="32" pattern="[a-z0-9][a-z0-9_.\-]{2,31}" placeholder="请输入用户名">
+            <input id="f-username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required placeholder="请输入用户名">
           </div>
           <label for="f-password">口令</label>
           <div class="entry-field">
@@ -145,6 +145,7 @@
       </header>
       <button type="button" id="live-inbox" aria-haspopup="dialog" hidden>临时单聊邀请</button>
       <button type="button" id="invites-open" aria-haspopup="dialog" hidden>群邀请</button>
+      <button type="button" id="resume-inbox" hidden>待续传附件</button>
       <label class="contact-search">
         <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="m12 12 5 5"/></svg>
         <input id="contact-filter" type="search" aria-keyshortcuts="Control+k Meta+k" title="搜索联系人或群聊（Ctrl / ⌘ + K）" placeholder="搜索联系人或群聊" aria-label="搜索联系人或群聊">
@@ -242,6 +243,14 @@
     </main>
   </section>
 
+  <dialog id="resume-dialog" aria-labelledby="resume-title">
+    <div class="dialog-head">
+      <h2 id="resume-title">待续传附件</h2>
+      <button type="button" id="resume-close">关闭</button>
+    </div>
+    <p class="muted">选择会话查看附件。打开会话不会自动发送。</p>
+    <div id="resume-list"></div>
+  </dialog>
   <dialog id="account-dialog" aria-labelledby="account-title">
     <div class="dialog-head">
       <h2 id="account-title">账号与设备</h2>
@@ -326,6 +335,11 @@
       <strong>加密文字草稿</strong>
       <p>最多 20 个会话，保留 7 天。只保存输入框文字，联系人或群编号可在本机存储中看到。</p>
       <button id="draft-toggle">开启草稿</button>
+    </section>
+    <section id="upload-setting" hidden>
+      <strong>刷新后续传附件</strong>
+      <p>最多加密保存两份分片上传的文件和说明，一小时内可恢复。重新登录后需确认收件人才能续传。</p>
+      <button id="upload-toggle">开启续传保存</button>
     </section>
   </dialog>
 
@@ -453,6 +467,13 @@
     <ul id="invites-list"></ul>
     <p id="invites-error" role="status"></p>
   </dialog>
+  <dialog id="image-dialog" aria-label="查看大图">
+    <div class="dialog-head">
+      <strong id="image-name" dir="auto"></strong>
+      <button type="button" id="image-close" autofocus>关闭</button>
+    </div>
+    <img id="image-full" alt="">
+  </dialog>
   <dialog id="group-dialog">
     <form id="group-form">
       <h2 id="group-heading">创建加密群聊</h2>
@@ -460,6 +481,12 @@
       <p class="muted">最多 24 人。新成员只能查看加入后发给自己的消息。</p>
       <p class="muted" id="group-policy"></p>
       <p class="muted" id="group-invite-tip" hidden>勾选后保存会直接添加。点「邀请」则等待对方确认，每群一次可邀请一人。</p>
+      <input id="member-search" type="search" aria-label="搜索账号" placeholder="搜索账号" aria-controls="members" autocomplete="off" spellcheck="false">
+      <div id="member-selection">
+        <span id="member-count" role="status"></span>
+        <button id="selected-only" type="button" aria-controls="members" aria-pressed="false">仅看已选</button>
+      </div>
+      <p id="member-results" class="muted" role="status"></p>
       <div id="members"></div>
       <p id="group-error" role="alert"></p>
       <div class="tools">

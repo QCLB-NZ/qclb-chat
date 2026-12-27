@@ -2,11 +2,14 @@
 export const reactionText = '［表情回应，请更新客户端查看］';
 export const emojis = ['👍', '❤️', '😂', '🎉', '😮', '🙏'];
 
-export function canReact(target, group) {
+export function canReference(target, group) {
   if (!target || target.bad || target.recalled) return false;
   // Never send a reference to history a new or rejoining member cannot see.
-  return !group || group.members.every(name => target.version >= (group.joined?.[name] ?? group.version));
+  return !group || (!group.invalid && group.members.every(name =>
+    target.version >= (group.joined?.[name] ?? group.version)));
 }
+// Older cached app.js versions import this name.
+export const canReact = canReference;
 
 export function makeReaction(target, actor, emoji) {
   return { v:1, id:target.id, from:target.from, clientId:target.clientId,

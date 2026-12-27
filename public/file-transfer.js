@@ -1,5 +1,6 @@
 import { downloadParts } from './file-parts.js';
 
+const holdMs = 120000;
 export const fileSize = bytes => (bytes / 1048576).toFixed(1) + ' MiB';
 
 // Limit this tab to one large download or one recently verified blob. Release
@@ -30,7 +31,9 @@ export function fileTransfers({ token, expired, toast, documents }) {
     meter.setAttribute('aria-label', '附件下载进度');
     const button = document.createElement('button');
     button.type = 'button';
-    box.append(name, status, meter, button);
+    const actions = document.createElement('div');
+    actions.append(button);
+    box.append(name, status, meter, actions);
     bubble.append(box);
     function idle() {
       describe('分块加密');
@@ -46,12 +49,33 @@ export function fileTransfers({ token, expired, toast, documents }) {
       const ctrl = new AbortController();
       const task = current = { id:m.id, busy:true, reset };
       const valid = () => current === task && token() === session && bubble.isConnected;
-      let url, timer;
+      let url, timer, deadline;
+      function releaseTimer() {
+        clearTimeout(timer);
+        deadline = null;
+        document.removeEventListener('visibilitychange', checkDeadline);
+      }
+      // Background tabs can suspend timers. Recheck both on wake and before
+      // acting on previously verified bytes, even if the timer has not fired.
+      function checkDeadline() {
+        if (deadline == null || Date.now() < deadline) return true;
+        reset();
+        return false;
+      }
+      function hold() {
+        deadline = Date.now() + holdMs;
+        timer = setTimeout(reset, holdMs);
+        document.addEventListener('visibilitychange', checkDeadline);
+      }
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      actions.prepend(toggle);
       function reset() {
         if (current !== task) return;
         current = null;
         ctrl.abort();
-        clearTimeout(timer);
+        toggle.remove();
+        releaseTimer();
         if (url) URL.revokeObjectURL(url);
         idle();
       }
@@ -61,16 +85,43 @@ export function fileTransfers({ token, expired, toast, documents }) {
         meter.value = done;
         describe('已校验 ' + Math.floor(done * 100 / total) + '%');
       }
+      function onPauseReady(pause) {
+        toggle.textContent = '暂停下载';
+        toggle.onclick = pause;
+      }
+      function waitForRetry(manual) {
+        if (!valid()) return reset();
+        task.busy = false;
+        describe((manual ? '已暂停' : '网络中断') + '，进度仅在本页保留 2 分钟');
+        toggle.textContent = '继续下载';
+        hold();
+        return new Promise(resolve => {
+          function finish() {
+            releaseTimer();
+            ctrl.signal.removeEventListener('abort', finish);
+            resolve();
+          }
+          ctrl.signal.addEventListener('abort', finish);
+          toggle.onclick = () => {
+            if (!checkDeadline()) return;
+            if (!valid()) return reset();
+            task.busy = true;
+            progress(meter.value, a.size);
+            finish();
+          };
+        });
+      }
       progress(0, a.size);
       button.onclick = reset;
       button.textContent = '取消下载';
       try {
         const blob = await downloadParts({
-          attachment:a, from:m.from, clientId:m.clientId, signal:ctrl.signal, progress,
+          attachment:a, from:m.from, clientId:m.clientId, signal:ctrl.signal, progress, waitForRetry, onPauseReady,
           request:(part, signal) => fetch('/api/files?message=' + m.id + '&part=' + part,
             { signal, headers:{ Authorization:'Bearer ' + session }, cache:'no-store' }),
         });
         if (!valid()) return reset();
+        toggle.remove();
         meter.hidden = true;
         if (documents) {
           task.saving = true;
@@ -98,13 +149,13 @@ export function fileTransfers({ token, expired, toast, documents }) {
         describe('校验完成');
         button.textContent = '重新保存';
         button.onclick = () => {
-          if (!valid()) return;
+          if (!checkDeadline() || !valid()) return;
           const link = document.createElement('a');
           link.href = url;
           link.download = a.name;
           link.click();
         };
-        timer = setTimeout(reset, 120000);
+        hold();
         button.click();
       } catch (error) {
         if (!valid()) return reset();
