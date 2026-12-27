@@ -29,7 +29,7 @@ if (process.send && process.argv[2] === 'isolated-auth-test') {
   { timeout:30000 }, async t => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qclb-auth-test-'));
     const service = fork(new URL(import.meta.url), ['isolated-auth-test'], {
-      execArgv:[], silent:true, env:{ ...process.env, QCLB_DATA_DIR:root, QCLB_INVITE:'',
+      execArgv:[], silent:true, env:{ ...process.env, QCLB_DATA_DIR:root, QCLB_INVITE_FILE:undefined, QCLB_INVITE:'',
         HOST:'127.0.0.1', PORT:'0', QCLB_SESSION_DAYS:'7' },
     });
     const exit = once(service, 'exit');

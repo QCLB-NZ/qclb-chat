@@ -48,9 +48,29 @@ const DB_FILE = path.join(CFG.dataDir, 'db.json');
 const fileDir = path.join(CFG.dataDir, 'attachments');
 const progressDir = path.join(CFG.dataDir, 'upload-progress');
 const publicRoot = fs.existsSync(CFG.publicDir) ? fs.realpathSync(CFG.publicDir) : CFG.publicDir;
-function insidePublic(file) {
-  const relative = path.relative(publicRoot, file);
+function within(root, file) {
+  const relative = path.relative(root, file);
   return !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep);
+}
+const insidePublic = file => within(publicRoot, file);
+
+// Read once before opening the database. A broken secret must never enable public registration.
+if (process.env.QCLB_INVITE_FILE !== undefined) {
+  if (CFG.invite) throw new Error('QCLB_INVITE_FILE 与 QCLB_INVITE 不能同时设置');
+  try {
+    const file = fs.realpathSync(process.env.QCLB_INVITE_FILE);
+    const data = fs.existsSync(CFG.dataDir) ? fs.realpathSync(CFG.dataDir) : CFG.dataDir;
+    const stat = fs.statSync(file);
+    if (!stat.isFile() || stat.size > 4096 || insidePublic(file) || within(data, file))
+      throw new Error();
+    const bytes = fs.readFileSync(file);
+    const code = new TextDecoder('utf-8', { fatal:true }).decode(bytes).replace(/\r?\n$/, '');
+    if (bytes.length > 4096 || !code || code.trim() !== code || /[\r\n\0]/.test(code))
+      throw new Error();
+    CFG.invite = code;
+  } catch {
+    throw new Error('QCLB_INVITE_FILE 无效，请检查文件位置、权限和单行邀请码');
+  }
 }
 
 function checkDataPaths() {

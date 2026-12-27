@@ -206,7 +206,8 @@ Chat CI 会检查所有目标分支的 PR 和合入 main 的提交。新增客�
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | HOST / PORT | 127.0.0.1 / 8787 | 监听地址与端口 |
-| QCLB_INVITE | 空 | 设置后，注册需要填写这个邀请码 |
+| QCLB_INVITE | 空 | 兼容已有部署，非空时限制注册 |
+| QCLB_INVITE_FILE | 未设置 | 从受限文件读取注册邀请码，详见[邀请码配置](docs/CHAT-UPGRADE.md#注册邀请码)。不可与非空 QCLB_INVITE 同用 |
 | QCLB_EXPERIMENTAL_MLS | 0 | 设为 1 仅用于隔离环境验证[临时会话中转](docs/CHAT-API.md#实验性双端临时中转)，请保持生产关闭 |
 | QCLB_TRUST_PROXY | 0 | 部署在 nginx 后面时设为 1，限流按 X-Real-IP 统计 |
 | QCLB_MAX_FILE_MIB | 8 | 单文件明文上限，可设 8–64 的整数。超过 8 MiB 要求双方支持[分块加密](docs/CHAT-API.md#大文件分块加密)，请先阅读[升级说明](docs/CHAT-UPGRADE.md#大文件兼容性) |
@@ -215,11 +216,13 @@ Chat CI 会检查所有目标分支的 PR 和合入 main 的提交。新增客�
 | QCLB_DATA_DIR | ./data | 含 db.json、attachments/ 和 upload-progress/ 的数据目录，须在 public/ 之外 |
 | QCLB_REQUIRE_DB | 0 | 已有服务建议设为 1，缺少 db.json 时停止启动，详见[数据目录检查](docs/CHAT-UPGRADE.md#启动时的数据目录检查) |
 
-## 部署到 154.37.222.5（chat.0720xxz.com）
+## 使用 systemd 和 nginx 新建站点
 
-1. 在 DNS 中添加 A 记录：`chat.0720xxz.com → 154.37.222.5`
+已有站点先按[升级说明](docs/CHAT-UPGRADE.md)停写、备份、校验并演练回滚。下面的 Linux 示例仅适用于新安装。
+
+1. 将站点域名解析到实际服务器，替换下方示例中的域名和路径。
 2. 把项目上传到 `/opt/qclb-chat`，然后创建 `qclb` 用户和单独可写的数据目录（具体命令见 [deploy/qclb-chat.service](deploy/qclb-chat.service) 文件头部注释）
-3. 修改 service 文件中的 `QCLB_INVITE`，执行 `systemctl enable --now qclb-chat`
+3. 按模板创建受限的注册邀请码文件，核对 Node 路径并安装服务文件，执行 `systemctl daemon-reload && systemctl enable --now qclb-chat`。先在回环地址确认 `/api/config` 中 `inviteRequired` 为 true。
 4. 申请证书：`certbot certonly --nginx -d chat.0720xxz.com`；把 [deploy/nginx-qclb.conf](deploy/nginx-qclb.conf) 放进 `/etc/nginx/conf.d/`；执行 `nginx -t && systemctl reload nginx`
 5. 访问 https://chat.0720xxz.com 验证
 6. 停写并备份完整数据目录，包含附件、账号及认证数据。使用 `npm run backup -- create`、`verify` 和 `rehearse` 校验副本并离线演练，`restore` 可从校验通过的备份恢复到新目录，详见[升级说明](docs/CHAT-UPGRADE.md#离线备份和升级演练)。备份本身未额外加密，需限制访问。
