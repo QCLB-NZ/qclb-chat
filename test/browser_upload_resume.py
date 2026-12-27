@@ -81,7 +81,7 @@ def test_upload_resume(browser, base, data):
             sender.wait_for_timeout(50)
         assert len(held) == 1
 
-    def interrupt(source, caption, between=None):
+    def interrupt(source, caption, between=None, pause=False):
         nonlocal mode
         mode = 'block'
         history.clear()
@@ -93,6 +93,22 @@ def test_upload_resume(browser, base, data):
         wait_held()
         assert offsets == [0, chunk]
         expect(sender.locator('#queue')).to_contain_text('已存续传副本')
+        if pause:
+            previous = sender.viewport_size
+            sender.set_viewport_size({'width':320, 'height':640})
+            status = sender.locator('#queue small')
+            assert status.evaluate('el => el.scrollWidth <= el.clientWidth')
+            sender.locator('#queue').get_by_text('暂停', exact=True).click()
+            expect(sender.locator('.paused-upload')).to_contain_text('已保存')
+            assert sender.evaluate('document.body.scrollWidth <= innerWidth')
+            assert status.evaluate('el => el.scrollWidth <= el.clientWidth')
+            sender.set_viewport_size(previous)
+            sender.click('#btn-back')
+            expect(sender.locator('#resume-inbox')).to_have_text('待续传附件 · 1')
+            sender.click('#resume-inbox')
+            sender.evaluate("window.dispatchEvent(new Event('online'))")
+            expect(sender.locator('.paused-upload')).to_contain_text(source.name)
+            assert len(history) == 1 and offsets == [0, chunk]
         mode = ''
         relogin(between)
         held.pop().abort()
@@ -172,7 +188,7 @@ def test_upload_resume(browser, base, data):
         small.write_bytes(contents)
         direct.click()
         quote_from_recipient('keep this quote')
-        interrupt(small, 'direct checkpoint message')
+        interrupt(small, 'direct checkpoint message', pause=True)
         small.unlink()
         resume(direct, small)
         check_download(receiver.get_by_text('下载 · private-resume.bin', exact=True), contents,

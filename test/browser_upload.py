@@ -49,12 +49,37 @@ def test_upload(sender, recipient):
         sender.click('#send-btn')
     expect(sender.locator('.pending progress')).to_have_js_property('value', 0)
     assert sender.evaluate('document.body.scrollWidth <= innerWidth')
+    sender.locator('#queue').get_by_text('暂停', exact=True).click()
+    expect(sender.locator('.paused-upload')).to_contain_text('已暂停 0% · 仅本页')
+    first = held[0].request.post_data_buffer
+    held[0].abort()
+    sender.evaluate("window.dispatchEvent(new Event('online'))")
+    with sender.expect_request(lambda req: req.method == 'PUT' and '/api/files/upload?' in req.url):
+        sender.locator('#queue').get_by_text('继续', exact=True).click()
+    expect(sender.locator('.pending progress')).to_have_js_property('value', 0)
+    assert len(held) == 2 and held[1].request.url == held[0].request.url
+    assert first and held[1].request.post_data_buffer == first
+    sender.context.set_offline(True)
+    try:
+        held[1].abort('internetdisconnected')
+        expect(sender.locator('#queue').get_by_text('重试')).to_be_visible()
+        sender.locator('#queue').get_by_text('暂停', exact=True).click()
+        expect(sender.locator('.paused-upload')).to_contain_text('仅本页')
+    finally:
+        sender.context.set_offline(False)
+    expect(sender.locator('#connection')).to_contain_text('已连接')
+    expect(sender.locator('.paused-upload')).to_have_count(1)
+    assert len(held) == 2
+    with sender.expect_request(lambda req: req.method == 'PUT' and '/api/files/upload?' in req.url):
+        sender.locator('#queue').get_by_text('继续', exact=True).click()
+    expect(sender.locator('.pending progress')).to_have_js_property('value', 0)
+    assert len(held) == 3 and held[2].request.post_data_buffer == first
     with sender.expect_response(lambda res: res.request.method == 'DELETE' and '/api/files/upload?' in res.url) as cancelled:
         sender.get_by_text('取消上传').click()
     assert cancelled.value.ok
-    held[0].abort()
+    held[2].abort()
     sender.unroute(pattern, hold_chunk)
     expect(sender.locator('.pending')).to_have_count(0)
     expect(sender.locator('#messages')).not_to_contain_text('cancelled.bin')
     expect(recipient.locator('#messages')).not_to_contain_text('cancelled.bin')
-    print('lost chunk response, resume, exact download and upload cancellation OK', flush=True)
+    print('lost chunk response, pause during PUT and offline, byte-identical resume, download and cancel OK', flush=True)
