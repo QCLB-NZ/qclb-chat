@@ -114,8 +114,8 @@ button.primary:hover { background:#1d50d2; }
 .contact-search svg { width:18px; height:18px; }
 #contact-filter { color:var(--ink); background:none; border:0; min-width:0; padding:10px 0; outline:none; }
 #contact-filter::placeholder, #send-text::placeholder { color:#78869c; }
-.thread-filters { display:flex; align-items:center; gap:6px; padding:0 18px 12px; }
-.thread-filters button { font-size:13px; font-weight:500; border:0; border-radius:18px; color:#5a6b83; padding:6px 14px; }
+.thread-filters { display:flex; flex-wrap:wrap; align-items:center; gap:6px; padding:0 18px 12px; }
+.thread-filters button { font-size:13px; font-weight:500; border:0; border-radius:18px; color:#5a6b83; padding:6px 10px; white-space:nowrap; }
 .thread-filters button[aria-pressed=true] { color:#2053d6; background:#eaf0ff; font-weight:650; }
 .thread-filters button:hover { background:#eff4fb; }
 .contacts { min-height:80px; margin:0; padding:0 10px 9px; list-style:none; overflow-y:auto; flex:1; }
