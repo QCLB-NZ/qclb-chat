@@ -72,8 +72,10 @@ public final class WebViewSmoke extends Instrumentation {
         }
 
         @Override WebResourceResponse apiResponse(WebResourceRequest request) {
+            String response = "/api/config".equals(request.getUrl().getPath())
+                    ? "{\"chunkSize\":524288,\"uploadCheckpoints\":true}" : "{}";
             return new WebResourceResponse("application/json", "UTF-8",
-                    new ByteArrayInputStream("{}".getBytes(StandardCharsets.UTF_8)));
+                    new ByteArrayInputStream(response.getBytes(StandardCharsets.UTF_8)));
         }
 
         @Override public void startActivityForResult(Intent intent, int request) {
@@ -169,14 +171,69 @@ public final class WebViewSmoke extends Instrumentation {
         expect("!!document.querySelector('.file-transfer button')", "encrypted file received");
         screen.saveFile = true;
         js("document.querySelector('.file-transfer button').click()");
+        expect("downloadFixture.requests.join(',') === '0,1'"
+                + " && document.querySelector('.file-transfer button').textContent === '暂停下载'", "second file block");
+        js("document.querySelector('.file-transfer button').click()");
+        expect("downloadFixture.aborted && document.querySelector('.file-transfer button').textContent === '继续下载'",
+                "download pause");
+        js("window.dispatchEvent(new Event('online'))");
+        expect("!!downloadFixture.synced && document.querySelector('#connection').textContent.includes('已连接')",
+                "download reconnect sync");
+        check(screen.destinations.isEmpty() && "true".equals(js("downloadFixture.requests.length === 2"
+                + " && document.querySelector('.file-transfer progress').value === 524288 - 16"
+                + " && document.querySelector('.file-transfer').textContent.includes('已暂停')"
+                + " && document.documentElement.scrollWidth <= innerWidth")), "hold verified part on reconnect");
+        js("document.querySelector('.file-transfer button').click()");
         Intent save = screen.destinations.poll(20, TimeUnit.SECONDS);
         check(save != null && Intent.ACTION_CREATE_DOCUMENT.equals(save.getAction())
                 && "application/octet-stream".equals(save.getType())
                 && "verified.bin".equals(save.getStringExtra(Intent.EXTRA_TITLE)), "large file chooser");
         expect("document.querySelector('.file-transfer').textContent.includes('文件已保存')", "large file save");
+        check("true".equals(js("downloadFixture.requests.join(',') === [0,1,...Array.from({length:16},(_,i)=>i+1)].join(',')")),
+                "resume download without repeated prefix");
         check(screen.closed && screen.savedBytes == 8 * 1024 * 1024 + 123, "large file contents");
+        testUploadPause();
         js("document.getElementById('btn-back').click()");
         expect("!document.getElementById('chat-view').classList.contains('in-conv')", "back to inbox");
+    }
+
+    private void testUploadPause() throws InterruptedException, IOException {
+        try (Scanner script = new Scanner(getContext().getAssets().open("pause-upload.js"), "UTF-8")) {
+            js(script.useDelimiter("\\A").next());
+        }
+        expect("!!window.fixtureFailed || window.pauseFixture?.puts === 2", "second upload block");
+        check("true".equals(js("!window.fixtureFailed && document.querySelector('#queue button').textContent === '暂停'")),
+                "upload pause control");
+        js("document.querySelector('#queue button').click()");
+        expect("!!pauseFixture.aborted && document.querySelector('.paused-upload button')?.disabled === false",
+                "upload abort");
+        js("window.dispatchEvent(new Event('online'))");
+        expect("!!pauseFixture.synced && document.querySelector('#connection').textContent.includes('已连接')",
+                "upload reconnect");
+        check("true".equals(js("pauseFixture.starts === 1 && pauseFixture.puts === 2 && !pauseFixture.sends"
+                + " && document.querySelector('.paused-upload button')?.textContent === '继续'"
+                + " && document.documentElement.scrollWidth <= innerWidth")), "paused on reconnect");
+        js("document.querySelector('.paused-upload button').click()");
+        expect("!!window.fixtureFailed || (pauseFixture.verified && !document.querySelector('#queue .pending'))",
+                "resume from confirmed offset");
+        check("true".equals(js("!window.fixtureFailed && pauseFixture.verified && pauseFixture.sends === 1")),
+                "uploaded file contents");
+    }
+
+    private void testUploadRecovery() throws InterruptedException, IOException {
+        String fixture;
+        try (Scanner script = new Scanner(getContext().getAssets().open("resume-upload.js"), "UTF-8")) {
+            fixture = script.useDelimiter("\\A").next();
+        }
+        js("window.uploadPhase = 'save';" + fixture);
+        expect("!!window.uploadFixture", "save pending upload");
+        check("true".equals(js("window.uploadFixture === 'saved'")), "upload checkpoint");
+        runOnMainSync(() -> view.reload());
+        expect("document.readyState === 'complete' && !window.uploadPhase"
+                + " && !!document.querySelector('#verify-photo')?.hidden", "reload local shell");
+        js("window.uploadPhase = 'restore';" + fixture);
+        expect("!!window.uploadFixture", "restore pending upload");
+        check("true".equals(js("window.uploadFixture === 'restored'")), "resumed upload contents");
     }
 
     private void exercise() throws InterruptedException, IOException {
@@ -228,6 +285,7 @@ public final class WebViewSmoke extends Instrumentation {
         check(mixed.denied && !mixed.granted && single.granted && !single.denied, "audio permission");
         js("document.getElementById('account-open').click();document.getElementById('btn-logout').click()");
         expect("!document.querySelector('#auth-view').classList.contains('hidden')", "logout");
+        testUploadRecovery();
     }
 
     @Override public void onStart() {

@@ -5,8 +5,11 @@ import re
 import shutil
 import subprocess
 import tempfile
+from time import monotonic
 from urllib.parse import parse_qs, urlparse
 from playwright.sync_api import expect, sync_playwright
+from browser_upload_store import test_upload_store
+from browser_upload_resume import test_upload_resume
 
 root = Path(__file__).resolve().parents[1]
 
@@ -41,7 +44,7 @@ def run(browser, base, data, source):
     a.set_input_files('#file', excessive)
     expect(a.locator('#toast')).to_have_text('附件最大 9 MiB')
     expect(a.locator('#draft')).not_to_be_visible()
-    starts, offsets = [], []
+    starts, offsets, delayed = [], [], []
 
     def lost_ack(route):
         request = route.request
@@ -54,16 +57,35 @@ def run(browser, base, data, source):
                 assert res.ok and res.json()['offset'] == 2 * chunk
                 route.fulfill(status=503, json={'error':'lost acknowledgement'})
                 return
+            if len(offsets) == 4:
+                res = route.fetch()
+                assert res.ok and res.json()['offset'] == 4 * chunk
+                delayed.append(route)
+                return
         route.continue_()
 
     a.route('**/api/files/upload*', lost_ack)
     a.set_input_files('#file', source)
     expect(a.locator('#draft-summary')).to_contain_text('8.0 MiB')
     a.click('#send-btn')
+    deadline = monotonic() + 18
+    while not delayed and monotonic() < deadline:
+        a.wait_for_timeout(50)
+    assert len(delayed) == 1
+    a.locator('#queue').get_by_text('暂停', exact=True).click()
+    expect(a.locator('.paused-upload')).to_contain_text('仅本页')
+    delayed.pop().abort()
+    a.evaluate("window.dispatchEvent(new Event('online'))")
+    expect(a.locator('[data-thread=second]')).to_contain_text('附件已暂停')
+    expect(a.locator('#resume-inbox')).to_have_text('待续传附件 · 1')
+    expect(b.locator('.file-transfer')).to_have_count(0)
+    assert len(starts) == 2 and len(offsets) == 4
+    a.locator('#queue').get_by_text('继续', exact=True).click()
     expect(b.locator('.file-transfer strong')).to_have_text(source.name)
     expect(a.locator('#queue')).to_be_empty()
+    expect(a.locator('#resume-inbox')).to_be_hidden()
     assert offsets == [chunk * i for i in range(17)]
-    assert len(starts) == 2 and starts[0] == starts[1]
+    assert len(starts) == 3 and starts[0] == starts[1] == starts[2]
     assert starts[0]['fileVersion'] == 2 and starts[0]['size'] == len(contents) + 17 * 16
     assert set(starts[0]) == {'size', 'fileVersion', 'clientId'}
     for item in data.rglob('*'):
@@ -82,13 +104,17 @@ def run(browser, base, data, source):
             response = route.fetch()
             body = response.body()
             route.fulfill(response=response, body=bytes([body[0] ^ 1]) + body[1:])
-        elif mode == 'retry' and part == 1 and requests.count(1) == 1:
+        elif mode == 'interrupted' and part == 2:
+            route.abort('internetdisconnected')
+        elif mode == 'retry' and part == 3 and requests.count(3) == 1:
             route.fulfill(status=503)
         else:
             route.continue_()
 
     b.route('**/api/files?message=*', receive)
-    button = b.locator('.file-transfer button')
+    button = b.locator('.file-transfer button').last
+    pause = b.get_by_role('button', name='暂停下载', exact=True)
+    resume = b.get_by_role('button', name='继续下载', exact=True)
 
     def pause_second():
         requests.clear()
@@ -98,12 +124,47 @@ def run(browser, base, data, source):
         expect(b.locator('.file-transfer progress')).to_have_js_property('value', chunk-16)
         assert b.evaluate('document.body.scrollWidth <= innerWidth && document.querySelector("#messages").scrollWidth <= document.querySelector("#messages").clientWidth')
 
+    def after_sleep(action):
+        # Simulate a suspended mobile page. Its wall clock advanced, while
+        # scheduled timer callbacks have not yet had a chance to run.
+        b.evaluate("""action => {
+          const saved = Date.now;
+          Date.now = () => saved() + 120001;
+          try {
+            if (action === 'foreground') document.dispatchEvent(new Event('visibilitychange'));
+            else document.querySelector('.file-transfer button').click();
+          } finally { Date.now = saved; }
+        }""", action)
+        expect(button).to_have_text('下载文件')
+        expect(b.locator('.file-transfer progress')).not_to_be_visible()
+
+    for action in ('foreground', 'continue'):
+        pause_second()
+        pause.click()
+        expect(resume).to_be_visible()
+        held.pop().abort()
+        after_sleep(action)
+        assert requests == [0, 1] and not saved
+
     pause_second()
     button.click()
     held.pop().abort()
     expect(button).to_have_text('下载文件')
     assert requests == [0, 1]
     pause_second()
+    pause.click()
+    expect(resume).to_be_visible()
+    held.pop().abort()
+    b.evaluate("window.dispatchEvent(new Event('online'))")
+    expect(b.locator('.file-transfer')).to_contain_text('已暂停')
+    expect(b.locator('.file-transfer progress')).to_have_js_property('value', chunk-16)
+    assert requests == [0, 1] and not saved
+    with b.expect_request('**/api/files?message=*&part=1'):
+        resume.click()
+    expect(pause).to_be_visible()
+    assert requests == [0, 1, 1]
+    pause.click()
+    expect(resume).to_be_visible()
     b.click('#btn-back')
     expect(b.locator('.file-transfer')).to_have_count(0)
     held.pop().abort()
@@ -114,13 +175,25 @@ def run(browser, base, data, source):
     button.click()
     expect(b.locator('.file-transfer')).to_contain_text('分块校验失败')
     assert requests == [0, 1] and not saved
-    mode = 'retry'
-    requests.clear()
-    with b.expect_download() as download:
+    mode = 'interrupted'
+    for cancel in (True, False):
+        requests.clear()
         button.click()
-    assert requests == [0, 1, *range(1, 17)]
+        expect(resume).to_be_visible(timeout=18000)
+        assert requests == [0, 1, 2, 2, 2, 2] and not saved
+        expect(b.locator('.file-transfer progress')).to_have_js_property('value', 2 * (chunk-16))
+        assert b.evaluate('document.querySelector("#messages").scrollWidth <= document.querySelector("#messages").clientWidth')
+        if cancel:
+            b.get_by_role('button', name='取消下载', exact=True).click()
+            expect(button).to_have_text('下载文件')
+    mode = 'retry'
+    with b.expect_download() as download:
+        resume.click()
+    assert requests == [0, 1, 2, 2, 2, 2, 2, 3, *range(3, 17)]
     assert download.value.path().read_bytes() == contents and saved == [source.name]
     expect(button).to_have_text('重新保存')
+    after_sleep('save')
+    assert saved == [source.name]
     # Return to the conversation to discard the verified Blob, then recall
     # while a second transfer is waiting for another block.
     b.click('#btn-back')
@@ -140,15 +213,18 @@ def run(browser, base, data, source):
 def main():
     expect.set_options(timeout=12000)
     with tempfile.TemporaryDirectory() as data, sync_playwright() as pw:
-        env = dict(os.environ, HOST='127.0.0.1', PORT='0', QCLB_DATA_DIR=data, QCLB_INVITE='', QCLB_MAX_FILE_MIB='9')
+        env = dict((k, v) for k, v in os.environ.items() if not k.upper().startswith('QCLB_'))
+        env.update(HOST='127.0.0.1', PORT='0', QCLB_DATA_DIR=data, QCLB_INVITE='', QCLB_MAX_FILE_MIB='9')
         service = subprocess.Popen(['node','server.js'], env=env, stdout=subprocess.PIPE, cwd=root)
         try:
             match = re.search(rb'listening on (http://127\.0\.0\.1:\d+) ', service.stdout.readline())
             binary = os.getenv('QCLB_TEST_CHROMIUM') or (None if os.getenv('CI') else shutil.which('chromium'))
             browser = pw.chromium.launch(executable_path=binary, channel=None if binary else 'chromium')
             try:
+                test_upload_store(browser, match[1].decode())
                 with tempfile.TemporaryDirectory() as files:
                     run(browser, match[1].decode(), Path(data), Path(files) / '大文件测试-private-name.bin')
+                test_upload_resume(browser, match[1].decode(), Path(data))
             finally:
                 browser.close()
         finally:

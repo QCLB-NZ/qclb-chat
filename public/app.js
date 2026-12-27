@@ -15,12 +15,13 @@ import { androidAlerts } from './android-alerts.js';
 import { androidDocuments } from './android-documents.js';
 import { initVoice } from './voice.js';
 import { uploadChunks } from './upload.js';
-import { attachmentLimit, regularLimit, uploadParts, validParts } from './file-parts.js';
+import { localUploads, canStoreUploads, clearStoredUploads, uploadPreference } from './upload-store.js';
+import { attachmentLimit, regularLimit, uploadParts, validParts, fileContext, prepareFile, uploadChunkSize } from './file-parts.js';
 import { fileTransfers, fileSize } from './file-transfer.js';
 import { browserNotices } from './notifications.js';
 import { preferenceKey, readPreferences, savePreference, notificationText } from './preferences.js';
 import { draftKey, localDrafts } from './drafts.js';
-import { reactionText, emojis, canReact, makeReaction, applyReaction, counts } from './reactions.js';
+import { reactionText, emojis, canReference, makeReaction, applyReaction, counts } from './reactions.js';
 import { backupEnvelope, readBackup, initBackupCheck } from './backup.js';
 import * as Q from './qcrypto.js';
 
@@ -46,7 +47,7 @@ const S = {
   preferences: new Map(),
   active: null, reads: {}, revision: '', directory: '', ready: false, nextGroup: null,
   recallWindowMs: 0, clockOffset: 0,
-  pollGen: 0, pollAbort: null,
+  pollGen: 0, pollAbort: null, syncBeforeRetry:false, checkSavedUploads:false,
   swReg: null, installPrompt: null,
 };
 
@@ -109,7 +110,7 @@ function setMode(mode) {
   revealPassword(false);
   $('tab-login').setAttribute('aria-pressed', String(mode === 'login'));
   $('tab-register').setAttribute('aria-pressed', String(mode === 'register'));
-  $('f-username').placeholder = mode === 'register' ? '3–32 位小写字母、数字或 . _ -' : '请输入用户名';
+  $('f-username').placeholder = mode === 'register' ? '3–32 位，字母或数字开头' : '请输入用户名';
   $('f-password').placeholder = mode === 'register' ? '至少 8 位，请妥善保存' : '请输入口令';
   $('f-password2').disabled = mode !== 'register';
   $('f-password2').required = mode === 'register';
@@ -126,23 +127,36 @@ function setMode(mode) {
   authMsg('');
 }
 
+function authFieldError(field, text) {
+  authMsg(text);
+  $(field).focus();
+}
+
 async function onAuthSubmit(ev) {
   ev.preventDefault();
   revealPassword(false);
   if ($('auth-submit').disabled) return;
   const username = $('f-username').value.trim().toLowerCase();
   const password = $('f-password').value;
-  if (!USERNAME_RE.test(username)) return authMsg('用户名需为 3-32 位小写字母/数字/._-');
+  // Validate after normalization so browser and WebView accept pasted account names.
+  if (!username) return authFieldError('f-username', '请输入用户名');
+  if (!USERNAME_RE.test(username))
+    return authFieldError('f-username', '用户名需为 3–32 位，以英文字母或数字开头，只能包含英文字母、数字和 . _ -');
+  $('f-username').value = username;
   const source = S.incomingLink || S.importedBlob;
   if (source && source.username !== username)
-    return authMsg('账号不一致，请先取消导入或改用关联的账号');
-  if (password.length < 8) return authMsg('口令至少 8 位');
+    return authFieldError('f-username', '账号不一致，请先取消导入或改用关联的账号');
+  if (!password) return authFieldError('f-password', '请输入口令');
+  if (password.length < 8) return authFieldError('f-password', '口令至少 8 位');
+  const invite = $('f-invite').value.trim();
+  if (S.mode === 'register') {
+    if (!$('f-password2').value) return authFieldError('f-password2', '请再次输入口令');
+    if (password !== $('f-password2').value) return authFieldError('f-password2', '两次输入的口令不一致');
+    if (S.config.inviteRequired && !invite) return authFieldError('f-invite', '请输入邀请码');
+  }
   $('auth-submit').disabled = true;
   try {
-    if (S.mode === 'register') {
-      if (password !== $('f-password2').value) return authMsg('两次输入的口令不一致');
-      await withBusy(() => register(username, password, $('f-invite').value.trim()));
-    }
+    if (S.mode === 'register') await withBusy(() => register(username, password, invite));
     await withBusy(() => login(username, password));
   } catch (e) {
     authMsg(e.message || String(e));
@@ -161,6 +175,7 @@ function storeIdentity(blob, changed) {
       localStorage.removeItem(LS_BACKUP(username));
       localStorage.removeItem(cacheKey(username));
       localStorage.removeItem(draftKey(username));
+      clearStoredUploads(username).catch(() => toast('旧续传副本清理失败，请检查本机存储'));
     }
     localStorage.setItem(LS_ID(username), JSON.stringify(blob));
     localStorage.removeItem(pendingIdentity(username, pub));
@@ -431,7 +446,7 @@ async function offlineRead() {
   } catch (err) { authMsg(err.name === 'Error' ? err.message : '缓存无法解锁，可能已损坏或更换密钥'); }
 }
 
-let closeDevices, closeBackup, cancelVoice, draftStore;
+let closeDevices, closeBackup, cancelVoice, draftStore, uploadStore;
 function draftBinding(name) {
   const g = S.groups.get(name);
   if (g?.invalid || (isGroup(name) && !g)) return;
@@ -447,6 +462,9 @@ function draftStatus(name, value) {
 }
 function storageButtons() {
   renderCacheButton();
+  const enabled = uploadStore.enabled(), clearing = uploadStore.pendingClear();
+  $('upload-setting').hidden = !enabled && !clearing && (!canStoreUploads() || !supportsCheckpoints(S.config));
+  $('upload-toggle').textContent = clearing ? '重试清除续传副本' : enabled ? '清除并停用续传保存' : '开启续传保存';
   $('draft-toggle').textContent = draftStore.enabled() ? '清除并停用草稿' : '开启草稿';
 }
 function toggleDrafts() {
@@ -475,9 +493,12 @@ async function logout(expired = false) {
   for (const jobs of S.queue.values()) {
     for (const job of jobs) { clearTimeout(job.retryTimer); job.uploadAbort?.abort(); }
   }
+  uploadStore?.close();
+  uploadStore = null;
   draftStore?.close();
   draftStore = null;
   $('storage-dialog').close();
+  closeResumePicker();
   $('account-dialog').close();
   $('me-avatar').textContent = '';
   closeDevices?.();
@@ -494,10 +515,11 @@ async function logout(expired = false) {
   Object.assign(S, { me: null, priv: null, myPub: null, myFp: '', active: null, lastId: 0, historyBefore: 0, known: {} });
   [S.users, S.bases, S.msgs, S.groups, S.queue, S.reading, S.drafts].forEach((m) => m.clear());
   S.seen.clear();
-  Object.assign(S, { reads:{}, revision:'', directory:'', ready:false, nextGroup:null, recallWindowMs:0, clockOffset:0 });
+  Object.assign(S, { reads:{}, revision:'', directory:'', ready:false, nextGroup:null, recallWindowMs:0, clockOffset:0,
+    syncBeforeRetry:false, checkSavedUploads:false });
   $('group-dialog').close(); editing = memberControls = null;
-  for (const id of ['group-title','contact-filter','file']) $(id).value = '';
-  for (const id of ['members','draft-summary','me-name','me-fp','peer-name','peer-fp']) $(id).replaceChildren();
+  for (const id of ['group-title','member-search','contact-filter','file']) $(id).value = '';
+  for (const id of ['members','member-count','member-results','draft-summary','me-name','me-fp','peer-name','peer-fp']) $(id).replaceChildren();
   closeConv();
   contactList.reset();
   $('chat-view').classList.add('hidden');
@@ -508,6 +530,7 @@ async function logout(expired = false) {
 
 // ---------------- 聊天主界面 ----------------
 async function enterChat() {
+  startUploads();
   S.preferences = readPreferences(localStorage.getItem(preferenceKey(S.me)));
   draftStore = localDrafts({ user:S.me, identity:{ privateKey:S.priv, pubJwk:S.myPub },
     binding:draftBinding, status:draftStatus, warn:toast });
@@ -558,6 +581,7 @@ const isGroup = name => name?.startsWith('g:');
 const title = name => S.groups.get(name)?.title || name;
 const peers = name => isGroup(name) ? S.groups.get(name).members : [S.me, name];
 const label = m => m.text || m.attachment?.name || '附件';
+const quoteFor = m => m.from + '：' + label(m).slice(0, 160);
 const current = token => token && S.token === token;
 function check(token) {
   if (!current(token)) throw new Error('会话已结束');
@@ -654,7 +678,10 @@ async function syncState(r, token, gen) {
         job.uploadAbort?.abort(new Error(job.error));
       }
     }
-    if (next && (next.joined?.[S.me] ?? 1) === (previous.joined?.[S.me] ?? 1)) continue;
+    if (next && (next.joined?.[S.me] ?? 1) === (previous.joined?.[S.me] ?? 1)) {
+      if (next.version !== previous.version || next.invalid) checkGroupReferences(name, next);
+      continue;
+    }
     if (S.active === name) closeConv();
     notices.dismiss(name);
     for (const job of S.queue.get(name) || []) abandon(job);
@@ -667,6 +694,16 @@ async function syncState(r, token, gen) {
     if (editing?.group === name) $('group-dialog').close();
   }
   S.groups = groups;
+  for (const jobs of S.queue.values()) {
+    for (const job of jobs) {
+      // A prepared message may already be committed. Only cancel an active
+      // transfer while it is still unbound, even if a PUT is awaiting an ACK.
+      if ((!job.paused && (!job.file || job.body)) || matchesDestination(job)) continue;
+      abandon(job);
+      keepUnsentDraft(job);
+      toast('收件人或群资料已变化，原上传任务已取消');
+    }
+  }
   inbox.sync(r.invitations || []);
   if (editing && $('group-dialog').open) memberControls?.invitations(inbox.outgoing(editing.group));
   if (!S.revision) {
@@ -749,15 +786,32 @@ async function receive(m, initial, token, gen) {
   if (!mine && !initial && !item.reaction && !item.bad) notifyIncoming(name, item.id);
 }
 
+// An online event does not mean that recipients, recalls and delivery ACKs are
+// up to date. Keep this barrier across poll restarts until the last short page.
+function deferRetries() {
+  S.syncBeforeRetry = true;
+  for (const queue of S.queue.values()) {
+    for (const job of queue) clearTimeout(job.retryTimer);
+  }
+}
+function resumeRetries() {
+  if (!S.syncBeforeRetry || !navigator.onLine) return;
+  S.syncBeforeRetry = false;
+  for (const queue of S.queue.values()) {
+    for (const job of queue) if (job.retryOnline) transmit(job);
+  }
+}
+
 async function pollLoop() {
   const token = S.token;
   const gen = ++S.pollGen;
+  let immediate = true;
   S.pollAbort?.abort();
   while (current(token) && gen === S.pollGen) {
     try {
       const ctrl = S.pollAbort = new AbortController();
       const url = '/api/messages?since=' + S.lastId + '&revision=' +
-        encodeURIComponent(S.revision) + liveChat.query() + '&recalls=1&wait=' + (S.ready ? 25 : 0);
+        encodeURIComponent(S.revision) + liveChat.query() + '&recalls=1&wait=' + (S.ready && !immediate ? 25 : 0);
       const r = await api('GET', url, null, ctrl.signal);
       if (!current(token) || gen !== S.pollGen) break;
       S.recallWindowMs = r.recallWindowMs || 0;
@@ -771,10 +825,22 @@ async function pollLoop() {
       }
       // Only sends ahead of the ordered poll cursor still need deduplication.
       for (const id of S.seen) if (id <= S.lastId) S.seen.delete(id);
-      if (!S.ready && r.messages.length < 200) { S.ready = true; scheduleCache(); }
+      immediate = r.messages.length >= 200;
+      if (!S.ready && !immediate) {
+        S.ready = true;
+        scheduleCache();
+        S.checkSavedUploads = true;
+      }
+      // A background tab may have missed the original owner's exit. Only
+      // offer its files after consuming every page of membership and recalls.
+      if (!immediate && S.checkSavedUploads) {
+        S.checkSavedUploads = false;
+        recoverUploads(token);
+      }
       await liveChat.sync(r.live);
       if (!current(token) || gen !== S.pollGen) break;
-      connection(S.ready ? '已连接 · 端到端加密' : '同步历史消息…');
+      if (!immediate) resumeRetries();
+      connection(immediate ? '同步历史消息…' : '已连接 · 端到端加密');
       $('create-group').disabled = !S.directory;
       if (r.messages.length) renderContacts();
       if (S.ready && S.nextGroup && S.groups.has(S.nextGroup)) {
@@ -783,6 +849,8 @@ async function pollLoop() {
       markRead();
     } catch {
       if (!current(token) || gen !== S.pollGen) break;
+      immediate = true;
+      deferRetries();
       connection('连接中断 · 正在重连', true);
       await sleep(2500);
     }
@@ -862,6 +930,8 @@ function contactRows() {
     const draft = S.drafts.has(name) && !pref?.private;
     const by = m?.from === S.me ? '我 · ' : group && m ? m.from + ' · ' : '';
     const preview = pref?.private ? '已隐藏预览' : draft ? '草稿' :
+      S.queue.get(name)?.some(job => job.paused === 'restored') ? '附件待确认续传' :
+      S.queue.get(name)?.some(job => job.paused) ? '附件已暂停' :
       S.queue.get(name)?.length ? '有待发送的消息' :
       m ? by + label(m).slice(0,60) : group ? group.members.length + ' 位成员' : '发起加密会话';
     return {
@@ -884,7 +954,67 @@ function showContactList(focus) {
   focus();
 }
 const contactList = initContacts({ rows:contactRows, open:openConv, showList:showContactList });
-const renderContacts = contactList.draw;
+function closeResumePicker() {
+  $('resume-dialog').close();
+  $('resume-list').replaceChildren();
+}
+function openPaused(name) {
+  closeResumePicker();
+  if (!S.queue.get(name)?.some(job => job.paused)) return;
+  openConv(name);
+  const row = $('queue').querySelector('.paused-upload');
+  row?.scrollIntoView({ block:'nearest' });
+  row?.querySelector('button')?.focus({ preventScroll:true });
+}
+function pausedThreads() {
+  const threads = [];
+  for (const [name, jobs] of S.queue) {
+    const count = jobs.filter(job => job.paused).length;
+    if (count) threads.push({ name, count });
+  }
+  return threads;
+}
+function drawResumePicker(threads) {
+  const list = $('resume-list');
+  // Keep keyboard focus and tap targets stable while other chats sync.
+  const existing = new Map([...list.children].map(b => [b.dataset.threadKey, b]));
+  for (const { name, count } of threads) {
+    let item = existing.get(name);
+    if (!item) {
+      item = button('', () => openPaused(name));
+      item.dataset.threadKey = name;
+      item.append(document.createElement('bdi'), document.createElement('small'));
+      list.append(item);
+    }
+    existing.delete(name);
+    item.firstChild.textContent = title(name);
+    item.lastChild.textContent = (isGroup(name) ? '群聊' : '单聊') + ' · ' + count + ' 件';
+  }
+  for (const stale of existing.values()) stale.remove();
+}
+$('resume-close').onclick = closeResumePicker;
+$('resume-dialog').oncancel = closeResumePicker;
+$('resume-inbox').onclick = () => {
+  const threads = pausedThreads();
+  if (threads.length === 1) return openPaused(threads[0].name);
+  if (!threads.length) return;
+  drawResumePicker(threads);
+  $('resume-dialog').showModal();
+};
+function renderContacts() {
+  contactList.draw();
+  const control = $('resume-inbox');
+  const threads = pausedThreads();
+  const count = threads.reduce((n, t) => n + t.count, 0);
+  control.hidden = !count;
+  control.textContent = count ? '待续传附件 · ' + count : '';
+  if (threads.length > 1) control.setAttribute('aria-haspopup', 'dialog');
+  else control.removeAttribute('aria-haspopup');
+  if ($('resume-dialog').open) {
+    if (!count) closeResumePicker();
+    else drawResumePicker(threads);
+  }
+}
 const closeEmoji = initEmojiPanel({
   toggle:$('emoji-toggle'), panel:$('emoji-panel'), input:$('send-text'), warn:toast,
 });
@@ -909,7 +1039,7 @@ function renderConvHead() {
     g ? '请先在单聊核对以下成员的新指纹：' + changed.join('、') : '对方公钥已变更，请通过其他渠道核对指纹。';
   for (const id of ['send-text','send-btn','attach','emoji-toggle']) $(id).disabled = disabled;
   if (disabled) { cancelVoice?.(); closeEmoji(); }
-  if (disabled || !canReact(reactionTarget, g)) closeReactions();
+  if (disabled || !canReference(reactionTarget, g)) closeReactions();
   $('voice').disabled = disabled || !!S.drafts.get(name)?.file;
   $('send-text').placeholder = muted ? '已禁言' : alone ? '请添加成员' : disabled ? '核对密钥后才能发送' : '输入消息';
   renderQueue();
@@ -974,7 +1104,7 @@ function drawPicker() {
     const option = button(emoji, () => {
       closeReactions();
       const name = S.active;
-      if (!name || $('send-btn').disabled || !canReact(m, S.groups.get(name)) || !S.msgs.get(name)?.includes(m)) return;
+      if (!name || $('send-btn').disabled || !canReference(m, S.groups.get(name)) || !S.msgs.get(name)?.includes(m)) return;
       if (S.queue.get(name)?.some(job => job.reaction?.id === m.id)) return toast('此消息已有待发送的回应');
       enqueue(name, { text:reactionText, reaction:makeReaction(m, S.me, emoji) });
     });
@@ -990,7 +1120,7 @@ function drawPicker() {
 function openReactions(m) {
   if (S.groups.get(S.active)?.muted?.includes(S.me)) return toast('你已被本群禁言');
   if ($('send-btn').disabled) return toast('请先核对会话密钥');
-  if (!canReact(m, S.groups.get(S.active))) return toast('新成员无法查看这条历史消息，不能发送回应');
+  if (!canReference(m, S.groups.get(S.active))) return toast('新成员无法查看这条历史消息，不能发送回应');
   reactionTarget = m;
   drawPicker();
   $('reaction-dialog').showModal();
@@ -1007,10 +1137,36 @@ function drawReactions(row, m) {
   }
   if (row.isConnected) timeline.restore(saved);
 }
+function checkGroupReferences(name, group) {
+  const stale = new Set();
+  for (const item of [S.drafts.get(name), ...(S.queue.get(name) || [])]) {
+    const id = item?.quoteId || item?.reaction?.id;
+    if (id && !canReference(S.msgs.get(name)?.find(m => m.id === id), group)) stale.add(id);
+  }
+  if (stale.size) discardReferences(name, stale);
+}
+function validQuote(name, draft) {
+  const source = S.msgs.get(name)?.find(m => m.id === draft.quoteId);
+  return canReference(source, S.groups.get(name)) && quoteFor(source) === draft.quote;
+}
+function keepUnsentDraft(job) {
+  const { name, file, text, stamp } = job;
+  // Restored jobs have encrypted bytes and file metadata, not a source File.
+  if (job.body || S.drafts.has(name) || (file && !(file instanceof Blob))) return;
+  S.drafts.set(name, { stamp, text, file });
+  if (S.active === name) renderDraft();
+  renderContacts();
+}
 function discardReferences(name, removed) {
   if (removed.has(reactionTarget?.id)) closeReactions();
   for (const job of S.queue.get(name) || []) {
     if (removed.has(job.reaction?.id)) clearPending(name, job.id);
+    if (!removed.has(job.quoteId)) continue;
+    // An existing envelope might already have reached the server. Do not
+    // silently change the quoted text and retry under the same clientId.
+    abandon(job);
+    keepUnsentDraft(job);
+    toast('原引用已失效，已取消相关待发任务，请核对后再发送');
   }
   const draft = S.drafts.get(name);
   if (!removed.has(draft?.quoteId)) return;
@@ -1063,7 +1219,7 @@ function applyRecall(name, event) {
   const list = S.msgs.get(name);
   const index = list?.findIndex(m => m.id === id) ?? -1;
   if (index >= 0 && list[index].recalled) return;
-  const notice = { id, from, ts, recalled:true, text:(from === S.me ? '我' : from) + '撤回了一条消息' };
+  const notice = { id, from, ts, clientId, recalled:true, text:(from === S.me ? '我' : from) + '撤回了一条消息' };
   if (from === S.me && clientId) clearPending(name, clientId);
   discardReferences(name, new Set([id]));
   if (!isGroup(name)) invalidateCache();
@@ -1160,8 +1316,12 @@ function appendMessage(m, scroll) {
     state.textContent = receipt(m); meta.append(state);
   }
   if (!m.bad) meta.append(messageAction('回复', 'reply', () => {
-    if (S.groups.get(S.active)?.muted?.includes(S.me)) return toast('你已被本群禁言');
-    updateDraft({ quote: m.from + '：' + label(m).slice(0,160), quoteId:m.id });
+    const group = S.groups.get(S.active);
+    if (group?.muted?.includes(S.me)) return toast('你已被本群禁言');
+    if ($('send-btn').disabled) return toast('请先核对会话密钥');
+    if (!S.msgs.get(S.active)?.includes(m) || !canReference(m, group))
+      return toast('新成员无法查看这条历史消息，不能引用');
+    updateDraft({ quote:quoteFor(m), quoteId:m.id });
     $('send-text').focus();
   }));
   if (!m.bad) meta.append(messageAction('回应', 'react', () => openReactions(m)));
@@ -1185,7 +1345,15 @@ function appendMessage(m, scroll) {
 const transfers = fileTransfers({ token:() => S.token, expired:() => logout(true), toast, documents });
 const maxFileSize = () => attachmentLimit(S.config);
 const urls = new Map();
+let viewingImage;
+function closeImage() {
+  viewingImage = undefined;
+  $('image-dialog').close();
+  $('image-full').removeAttribute('src');
+  $('image-name').textContent = '';
+}
 function releaseMedia(root, id) {
+  if (id === undefined || id === viewingImage) closeImage();
   transfers.clear(id);
   for (const player of root.querySelectorAll('audio')) {
     player.pause(); player.removeAttribute('src'); player.load();
@@ -1200,7 +1368,6 @@ function clearUrls() {
   for (const url of urls.values()) URL.revokeObjectURL(url);
   urls.clear();
 }
-const fileContext = (from,id) => 'qclb/file/v1|' + from + '|' + id;
 function addAttachment(b, m) {
   const a = m.attachment;
   if (a.v === 2) return transfers.add(b, m);
@@ -1224,7 +1391,17 @@ function addAttachment(b, m) {
         img.alt = a.name; img.src = url;
         const follow = timeline.atEnd();
         img.onload = () => { if (follow && b.isConnected && $('jump-latest').hidden && !searching()) timeline.end(); };
-        b.insertBefore(img,btn);
+        const open = button('', () => {
+          if (!current(token) || !b.isConnected || urls.get(m.id) !== url) return;
+          viewingImage = m.id;
+          $('image-name').textContent = a.name;
+          $('image-full').src = url;
+          $('image-dialog').showModal();
+        });
+        open.className = 'image-open';
+        open.setAttribute('aria-label', '查看大图 · ' + a.name);
+        open.append(img);
+        b.insertBefore(open, btn);
       } else if (audio) {
         const player = document.createElement('audio');
         player.setAttribute('aria-label', a.name);
@@ -1265,10 +1442,171 @@ function renderDraft() {
   const largeSize = d.file?.size > regularLimit ? fileSize(d.file.size) : '';
   $('draft-summary').textContent = [d.quote, largeSize, d.file?.name].filter(Boolean).join(' · ');
 }
+// The browser may have closed between receiving an upload ACK and binding
+// the encrypted file to a message. Never resume a restored job automatically.
+const supportsCheckpoints = config => config.uploadCheckpoints === true && config.chunkSize === uploadChunkSize;
+function startUploads() {
+  uploadStore = localUploads({
+    user:S.me, identity:{ privateKey:S.priv, pubJwk:S.myPub }, warn:toast,
+    expired(id) {
+      for (const jobs of S.queue.values()) {
+        const job = jobs.find(item => item.id === id);
+        if (!job) continue;
+        job.saved = false;
+        if (job.paused === 'restored') {
+          abandon(job);
+          toast('本机续传任务已过期，请重新选择附件');
+        } else if (S.active === job.name) renderQueue();
+      }
+    },
+  });
+}
+
+function resetUploadStore() {
+  uploadStore?.close();
+  startUploads();
+  for (const queue of S.queue.values()) {
+    for (const job of queue) {
+      job.saved = false;
+      if (job.paused === 'restored') abandon(job);
+    }
+  }
+  renderQueue();
+}
+
+async function toggleUploads() {
+  const store = uploadStore, control = $('upload-toggle');
+  control.disabled = true;
+  try {
+    if (store.enabled() || store.pendingClear()) {
+      if (store.enabled() && !confirm('清除本机已保存的续传任务并停用保存？正在发送的附件仍会继续。')) return;
+      await store.clear();
+      if (store === uploadStore) resetUploadStore();
+    } else {
+      if (!confirm('加密保存最多两份分片上传任务？文件和说明会占用本机空间，退出后仍可在一小时内恢复。共用设备请勿开启。')) return;
+      await store.enable();
+    }
+  } catch {
+    if (store === uploadStore) {
+      if (store.pendingClear()) {
+        resetUploadStore();
+        toast('已停用续传保存，部分副本未清除，请重试');
+      } else toast('无法更改续传设置，请检查本机存储空间');
+    }
+  } finally {
+    control.disabled = false;
+    if (S.me) storageButtons();
+  }
+}
+
+function matchesDestination(job) {
+  const group = S.groups.get(job.name);
+  if (job.from !== S.me || job.version !== group?.version || (isGroup(job.name) && (!group || group.invalid)))
+    return false;
+  try { return JSON.stringify(job.keys) === JSON.stringify(checkedKeys(peers(job.name))); }
+  catch { return false; }
+}
+function attachmentFor(job) {
+  return { ...job.prepared.keys, id:job.uploadId, name:job.file.name, type:job.file.type };
+}
+async function recoverUploads(token) {
+  const store = uploadStore;
+  let invalid = 0, missingQuote = false;
+  try {
+    await store.restore(job => {
+      if (!current(token) || store !== uploadStore) return false;
+      if (S.queue.get(job.name)?.some(pending => pending.id === job.id)) return false;
+      if (S.msgs.get(job.name)?.some(m => m.from === S.me && m.clientId === job.id)) return false;
+      if (!matchesDestination(job)) {
+        cancelUnboundUpload(job.uploadId, token);
+        invalid++;
+        return false;
+      }
+      if (job.quote || job.quoteId) {
+        // Initial sync has finished, including recalls and retention sweeps
+        // that happened while the sender was offline.
+        if (!validQuote(job.name, job)) {
+          cancelUnboundUpload(job.uploadId, token);
+          missingQuote = true;
+          return false;
+        }
+      }
+      const queue = S.queue.get(job.name) || [];
+      if (job.body) job.attachment = attachmentFor(job);
+      Object.assign(job, { paused:'restored', saved:true, token });
+      queue.push(job);
+      S.queue.set(job.name, queue);
+      renderContacts();
+      if (S.active === job.name) renderQueue();
+      return true;
+    });
+    if (!current(token) || store !== uploadStore) return;
+    if (invalid) toast('收件人密钥或群资料已变化，相关续传任务已移除');
+    else if (missingQuote) toast('原引用已失效，相关续传任务已移除');
+  } catch {
+    if (current(token) && store === uploadStore) toast(store.pendingClear()
+      ? '续传副本未清除，请在本机存储中重试' : '本机续传记录暂时无法读取');
+  } finally {
+    if (current(token) && store === uploadStore && $('storage-dialog').open) storageButtons();
+  }
+}
+
+// A manual pause stops only this request. The next POST reconciles even
+// a completed PUT whose acknowledgement was lost while aborting.
+function canPause(job) {
+  return !job.paused && !job.body && !!job.uploadId && job.percent < 100 &&
+    !!(job.uploadAbort || job.retryOnline);
+}
+function pauseUpload(job) {
+  if (!canPause(job) || !current(job.token) || !S.queue.get(job.name)?.includes(job)) return;
+  job.paused = 'manual';
+  clearTimeout(job.retryTimer);
+  job.retryOnline = false;
+  job.error = '';
+  job.uploadAbort?.abort();
+  renderQueue();
+  renderContacts();
+}
+function resumeUpload(job) {
+  if (!job.paused || job.busy || !current(job.token) || !S.queue.get(job.name)?.includes(job)) return;
+  if (!matchesDestination(job) || (job.paused === 'restored' && !uploadStore.owns(job.id))) {
+    abandon(job);
+    return toast('任务已过期或收件人已变化，请重新选择附件');
+  }
+  if (job.paused === 'restored') {
+    if (!supportsCheckpoints(S.config) || job.file.size > maxFileSize())
+      return toast('当前服务不支持此附件的续传，请稍后再试');
+    const info = ['继续向「' + title(job.name) + '」发送以下附件？', job.file.name + ' · ' + fileSize(job.file.size)];
+    if (job.text) info.push('说明：' + job.text.slice(0, 240));
+    if (job.quote) info.push('引用：' + job.quote);
+    if (!confirm(info.join('\n'))) return;
+    if (!uploadStore.owns(job.id) || !matchesDestination(job)) return toast('任务已失效');
+  }
+  job.paused = false;
+  job.retries = 0;
+  renderContacts();
+  transmit(job);
+}
+
+async function checkpointUpload(job) {
+  if (!job.saved || !current(job.token)) return;
+  const store = uploadStore;
+  try { if (await store.checkpoint(job)) return; }
+  catch { /* Don't leave a stale envelope on disk if a newer one failed to save. */ }
+  if (current(job.token) && store === uploadStore && job.saved) {
+    job.saved = false;
+    await store.forget(job.id);
+    if (current(job.token)) toast('保存进度失败，本次仅在当前页面续传');
+  }
+}
+
 function clearPending(name,id) {
   const queue = S.queue.get(name);
   if (!queue) return;
-  clearTimeout(queue.find(job => job.id === id)?.retryTimer);
+  const pending = queue.find(job => job.id === id);
+  if (!pending) return;
+  clearTimeout(pending.retryTimer);
+  uploadStore?.forget(id);
   S.queue.set(name, queue.filter(job => job.id !== id));
   if (S.active === name) renderQueue();
   renderContacts();
@@ -1276,28 +1614,76 @@ function clearPending(name,id) {
 function abandon(job) {
   job.uploadAbort?.abort();
   clearPending(job.name, job.id);
-  if (job.uploadId && current(job.token)) {
-    api('DELETE', '/api/files/upload?id=' + job.uploadId, null, AbortSignal.timeout(10000))
+  cancelUnboundUpload(job.uploadId, job.token);
+}
+function cancelUnboundUpload(id, token) {
+  if (id && current(token)) {
+    api('DELETE', '/api/files/upload?id=' + id, null, AbortSignal.timeout(10000))
       .catch(() => {}); // Busy, already bound or offline. Unbound files expire automatically.
   }
 }
+function fileInfo(node, job, detail) {
+  node.classList.add('saved-file');
+  const name = document.createElement('strong'), status = document.createElement('small');
+  name.textContent = job.file.name;
+  name.dir = 'auto';
+  status.textContent = detail;
+  node.title = job.file.name + ' · ' + detail;
+  node.replaceChildren(name, status);
+  return status;
+}
+const transferMeters = new WeakMap();
+const savedStatus = job => job.saved ? ' · 已存续传副本' : '';
+const resumeScope = job => job.saved ? '已保存' : '仅本页';
+const uploadStatus = job => '上传 ' + job.percent + '%' + savedStatus(job);
 function renderQueue() {
   const el = $('queue');
   el.replaceChildren();
   for (const job of S.queue.get(S.active) || []) {
     const line = document.createElement('div'); line.className = 'pending';
     const info = document.createElement('span');
-    const stage = job.uploadAbort ? (job.percent == null ? '正在加密' : '上传 ' + job.percent + '%') : '发送中';
-    info.textContent = (job.error || stage) + ' · ' + (job.reaction ? '表情回应' : job.file?.name || job.text);
+    transferMeters.delete(job);
+    if (job.paused) {
+      line.classList.add('paused-upload');
+      const local = job.paused === 'manual';
+      fileInfo(info, job, local ? '已暂停 ' + job.percent + '% · ' + resumeScope(job) :
+        '待确认续传 · ' + fileSize(job.file.size));
+      const until = job.saved && uploadStore.expiresAt(job.id);
+      if (until) {
+        const expiry = document.createElement('time'), date = new Date(until);
+        expiry.dateTime = date.toISOString();
+        const clock = date.toTimeString().slice(0, 8);
+        expiry.textContent = '本机副本 ' + clock + ' 到期';
+        info.title += ' · ' + expiry.textContent;
+        info.append(expiry);
+      }
+      const resume = button(local ? '继续' : '续传', () => resumeUpload(job));
+      resume.disabled = job.busy || !!S.groups.get(job.name)?.muted?.includes(S.me);
+      line.append(info, resume, button('放弃', () => abandon(job)));
+      el.append(line);
+      continue;
+    }
+    const stage = job.uploadAbort ? (job.percent == null ? '正在加密' : uploadStatus(job)) : '发送中' + savedStatus(job);
+    const interrupted = job.error && canPause(job);
+    const status = job.file && fileInfo(info, job, job.error ? job.error + (interrupted ? '' : savedStatus(job)) : stage);
+    if (interrupted) {
+      const recovery = document.createElement('small');
+      recovery.textContent = '可续传 · ' + resumeScope(job);
+      info.append(recovery);
+      info.title += ' · ' + recovery.textContent;
+    }
+    if (!job.file) info.textContent = (job.error || stage) + ' · ' + (job.reaction ? '表情回应' : job.text);
     line.append(info);
     if (job.percent != null && job.percent < 100) {
       const meter = document.createElement('progress');
       meter.max = 100; meter.value = job.percent;
       meter.setAttribute('aria-label', '附件上传进度');
-      line.append(meter);
+      info.append(meter);
+      if (job.uploadAbort && canPause(job)) transferMeters.set(job, { status, meter });
     }
+    if (canPause(job)) line.append(button('暂停', () => pauseUpload(job)));
     if (job.error) {
-      info.className = 'failed';
+      info.classList.add('failed');
       const retry = button('重试', () => { job.retries = 0; transmit(job); });
       retry.disabled = !!S.groups.get(job.name)?.muted?.includes(S.me);
       line.append(retry, button('放弃', () => abandon(job)));
@@ -1314,6 +1700,15 @@ async function upload(job) {
   function progress(id, done, size) {
     job.uploadId = id;
     job.percent = Math.floor(done * 100 / size);
+    // Keep the pause and cancel buttons mounted between chunks, including
+    // during a tap or keyboard interaction on a fast connection.
+    const row = transferMeters.get(job);
+    if (row?.meter.isConnected && job.percent < 100) {
+      row.meter.value = job.percent;
+      row.status.textContent = uploadStatus(job);
+      row.status.parentNode.title = job.file.name + ' · ' + row.status.textContent;
+      return;
+    }
     refresh();
   }
   async function request(method, path, body) {
@@ -1325,6 +1720,26 @@ async function upload(job) {
   }
   refresh();
   try {
+    const store = uploadStore;
+    if (!job.prepared && store.enabled() && supportsCheckpoints(S.config) && job.file.size + 16 > uploadChunkSize) {
+      job.prepared = await prepareFile({ file:job.file, from:job.from, clientId:job.id, signal:ctrl.signal });
+      checkDestination(job);
+      try { job.saved = await store.save(job, ctrl.signal); }
+      catch { job.saved = false; }
+      ctrl.signal.throwIfAborted();
+      if (!job.saved) toast('续传副本未保存，本次仅在当前页面续传。请检查存储空间和待发数量');
+      refresh();
+    }
+    if (job.prepared) {
+      await uploadChunks({ clientId:job.id, ct:job.prepared.blob, fileVersion:job.prepared.keys.v,
+        expectedChunkSize:uploadChunkSize, request, progress:async (id, done, size) => {
+          const changed = job.uploadId !== id;
+          progress(id, done, size);
+          if (changed) await checkpointUpload(job);
+        } });
+      ctrl.signal.throwIfAborted();
+      return attachmentFor(job);
+    }
     if (job.file.size > regularLimit) {
       job.parts ??= {};
       return await uploadParts({ file:job.file, from:job.from, clientId:job.id, state:job.parts,
@@ -1356,6 +1771,10 @@ function onSend(ev) {
   const draft = S.drafts.get(name) || {};
   const text = $('send-text').value.trimEnd();
   if (!name || $('send-btn').disabled || (!text.trim() && !draft.file)) return;
+  if (draft.quote && !validQuote(name, draft)) {
+    updateDraft({ quote:'', quoteId:null });
+    return toast('原引用已失效，请核对后再发送');
+  }
   if (draft.stamp && draft.stamp !== draftBinding(name) &&
       !confirm('输入草稿后群资料或联系人密钥已变化。确认要发送给当前会话吗？')) return;
   enqueue(name, { ...draft, text });
@@ -1378,6 +1797,8 @@ function enqueue(name, content) {
 }
 function checkDestination({ token, name, version, keys }) {
   check(token);
+  if (S.syncBeforeRetry && navigator.onLine)
+    throw Object.assign(new Error('正在同步，稍后发送'), { code:'WAIT_SYNC' });
   const group = S.groups.get(name);
   if (group?.muted?.includes(S.me)) throw new Error('你已被本群禁言');
   if (version !== group?.version || JSON.stringify(keys) !== JSON.stringify(checkedKeys(peers(name))))
@@ -1385,7 +1806,7 @@ function checkDestination({ token, name, version, keys }) {
   return group;
 }
 async function transmit(job, refreshUpload = true) {
-  if (job.busy || !current(job.token) || !S.queue.get(job.name)?.includes(job)) return;
+  if (job.busy || job.paused || !current(job.token) || !S.queue.get(job.name)?.includes(job)) return;
   clearTimeout(job.retryTimer);
   job.retryOnline = false; job.busy = true; job.error = ''; renderQueue();
   const { name, from, text, token, id, keys, version } = job;
@@ -1404,6 +1825,8 @@ async function transmit(job, refreshUpload = true) {
       }
     }
     if (!S.queue.get(name)?.includes(job)) return;
+    if (job.saved) await checkpointUpload(job);
+    if (!S.queue.get(name)?.includes(job)) return;
     checkDestination(job);
     const result = await api('POST','/api/messages',job.body,AbortSignal.timeout(30000));
     if (!current(token) || (group && (!S.groups.has(name) ||
@@ -1413,7 +1836,7 @@ async function transmit(job, refreshUpload = true) {
       attachment:job.attachment, reaction:job.reaction, clientId:id });
     clearPending(name,id);
   } catch (e) {
-    if (!current(token) || !S.queue.get(name)?.includes(job)) return;
+    if (job.paused || !current(token) || !S.queue.get(name)?.includes(job)) return;
     if (current(token) && e.code === 'MESSAGE_RECALLED') {
       clearPending(name, id);
       pollLoop();
@@ -1429,8 +1852,8 @@ async function transmit(job, refreshUpload = true) {
     const transient = chunkRetry || e instanceof TypeError || e.name === 'TimeoutError' ||
       [408, 500, 502, 503, 504].includes(e.status);
     job.retries ??= 0;
-    job.retryOnline = transient && job.retries < 3;
-    if (job.retryOnline && navigator.onLine && S.queue.get(name)?.includes(job)) {
+    job.retryOnline = e.code === 'WAIT_SYNC' || (transient && job.retries < 3);
+    if (job.retryOnline && !S.syncBeforeRetry && navigator.onLine && S.queue.get(name)?.includes(job)) {
       const delay = 1000 * 2 ** job.retries++;
       job.retryTimer = setTimeout(() => transmit(job), delay);
     }
@@ -1483,11 +1906,25 @@ async function inviteMember(name) {
     if (current(token)) pollLoop();
   }
 }
+function updateMemberList() {
+  const query = $('member-search').value.trim();
+  const selectedOnly = $('selected-only').getAttribute('aria-pressed') === 'true';
+  const { visible, checked, added, removed } = memberControls.filter(query, selectedOnly);
+  const summary = [$('selected-only').hidden ? `共 ${checked} 人` : `已选 ${checked}/24 人`];
+  if (added) summary.push(`待添加 ${added} 人`);
+  if (removed) summary.push(`待移除 ${removed} 人`);
+  $('member-count').textContent = summary.join(' · ');
+  const empty = selectedOnly ? '已选成员中没有匹配的账号' : '未找到匹配的账号';
+  $('member-results').textContent = !query ? '' : visible ? `找到 ${visible} 个账号` : empty;
+}
 function groupDialog(g) {
   editing = g;
   const editable = !g || g.from === S.me;
   $('group-heading').textContent = g ? '群成员' : '创建加密群聊';
   $('group-title').value = g?.title || '';
+  $('member-search').value = '';
+  $('selected-only').hidden = !editable;
+  $('selected-only').setAttribute('aria-pressed', 'false');
   $('group-title').disabled = !editable;
   $('group-error').textContent = '';
   $('group-save').hidden = !editable;
@@ -1502,6 +1939,7 @@ function groupDialog(g) {
   memberControls = groupMembers({ list:$('members'), group:g, names:S.users.keys(), me:S.me,
     enabled, onMute:setGroupMute, onInvite:invite ? inviteMember : null });
   if (invite) memberControls.invitations(inbox.outgoing(g.group));
+  updateMemberList();
   $('group-dialog').showModal();
 }
 async function leaveGroup() {
@@ -1539,6 +1977,14 @@ async function saveGroup(event) {
   try {
     if (!name || members.length < 2 || members.length > 24) throw new Error('请输入群名并选择 2–24 位成员');
     const keys = checkedKeys(members);
+    const removed = editing?.members.filter(account => !members.includes(account));
+    if (removed?.length) {
+      const added = members.filter(account => !editing.members.includes(account));
+      const changes = [`将移除 ${removed.length} 人：${removed.join('、')}`];
+      if (added.length) changes.push(`将添加 ${added.length} 人：${added.join('、')}`);
+      changes.push('移除后成员不能再从服务器读取群消息和附件，已保存的副本仍会保留。确认保存？');
+      if (!confirm(changes.join('\n'))) return;
+    }
     const sealed = await Q.sealGroup(meta,members,getBase,{ title:name, admins });
     check(token);
     await api('PUT','/api/groups',{ ...meta, ...sealed, keys, admins }, AbortSignal.timeout(15000));
@@ -1703,6 +2149,13 @@ async function init() {
     if ($('conversation-dialog').open) loadConversationSettings();
   });
   $('draft-toggle').onclick = toggleDrafts;
+  $('upload-toggle').onclick = toggleUploads;
+  window.addEventListener('storage', e => {
+    if (uploadStore && S.me && (e.key === uploadPreference(S.me) || e.key === null)) {
+      resetUploadStore();
+      if ($('storage-dialog').open) storageButtons();
+    }
+  });
   window.addEventListener('pagehide', () => draftStore?.flush());
   $('link-receive').onclick = () => $('link-file').click();
   $('link-file').onchange = onImport;
@@ -1742,12 +2195,28 @@ async function init() {
   // 从后台切回：安卓会冻结后台页面导致长轮询挂死，立即重建
   document.addEventListener('visibilitychange', () => {
     if (document.hidden || !S.me) return;
+    uploadStore?.expireDue();
+    if (uploadStore?.enabled()) S.checkSavedUploads = true;
     pollLoop();
     markRead();
   });
   $('send-text').oninput = () => updateDraft({ text:$('send-text').value });
   $('create-group').onclick = () => groupDialog(null);
   $('group-edit').onclick = () => groupDialog(S.groups.get(S.active));
+  $('member-search').onkeydown = event => {
+    if (event.key === 'Enter' && !event.isComposing) event.preventDefault();
+  };
+  $('members').onchange = updateMemberList;
+  $('member-search').oninput = () => {
+    updateMemberList();
+    $('members').scrollTop = 0;
+  };
+  $('selected-only').onclick = event => {
+    const button = event.currentTarget;
+    button.setAttribute('aria-pressed', String(button.getAttribute('aria-pressed') !== 'true'));
+    updateMemberList();
+    $('members').scrollTop = 0;
+  };
   $('group-cancel').onclick = () => $('group-dialog').close();
   $('group-leave').onclick = leaveGroup;
   $('group-form').onsubmit = saveGroup;
@@ -1764,19 +2233,23 @@ async function init() {
   $('clear-draft').onclick = () => updateDraft({ file:null, quote:'', quoteId:null });
   window.addEventListener('online', () => {
     if (!S.me) return;
+    deferRetries();
+    connection('正在同步');
     pollLoop();
-    for (const queue of S.queue.values()) {
-      for (const job of queue) if (job.retryOnline) transmit(job);
-    }
   });
-  window.addEventListener('pagehide', () => { transfers.clear(); notices.clear(); });
-  window.addEventListener('offline', () => connection('已离线 · 可稍后重试', true));
+  $('image-close').onclick = $('image-dialog').oncancel = closeImage;
+  window.addEventListener('pagehide', () => { closeImage(); transfers.clear(); notices.clear(); });
+  window.addEventListener('offline', () => {
+    if (!S.me) return;
+    deferRetries();
+    connection('已离线 · 可稍后重试', true);
+  });
   $('send-form').addEventListener('submit', onSend);
   $('send-text').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('send-form').requestSubmit(); }
   });
   setMode('login');
-  // A slow server must not block the offline reader or native form guards.
+  // A slow server must not block the offline reader or form validation.
   api('GET', '/api/config', null, AbortSignal.timeout(8000)).then(config => {
     S.config = config;
     $('attach').title = '加密附件，最大 ' + maxFileSize() / 1048576 + ' MiB';

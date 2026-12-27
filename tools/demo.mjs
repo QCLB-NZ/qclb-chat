@@ -11,7 +11,7 @@ import * as Q from '../public/qcrypto.js';
 const work = mkdtempSync(join(tmpdir(), 'qclb-local-'));
 const server = spawn(process.execPath, ['server.js'], {
   cwd:fileURLToPath(new URL('..', import.meta.url)),
-  env:{ ...process.env, HOST:'127.0.0.1', PORT:'0', QCLB_INVITE:'', QCLB_TRUST_PROXY:'0',
+  env:{ ...process.env, HOST:'127.0.0.1', PORT:'0', QCLB_INVITE_FILE:undefined, QCLB_INVITE:'', QCLB_TRUST_PROXY:'0',
     QCLB_DATA_DIR:work, QCLB_REQUIRE_DB:'0', QCLB_EXPERIMENTAL_MLS:'0', QCLB_RETENTION_DAYS:'1', QCLB_SESSION_DAYS:'1' },
   stdio:['ignore','pipe','inherit'],
 });

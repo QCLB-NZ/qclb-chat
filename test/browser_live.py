@@ -137,7 +137,8 @@ def run(browser, base, folder):
 def main():
     expect.set_options(timeout=12000)
     with tempfile.TemporaryDirectory() as data, sync_playwright() as pw:
-        env = dict(os.environ, HOST='127.0.0.1', PORT='0', QCLB_DATA_DIR=data, QCLB_INVITE='', QCLB_EXPERIMENTAL_MLS='1')
+        env = dict((k, v) for k, v in os.environ.items() if not k.upper().startswith('QCLB_'))
+        env.update(HOST='127.0.0.1', PORT='0', QCLB_DATA_DIR=data, QCLB_INVITE='', QCLB_EXPERIMENTAL_MLS='1')
         service = subprocess.Popen(['node','server.js'], env=env, stdout=subprocess.PIPE, cwd=root)
         try:
             match = re.search(rb'listening on (http://127\.0\.0\.1:\d+) ', service.stdout.readline())

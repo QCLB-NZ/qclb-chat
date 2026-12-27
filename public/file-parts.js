@@ -1,10 +1,10 @@
-// v2 only. A transport chunk is one independently authenticated ciphertext.
-// The small-file v1 implementation and its wire format remain in upload.js.
+// With v2 each transport chunk is one independently authenticated ciphertext.
 import { sealBytes, openBytes } from './qcrypto.js';
 
 export const regularLimit = 8 * 1024 * 1024;
 const maxSize = 64 * 1024 * 1024;
-const chunk = 512 * 1024;
+export const uploadChunkSize = 512 * 1024;
+const chunk = uploadChunkSize;
 const segment = chunk - 16;
 const path = '/api/files/upload';
 const count = size => Math.ceil(size / segment);
@@ -22,6 +22,65 @@ export function validParts(a) {
     Array.isArray(a.parts) && a.parts.length === count(a.size) &&
     a.parts.every(p => typeof p?.key === 'string' && /^[a-zA-Z0-9+/]{43}=$/.test(p.key) &&
       typeof p.iv === 'string' && /^[a-zA-Z0-9+/]{16}$/.test(p.iv));
+}
+
+export const fileContext = (from, id) => 'qclb/file/v1|' + from + '|' + id;
+
+async function sealPart(file, from, clientId, i, signal) {
+  const bytes = new Uint8Array(await file.slice(i * segment, (i + 1) * segment).arrayBuffer());
+  try {
+    signal.throwIfAborted();
+    if (bytes.length !== Math.min(segment, file.size - i * segment)) throw new Error('无法读取完整分块');
+    return await sealBytes(bytes, context(from, clientId, file.size, i));
+  } finally { bytes.fill(0); }
+}
+
+// For optional cross-reload recovery, prepare a single immutable ciphertext.
+// An interrupted job can then resume at any confirmed transport offset without
+// re-reading the original file, reusing a nonce or changing the wire format.
+export async function prepareFile({ file, from, clientId, signal, progress }) {
+  signal.throwIfAborted();
+  if (!validId(clientId) || !Number.isSafeInteger(file.size) || file.size <= 0 || file.size > maxSize)
+    throw new Error('附件参数无效');
+  if (file.size <= regularLimit) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    try {
+      signal.throwIfAborted();
+      if (bytes.byteLength !== file.size) throw new Error('无法读取完整文件');
+      const { ct, ...keys } = await sealBytes(bytes, fileContext(from, clientId));
+      signal.throwIfAborted();
+      return { blob:new Blob([ct]), keys };
+    } finally { bytes.fill(0); }
+  }
+  const parts = [], blocks = [];
+  for (let i = 0; i < count(file.size); i++) {
+    signal.throwIfAborted();
+    const { ct, ...keys } = await sealPart(file, from, clientId, i, signal);
+    blocks.push(new Blob([ct]));
+    parts.push(keys);
+    progress?.(i+1, count(file.size));
+  }
+  signal.throwIfAborted();
+  return { blob:new Blob(blocks), keys:{ v:2, size:file.size, parts } };
+}
+
+// Check the entire stored copy, including the already uploaded prefix, before
+// offering a retry. Do not expose decrypted bytes or keep them in the queue.
+export async function verifyPreparedFile({ from, clientId, size, blob, keys, signal }) {
+  signal.throwIfAborted();
+  const large = size > regularLimit;
+  if (!validId(clientId) || !(blob instanceof Blob) || !Number.isSafeInteger(size) ||
+      size <= 0 || size > maxSize || blob.size !== size + 16 * (large ? count(size) : 1) ||
+      (large ? !validParts({ ...keys, id:clientId }) || keys.size !== size : keys?.v !== undefined))
+    throw new Error('保存的附件格式无效');
+  for (let i = 0; i < (large ? count(size) : 1); i++) {
+    const bytes = await (large ? blob.slice(i*chunk, (i+1)*chunk) : blob).arrayBuffer();
+    signal.throwIfAborted();
+    const plain = await openBytes(large ? keys.parts[i] : keys, bytes,
+      large ? context(from, clientId, size, i) : fileContext(from, clientId));
+    new Uint8Array(plain).fill(0);
+    signal.throwIfAborted();
+  }
 }
 
 function ack(state) {
@@ -61,14 +120,7 @@ export async function uploadParts({ file, from, clientId, state, request, progre
   if (init.busy) throw Object.assign(new Error('等待上一个分块写入'), { code:'UPLOAD_BUSY' });
   for (let i = confirmed; i < count(file.size); i++) {
     signal.throwIfAborted();
-    if (!state.pending) {
-      const bytes = new Uint8Array(await file.slice(i * segment, (i + 1) * segment).arrayBuffer());
-      try {
-        signal.throwIfAborted();
-        if (bytes.length !== Math.min(segment, file.size - i * segment)) throw new Error('无法读取完整分块');
-        state.pending = await sealBytes(bytes, context(from, clientId, file.size, i));
-      } finally { bytes.fill(0); }
-    }
+    if (!state.pending) state.pending = await sealPart(file, from, clientId, i, signal);
     signal.throwIfAborted();
     const next = await request('PUT', path + '?id=' + id + '&offset=' + i * chunk, state.pending.ct);
     const end = Math.min(size, (i + 1) * chunk);
@@ -129,34 +181,62 @@ async function fetchBlock(request, i, expected, signal) {
   }
 }
 
-// Retry only the current transport request. A failed authentication or invalid
-// manifest ends the whole download, with no partial result exposed to the UI.
-export async function downloadParts({ attachment:a, from, clientId, request, signal, progress, wait = pause }) {
+// Only temporary transport failures may offer a retry. Invalid lengths, access
+// errors and authentication failures always discard the entire download.
+async function requestBlock(request, i, expected, signal, wait, canRetry) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fetchBlock(request, i, expected, signal);
+    } catch (e) {
+      signal.throwIfAborted();
+      const transient = e instanceof TypeError || e.name === 'TimeoutError' ||
+        [408, 500, 502, 503, 504].includes(e.status);
+      if (!transient) throw e;
+      if (attempt === 3) {
+        if (canRetry) return null;
+        throw e;
+      }
+      await wait(1000 * 2 ** attempt, signal);
+    }
+  }
+}
+
+export async function downloadParts({ attachment:a, from, clientId, request, signal, progress,
+  wait = pause, waitForRetry, onPauseReady }) {
   if (!validParts(a) || !validId(clientId)) throw new Error('附件分块信息无效');
   const blobs = [];
-  for (let i = 0; i < a.parts.length; i++) {
-    const length = Math.min(segment, a.size - i * segment);
-    let encrypted;
-    for (let attempt = 0; ; attempt++) {
-      try {
-        encrypted = await fetchBlock(request, i, length + 16, signal);
-        break;
-      } catch (e) {
+  // Pausing interrupts network I/O and backoff, never the lifetime signal.
+  const paused = new DOMException('下载已暂停', 'AbortError');
+  while (blobs.length < a.parts.length) {
+    signal.throwIfAborted();
+    const transport = new AbortController();
+    const cancel = () => transport.abort(signal.reason);
+    signal.addEventListener('abort', cancel, { once:true });
+    try {
+      if (waitForRetry) onPauseReady?.(() => transport.abort(paused));
+      while (blobs.length < a.parts.length) {
+        const i = blobs.length;
+        const length = Math.min(segment, a.size - i * segment);
+        const encrypted = await requestBlock(request, i, length + 16, transport.signal, wait, i && waitForRetry);
+        if (!encrypted) break;
         signal.throwIfAborted();
-        const transient = e instanceof TypeError || e.name === 'TimeoutError' ||
-          [408, 500, 502, 503, 504].includes(e.status);
-        if (!transient || attempt === 3) throw e;
-        await wait(1000 * 2 ** attempt, signal);
+        const data = new Uint8Array(await openBytes(a.parts[i], encrypted, context(from, clientId, a.size, i)));
+        try {
+          signal.throwIfAborted();
+          if (data.length !== length) throw new Error('解密长度不匹配');
+          blobs.push(new Blob([data]));
+        } finally { data.fill(0); }
+        progress(i * segment + length, a.size);
+        transport.signal.throwIfAborted();
       }
+    } catch (error) {
+      if (error !== paused) throw error;
+    } finally {
+      signal.removeEventListener('abort', cancel);
     }
     signal.throwIfAborted();
-    const data = new Uint8Array(await openBytes(a.parts[i], encrypted, context(from, clientId, a.size, i)));
-    try {
-      signal.throwIfAborted();
-      if (data.length !== length) throw new Error('解密长度不匹配');
-      blobs.push(new Blob([data]));
-    } finally { data.fill(0); }
-    progress(i * segment + length, a.size);
+    const manual = transport.signal.reason === paused;
+    if (manual || blobs.length < a.parts.length) await waitForRetry(manual);
   }
   signal.throwIfAborted();
   return new Blob(blobs, { type:'application/octet-stream' });
