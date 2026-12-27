@@ -64,6 +64,7 @@ def test_voice(sender, recipient, url):
     recording = local.value.path().read_bytes()
     sender.click('#voice-use')
     expect(sender.locator('#draft-summary')).to_contain_text('语音')
+    expect(sender.locator('#draft-size')).to_be_visible()
     expect(sender.locator('#voice')).to_be_disabled()
     assert recording and not uploads
     sender.click('#send-btn')

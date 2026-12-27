@@ -1,7 +1,12 @@
 import { downloadParts } from './file-parts.js';
 
 const holdMs = 120000;
-export const fileSize = bytes => (bytes / 1048576).toFixed(1) + ' MiB';
+
+export function fileSize(bytes) {
+  if (bytes < 1024) return bytes + ' 字节';
+  if (bytes < 1048576) return (bytes / 1024).toFixed(1) + ' KiB';
+  return (bytes / 1048576).toFixed(1) + ' MiB';
+}
 
 // Limit this tab to one large download or one recently verified blob. Release
 // either on a conversation change, recall, logout or a new download.
