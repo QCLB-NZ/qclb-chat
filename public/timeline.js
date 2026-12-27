@@ -16,6 +16,14 @@ export function initTimeline({ unread, read, searching, locate }) {
   back.onclick = () => {
     if (reply) locate(reply.id);
   };
+  list.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || event.defaultPrevented || event.repeat || event.isComposing ||
+        event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (!reply || back.hidden || searching() || document.querySelector('dialog[open], #emoji-panel:not([hidden])')) return;
+    if (event.target.isContentEditable || event.target.closest('input, textarea, select')) return;
+    event.preventDefault();
+    locate(reply.id);
+  });
   const atEnd = () => list.scrollHeight - list.scrollTop - list.clientHeight <= 2;
   function position() {
     if (!list.clientHeight || atEnd()) return null;
