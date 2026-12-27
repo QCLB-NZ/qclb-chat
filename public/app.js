@@ -21,7 +21,7 @@ import { fileTransfers, fileSize } from './file-transfer.js';
 import { browserNotices } from './notifications.js';
 import { preferenceKey, readPreferences, savePreference, notificationText } from './preferences.js';
 import { draftKey, localDrafts } from './drafts.js';
-import { reactionText, emojis, canReact, makeReaction, applyReaction, counts } from './reactions.js';
+import { reactionText, emojis, canReference, makeReaction, applyReaction, counts } from './reactions.js';
 import { backupEnvelope, readBackup, initBackupCheck } from './backup.js';
 import * as Q from './qcrypto.js';
 
@@ -664,7 +664,10 @@ async function syncState(r, token, gen) {
         job.uploadAbort?.abort(new Error(job.error));
       }
     }
-    if (next && (next.joined?.[S.me] ?? 1) === (previous.joined?.[S.me] ?? 1)) continue;
+    if (next && (next.joined?.[S.me] ?? 1) === (previous.joined?.[S.me] ?? 1)) {
+      if (next.version !== previous.version || next.invalid) checkGroupReferences(name, next);
+      continue;
+    }
     if (S.active === name) closeConv();
     notices.dismiss(name);
     for (const job of S.queue.get(name) || []) abandon(job);
@@ -961,7 +964,7 @@ function renderConvHead() {
     g ? '请先在单聊核对以下成员的新指纹：' + changed.join('、') : '对方公钥已变更，请通过其他渠道核对指纹。';
   for (const id of ['send-text','send-btn','attach','emoji-toggle']) $(id).disabled = disabled;
   if (disabled) { cancelVoice?.(); closeEmoji(); }
-  if (disabled || !canReact(reactionTarget, g)) closeReactions();
+  if (disabled || !canReference(reactionTarget, g)) closeReactions();
   $('voice').disabled = disabled || !!S.drafts.get(name)?.file;
   $('send-text').placeholder = muted ? '已禁言' : alone ? '请添加成员' : disabled ? '核对密钥后才能发送' : '输入消息';
   renderQueue();
@@ -1026,7 +1029,7 @@ function drawPicker() {
     const option = button(emoji, () => {
       closeReactions();
       const name = S.active;
-      if (!name || $('send-btn').disabled || !canReact(m, S.groups.get(name)) || !S.msgs.get(name)?.includes(m)) return;
+      if (!name || $('send-btn').disabled || !canReference(m, S.groups.get(name)) || !S.msgs.get(name)?.includes(m)) return;
       if (S.queue.get(name)?.some(job => job.reaction?.id === m.id)) return toast('此消息已有待发送的回应');
       enqueue(name, { text:reactionText, reaction:makeReaction(m, S.me, emoji) });
     });
@@ -1042,7 +1045,7 @@ function drawPicker() {
 function openReactions(m) {
   if (S.groups.get(S.active)?.muted?.includes(S.me)) return toast('你已被本群禁言');
   if ($('send-btn').disabled) return toast('请先核对会话密钥');
-  if (!canReact(m, S.groups.get(S.active))) return toast('新成员无法查看这条历史消息，不能发送回应');
+  if (!canReference(m, S.groups.get(S.active))) return toast('新成员无法查看这条历史消息，不能发送回应');
   reactionTarget = m;
   drawPicker();
   $('reaction-dialog').showModal();
@@ -1058,6 +1061,18 @@ function drawReactions(row, m) {
     el.append(chip);
   }
   if (row.isConnected) timeline.restore(saved);
+}
+function checkGroupReferences(name, group) {
+  const stale = new Set();
+  for (const item of [S.drafts.get(name), ...(S.queue.get(name) || [])]) {
+    const id = item?.quoteId || item?.reaction?.id;
+    if (id && !canReference(S.msgs.get(name)?.find(m => m.id === id), group)) stale.add(id);
+  }
+  if (stale.size) discardReferences(name, stale);
+}
+function validQuote(name, draft) {
+  const source = S.msgs.get(name)?.find(m => m.id === draft.quoteId);
+  return canReference(source, S.groups.get(name)) && quoteFor(source) === draft.quote;
 }
 function discardReferences(name, removed) {
   if (removed.has(reactionTarget?.id)) closeReactions();
@@ -1222,7 +1237,11 @@ function appendMessage(m, scroll) {
     state.textContent = receipt(m); meta.append(state);
   }
   if (!m.bad) meta.append(messageAction('回复', 'reply', () => {
-    if (S.groups.get(S.active)?.muted?.includes(S.me)) return toast('你已被本群禁言');
+    const group = S.groups.get(S.active);
+    if (group?.muted?.includes(S.me)) return toast('你已被本群禁言');
+    if ($('send-btn').disabled) return toast('请先核对会话密钥');
+    if (!S.msgs.get(S.active)?.includes(m) || !canReference(m, group))
+      return toast('新成员无法查看这条历史消息，不能引用');
     updateDraft({ quote:quoteFor(m), quoteId:m.id });
     $('send-text').focus();
   }));
@@ -1402,8 +1421,7 @@ async function recoverUploads(token) {
       if (job.quote || job.quoteId) {
         // Initial sync has finished, including recalls and retention sweeps
         // that happened while the sender was offline.
-        const source = S.msgs.get(job.name)?.find(m => m.id === job.quoteId);
-        if (!source || source.recalled || source.bad || quoteFor(source) !== job.quote) {
+        if (!validQuote(job.name, job)) {
           cancelUnboundUpload(job.uploadId, token);
           missingQuote = true;
           return false;
@@ -1627,6 +1645,10 @@ function onSend(ev) {
   const draft = S.drafts.get(name) || {};
   const text = $('send-text').value.trimEnd();
   if (!name || $('send-btn').disabled || (!text.trim() && !draft.file)) return;
+  if (draft.quote && !validQuote(name, draft)) {
+    updateDraft({ quote:'', quoteId:null });
+    return toast('原引用已失效，请核对后再发送');
+  }
   if (draft.stamp && draft.stamp !== draftBinding(name) &&
       !confirm('输入草稿后群资料或联系人密钥已变化。确认要发送给当前会话吗？')) return;
   enqueue(name, { ...draft, text });

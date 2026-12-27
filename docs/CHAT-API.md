@@ -108,6 +108,8 @@
 - POST /api/messages 单聊传 to、salt、iv、ct、clientId、keys（双方）。群聊传 group、version、iv、ct、boxes、keys、clientId。附件可附加 file。返回 id、ts。兼容省略 clientId 和 keys 的旧版单聊。
 - clientId 为发送端生成的 UUID。同一发送者在消息保留期间重试应复用原密文及编号。冲突、群版本或公钥过期返回 409，重新同步并核对成员与指纹。非成员发送返回 403。
 
+引用和回应由客户端在加密前检查。群消息的原始 `version` 必须不小于每位当前成员的 `joined` 版本，重新入群以最近一次为准。旧群缺少某位成员的加入版本时，客户端保守地按当前群版本判断。成员变化后重新核对草稿和待发引用，恢复续传任务时也检查。服务器看不到加密的引用文本，无法阻止旧客户端或成员手工复制内容。
+
 ### 成员主动退出
 
 启用服务端在 /api/config 返回 `groupLeave:true`。非群主发送 POST /api/groups/leave，携带 group、下一版 version、keys 及面向全体剩余成员的群密文与 boxes，正文为 `{action:"leave"}`。服务端只从原成员中去掉当前登录者，清除其回执和访问权，并通知原群所有成员。群主直接退出返回 403，版本冲突返回 409。
