@@ -104,6 +104,8 @@ def test_upload_resume(browser, base, data):
             sender.context.set_offline(True)
             try:
                 held.pop().abort('internetdisconnected')
+                expect(status.first).to_have_text('离线 · 联网后重试')
+                assert status.first.evaluate('el => el.scrollWidth <= el.clientWidth')
                 recovery = sender.locator('.pending .failed small').last
                 expect(recovery).to_have_text('可续传 · 已保存')
                 assert recovery.evaluate('el => el.scrollWidth <= el.clientWidth')
