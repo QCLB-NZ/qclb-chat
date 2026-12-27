@@ -28,8 +28,13 @@ def test_upload_resume(browser, base, data):
 
     sender, receiver = register('uploader', 360), register('recipient', 1000)
 
-    def relogin():
-        sender.reload(wait_until='domcontentloaded')
+    def relogin(between=None):
+        if between:
+            sender.goto('about:blank')
+            between()
+            sender.goto(base)
+        else:
+            sender.reload(wait_until='domcontentloaded')
         sender.fill('#f-username', 'uploader')
         sender.fill('#f-password', password)
         sender.click('#auth-submit')
@@ -76,7 +81,7 @@ def test_upload_resume(browser, base, data):
             sender.wait_for_timeout(50)
         assert len(held) == 1
 
-    def interrupt(source, caption):
+    def interrupt(source, caption, between=None):
         nonlocal mode
         mode = 'block'
         history.clear()
@@ -89,7 +94,7 @@ def test_upload_resume(browser, base, data):
         assert offsets == [0, chunk]
         expect(sender.locator('#queue')).to_contain_text('已存续传副本')
         mode = ''
-        relogin()
+        relogin(between)
         held.pop().abort()
 
     def resume(thread, source):
@@ -120,6 +125,30 @@ def test_upload_resume(browser, base, data):
         db = (data / 'db.json').read_text()
         assert caption not in db
         assert sum(m.get('clientId') == history[0]['clientId'] for m in json.loads(db)['messages']) == 1
+        assert not list((data / 'upload-progress').glob('*.json'))
+
+    def deleting(response):
+        return response.request.method == 'DELETE' and '/api/files/upload?' in response.url
+
+    def counts():
+        return sender.evaluate("""async () => {
+          const db = await new Promise(resolve => {
+            const open = indexedDB.open('qclb-uploads-v1');
+            open.onsuccess = () => resolve(open.result);
+          });
+          const tx = db.transaction(['records','ciphertext']);
+          const results = ['records','ciphertext'].map(s => tx.objectStore(s).count());
+          await new Promise(resolve => tx.oncomplete=resolve);
+          db.close();
+          return results.map(r => r.result);
+        }""")
+
+    def confirm_removed():
+        deadline = monotonic() + 10
+        while counts() != [0, 0] and monotonic() < deadline:
+            sender.wait_for_timeout(50)
+        assert counts() == [0, 0]
+        expect(sender.locator('#resume-inbox')).to_be_hidden()
         assert not list((data / 'upload-progress').glob('*.json'))
 
     direct = sender.locator('[data-thread=recipient]')
@@ -155,11 +184,83 @@ def test_upload_resume(browser, base, data):
         interrupt(small, 'discard after restart')
         expect(direct).to_contain_text('附件待确认续传')
         direct.click()
-        with sender.expect_response(lambda r: r.request.method == 'DELETE' and '/api/files/upload?' in r.url) as deletion:
+        with sender.expect_response(deleting) as deletion:
             sender.locator('.paused-upload').get_by_text('放弃', exact=True).click()
         assert deletion.value.ok
         expect(sender.locator('#queue')).to_be_empty()
         assert not list((data / 'upload-progress').glob('*.json'))
+        # A changed roster revokes this queued destination even with an open page.
+        sender.click('#btn-back')
+        group.click()
+        interrupt(small, 'cancel after group leave')
+        expect(group).to_contain_text('附件待确认续传')
+        group.click()
+        receiver.click('#group-edit')
+        receiver.once('dialog', lambda d: d.accept())
+        with sender.expect_response(deleting) as group_cancel:
+            receiver.click('#group-leave')
+        assert group_cancel.value.ok
+        expect(sender.locator('#peer-fp')).to_contain_text('1 位')
+        expect(sender.locator('#queue')).to_be_empty()
+        confirm_removed()
+        assert len(history) == 1 and offsets == [0, chunk]
+
+        # Lose both delivery paths after committing the file message. On reload,
+        # the initial feed must remove the saved request without uploading again.
+        sender.click('#btn-back')
+        direct.click()
+        receiver.click('[data-thread=uploader]')
+        sender.route('**/api/messages?*', lambda route: held.append(route), times=1)
+        sender.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        wait_held()
+        poll = held.pop()
+
+        def lose_result(route):
+            assert route.fetch().ok
+            held.append(route)
+
+        history.clear()
+        sender.route('**/api/messages', lose_result, times=1)
+        sender.set_input_files('#file', small)
+        sender.fill('#send-text', 'commit before refresh')
+        sender.click('#send-btn')
+        wait_held()
+        expect(sender.locator('#queue')).to_contain_text('已存续传副本')
+        expect(receiver.locator('.bubble').filter(has_text='commit before refresh')).to_have_count(1)
+        assert counts() == [1, 1]
+        relogin()
+        poll.abort()
+        held.pop().abort()
+        confirm_removed()
+        direct.click()
+        expect(sender.locator('.bubble').filter(has_text='commit before refresh')).to_have_count(1)
+        assert len(history) == 1
+        assert sum(m.get('clientId') == history[0]['clientId']
+                   for m in json.loads((data / 'db.json').read_text())['messages']) == 1
+
+        # Replace the other account's test identity while no sender is running.
+        def replace_recipient_key():
+            replacement = browser.new_page()
+            replacement.on('pageerror', lambda err: errors.append(err.name))
+            replacement.goto(base)
+            replacement.fill('#f-username', 'recipient')
+            replacement.fill('#f-password', password)
+            replacement.click('#auth-submit')
+            replacement.click('#recovery-summary')
+            replacement.fill('#recovery-name', 'recipient')
+            replacement.click('#recovery-submit')
+            expect(replacement.locator('#connection')).to_contain_text('已连接')
+            expect(receiver.locator('#auth-view')).to_be_visible()
+            replacement.close()
+
+        with sender.expect_response(deleting, timeout=30000) as key_cancel:
+            interrupt(small, 'cancel on key change', replace_recipient_key)
+        assert key_cancel.value.ok
+        confirm_removed()
+        direct.click()
+        expect(sender.locator('#key-warn')).to_contain_text('公钥已变更')
+        expect(sender.locator('#queue')).to_be_empty()
+        assert len(history) == 1 and offsets == [0, chunk]
         sender.click('#btn-back')
         settings()
         sender.once('dialog', lambda d: d.accept())
@@ -172,4 +273,4 @@ def test_upload_resume(browser, base, data):
         assert not errors, errors
     sender.close()
     receiver.close()
-    print('Mobile reload, confirmed-only direct and group resume, exact bytes and discard OK', flush=True)
+    print('Mobile reload, direct and group resume, discard, roster and key changes, lost final ACK OK', flush=True)
