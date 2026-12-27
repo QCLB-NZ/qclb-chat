@@ -112,7 +112,9 @@ def run(browser, base, data, source):
             route.continue_()
 
     b.route('**/api/files?message=*', receive)
-    button = b.locator('.file-transfer button')
+    button = b.locator('.file-transfer button').last
+    pause = b.get_by_role('button', name='暂停下载', exact=True)
+    resume = b.get_by_role('button', name='继续下载', exact=True)
 
     def pause_second():
         requests.clear()
@@ -128,6 +130,19 @@ def run(browser, base, data, source):
     expect(button).to_have_text('下载文件')
     assert requests == [0, 1]
     pause_second()
+    pause.click()
+    expect(resume).to_be_visible()
+    held.pop().abort()
+    b.evaluate("window.dispatchEvent(new Event('online'))")
+    expect(b.locator('.file-transfer')).to_contain_text('已暂停')
+    expect(b.locator('.file-transfer progress')).to_have_js_property('value', chunk-16)
+    assert requests == [0, 1] and not saved
+    with b.expect_request('**/api/files?message=*&part=1'):
+        resume.click()
+    expect(pause).to_be_visible()
+    assert requests == [0, 1, 1]
+    pause.click()
+    expect(resume).to_be_visible()
     b.click('#btn-back')
     expect(b.locator('.file-transfer')).to_have_count(0)
     held.pop().abort()
@@ -139,7 +154,6 @@ def run(browser, base, data, source):
     expect(b.locator('.file-transfer')).to_contain_text('分块校验失败')
     assert requests == [0, 1] and not saved
     mode = 'interrupted'
-    resume = b.get_by_role('button', name='继续下载', exact=True)
     for cancel in (True, False):
         requests.clear()
         button.click()

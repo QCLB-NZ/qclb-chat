@@ -240,3 +240,41 @@ test('cancelling while waiting for a manual retry discards the prefix', async ()
     } }), { name:'AbortError' });
   assert.deepEqual(seen, [0, 1, 1, 1, 1]);
 });
+
+test('manual pause interrupts a request and backoff without losing verified blocks', async () => {
+  const { options, data } = setup();
+  const attachment = await uploadParts(options);
+  const seen = [], done = [];
+  let pauseDownload, pauses = 0;
+  const download = downloadParts({ ...sender, attachment, signal:options.signal,
+    onPauseReady:pause => { pauseDownload = pause; },
+    waitForRetry:async manual => {
+      assert.equal(manual, true);
+      pauses++;
+      assert.ok(pauses <= 3);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(done.length, pauses === 3 ? data.length : 1);
+    },
+    progress:n => {
+      done.push(n);
+      if (n === size) pauseDownload();
+    },
+    wait:async (ms, signal) => {
+      assert.equal(ms, 1000);
+      pauseDownload();
+      signal.throwIfAborted();
+    },
+    request:async (i, signal) => {
+      seen.push(i);
+      if (i === 1 && pauses === 0) {
+        pauseDownload();
+        signal.throwIfAborted();
+      }
+      if (i === 1 && pauses === 1) throw new TypeError('offline');
+      return response(data[i]);
+    } });
+  const blob = await download;
+  assert.equal(pauses, 3);
+  assert.deepEqual(seen, [0, 1, 1, ...data.slice(1).map((_, i) => i + 1)]);
+  assert.ok(Buffer.from(await blob.arrayBuffer()).equals(bytes));
+});
