@@ -35,6 +35,26 @@ def run(browser, base, data, source):
     a.click('[data-thread=second]')
     b.click('[data-thread=first]')
     b.on('download', lambda d: saved.append(d.suggested_filename))
+    # Exhaust timed retries without disrupting the sync connection.
+    attempts = []
+    def disconnect(route):
+        attempts.append(route.request.post_data_buffer)
+        route.abort('connectionfailed')
+
+    b.route('**/api/files', disconnect)
+    b.set_input_files('#file', {'name':'retry.bin', 'mimeType':'application/octet-stream', 'buffer':b'test'})
+    b.click('#send-btn')
+    status = b.locator('#queue .failed small').first
+    for attempt in range(1, 4):
+        expect(status).to_have_text(f'等待自动重试 {attempt}/3')
+        assert status.evaluate('el => el.scrollWidth <= el.clientWidth')
+    expect(status).to_have_text('发送中断，请手动重试')
+    assert len(attempts) == 4
+    b.locator('#queue').get_by_role('button', name='重试', exact=True).click()
+    expect(status).to_have_text('等待自动重试 1/3')
+    assert len(attempts) == 5 and len(set(attempts)) == 1
+    b.locator('#queue').get_by_text('放弃', exact=True).click()
+    b.unroute('**/api/files', disconnect)
     chunk = 524288
     contents = b'private large contents!' + bytes(range(256)) * 32771
     source.write_bytes(contents)
@@ -68,6 +88,7 @@ def run(browser, base, data, source):
     a.set_input_files('#file', source)
     expect(a.locator('#draft-summary')).to_contain_text('8.0 MiB')
     a.click('#send-btn')
+    expect(a.locator('#queue')).to_contain_text('等待自动重试 1/3')
     deadline = monotonic() + 18
     while not delayed and monotonic() < deadline:
         a.wait_for_timeout(50)

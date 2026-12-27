@@ -788,6 +788,7 @@ async function receive(m, initial, token, gen) {
   if (!mine && !initial && !item.reaction && !item.bad) notifyIncoming(name, item.id);
 }
 
+const retryLimit = 3;
 // An online event does not mean that recipients, recalls and delivery ACKs are
 // up to date. Keep this barrier across poll restarts until the last short page.
 function deferRetries() {
@@ -795,6 +796,7 @@ function deferRetries() {
   for (const queue of S.queue.values()) {
     for (const job of queue) clearTimeout(job.retryTimer);
   }
+  if (S.queue.get(S.active)?.some(job => job.file && job.retryOnline)) renderQueue();
 }
 function resumeRetries() {
   if (!S.syncBeforeRetry || !navigator.onLine) return;
@@ -1738,6 +1740,12 @@ const transferMeters = new WeakMap();
 const savedStatus = job => job.saved ? ' · 已存续传副本' : '';
 const resumeScope = job => job.saved ? '已保存' : '仅本页';
 const uploadStatus = job => '上传 ' + job.percent + '%' + savedStatus(job);
+function fileError(job) {
+  if (!job.retryOnline) return job.error;
+  if (!navigator.onLine) return '离线 · 联网后重试';
+  if (S.syncBeforeRetry) return '同步后自动重试';
+  return '等待自动重试 ' + job.retries + '/' + retryLimit;
+}
 function renderQueue() {
   const el = $('queue');
   el.replaceChildren();
@@ -1767,7 +1775,7 @@ function renderQueue() {
     }
     const stage = job.uploadAbort ? (job.percent == null ? '正在加密' : uploadStatus(job)) : '发送中' + savedStatus(job);
     const interrupted = job.error && canPause(job);
-    const status = job.file && fileInfo(info, job, job.error ? job.error + (interrupted ? '' : savedStatus(job)) : stage);
+    const status = job.file && fileInfo(info, job, job.error ? fileError(job) + (interrupted ? '' : savedStatus(job)) : stage);
     if (interrupted) {
       const recovery = document.createElement('small');
       recovery.textContent = '可续传 · ' + resumeScope(job);
@@ -1955,12 +1963,12 @@ async function transmit(job, refreshUpload = true) {
     const transient = chunkRetry || e instanceof TypeError || e.name === 'TimeoutError' ||
       [408, 500, 502, 503, 504].includes(e.status);
     job.retries ??= 0;
-    job.retryOnline = e.code === 'WAIT_SYNC' || (transient && job.retries < 3);
+    job.retryOnline = e.code === 'WAIT_SYNC' || (transient && job.retries < retryLimit);
     if (job.retryOnline && !S.syncBeforeRetry && navigator.onLine && S.queue.get(name)?.includes(job)) {
       const delay = 1000 * 2 ** job.retries++;
       job.retryTimer = setTimeout(() => transmit(job), delay);
     }
-    job.error = e.message || '发送失败';
+    job.error = job.file && transient ? '发送中断，请手动重试' : e.message || '发送失败';
     if (current(token) && (e.code === 'GROUP_MUTED' || (e.status === 409 && !chunkRetry))) pollLoop();
   } finally {
     job.busy = false;
