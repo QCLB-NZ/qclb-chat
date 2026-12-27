@@ -124,6 +124,28 @@ def run(browser, base, data, source):
         expect(b.locator('.file-transfer progress')).to_have_js_property('value', chunk-16)
         assert b.evaluate('document.body.scrollWidth <= innerWidth && document.querySelector("#messages").scrollWidth <= document.querySelector("#messages").clientWidth')
 
+    def after_sleep(action):
+        # Simulate a suspended mobile page. Its wall clock advanced, while
+        # scheduled timer callbacks have not yet had a chance to run.
+        b.evaluate("""action => {
+          const saved = Date.now;
+          Date.now = () => saved() + 120001;
+          try {
+            if (action === 'foreground') document.dispatchEvent(new Event('visibilitychange'));
+            else document.querySelector('.file-transfer button').click();
+          } finally { Date.now = saved; }
+        }""", action)
+        expect(button).to_have_text('下载文件')
+        expect(b.locator('.file-transfer progress')).not_to_be_visible()
+
+    for action in ('foreground', 'continue'):
+        pause_second()
+        pause.click()
+        expect(resume).to_be_visible()
+        held.pop().abort()
+        after_sleep(action)
+        assert requests == [0, 1] and not saved
+
     pause_second()
     button.click()
     held.pop().abort()
@@ -170,6 +192,8 @@ def run(browser, base, data, source):
     assert requests == [0, 1, 2, 2, 2, 2, 2, 3, *range(3, 17)]
     assert download.value.path().read_bytes() == contents and saved == [source.name]
     expect(button).to_have_text('重新保存')
+    after_sleep('save')
+    assert saved == [source.name]
     # Return to the conversation to discard the verified Blob, then recall
     # while a second transfer is waiting for another block.
     b.click('#btn-back')
