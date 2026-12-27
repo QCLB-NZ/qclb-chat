@@ -7,6 +7,11 @@ on:
       - 'android/build.gradle'
       - '.github/workflows/android-smoke.yml'
       - 'public/android-*.js'
+      - 'public/app.js'
+      - 'public/index.html'
+      - 'public/qcrypto.js'
+      - 'public/upload*.js'
+      - 'public/file-*.js'
   workflow_dispatch:
 
 permissions:

@@ -6,6 +6,7 @@
   const from = 'bob', to = 'androidtest', clientId = crypto.randomUUID(), id = crypto.randomUUID();
   const peer = await Q.generateIdentity();
   const base = await Q.derivePairBase(peer.privateKey, window.fixturePublicKey);
+  window.fixtureReadReply = message => Q.decryptMessage(base, { ...message, from:to });
   const bytes = new Uint8Array(8 * 1024 * 1024 + 123);
   for (let i = 0; i < bytes.length; i++) bytes[i] = i % 251;
   const file = new File([bytes], 'verified.bin', { type:'application/octet-stream' });
