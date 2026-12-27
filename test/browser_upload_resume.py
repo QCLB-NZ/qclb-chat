@@ -152,16 +152,32 @@ def test_upload_resume(browser, base, data):
         assert not list((data / 'upload-progress').glob('*.json'))
 
     direct = sender.locator('[data-thread=recipient]')
+
+    def quote_from_recipient(text):
+        receiver.fill('#send-text', text)
+        receiver.click('#send-btn')
+        expect(receiver.locator('#queue')).to_be_empty()
+        expect(sender.locator('.bubble').last).to_have_text(text)
+        sender.locator('.meta').last.get_by_text('回复').click()
+        expect(sender.locator('#draft-summary')).to_contain_text(text)
+
+    def recall_last():
+        receiver.once('dialog', lambda d: d.accept())
+        receiver.locator('[data-recall]').last.click()
+        expect(receiver.locator('.recalled').last).to_contain_text('我撤回')
+
     with tempfile.TemporaryDirectory() as files:
         small = Path(files) / 'private-resume.bin'
         contents = b'private bytes!' + bytes(range(256)) * 6000
         small.write_bytes(contents)
         direct.click()
+        quote_from_recipient('keep this quote')
         interrupt(small, 'direct checkpoint message')
         small.unlink()
         resume(direct, small)
         check_download(receiver.get_by_text('下载 · private-resume.bin', exact=True), contents,
                        'direct checkpoint message')
+        expect(receiver.locator('blockquote')).to_contain_text('keep this quote')
         sender.click('#btn-back')
         sender.click('#create-group')
         sender.fill('#group-title', 'Resume group')
@@ -238,6 +254,43 @@ def test_upload_resume(browser, base, data):
         assert sum(m.get('clientId') == history[0]['clientId']
                    for m in json.loads((data / 'db.json').read_text())['messages']) == 1
 
+        # A recall can race the upload, arrive while waiting for confirmation,
+        # or happen entirely while the sending page is closed.
+        quote_from_recipient('remove during upload')
+        mode = 'block'
+        offsets.clear()
+        history.clear()
+        sender.set_input_files('#file', small)
+        sender.fill('#send-text', 'unsent caption')
+        sender.click('#send-btn')
+        wait_held()
+        with sender.expect_response(deleting) as live_cancel:
+            recall_last()
+        held.pop().abort()
+        assert live_cancel.value.ok
+        confirm_removed()
+        expect(sender.locator('#queue')).to_be_empty()
+        expect(sender.locator('#send-text')).to_have_value('unsent caption')
+        expect(sender.locator('#draft-summary')).to_have_text(small.name)
+        sender.click('#clear-draft')
+        sender.fill('#send-text', '')
+
+        for offline in (False, True):
+            text = 'remove offline' if offline else 'remove after reload'
+            quote_from_recipient(text)
+            with sender.expect_response(deleting) as dropped:
+                interrupt(small, 'never forward this', recall_last if offline else None)
+                if not offline:
+                    expect(direct).to_contain_text('附件待确认续传')
+                    recall_last()
+            assert dropped.value.ok
+            confirm_removed()
+            direct.click()
+            expect(sender.locator('#queue')).to_be_empty()
+            expect(sender.locator('#messages')).not_to_contain_text(text)
+            assert len(history) == 1 and offsets == [0, chunk]
+        expect(receiver.locator('#messages')).not_to_contain_text('never forward this')
+
         # Replace the other account's test identity while no sender is running.
         def replace_recipient_key():
             replacement = browser.new_page()
@@ -273,4 +326,4 @@ def test_upload_resume(browser, base, data):
         assert not errors, errors
     sender.close()
     receiver.close()
-    print('Mobile reload, direct and group resume, discard, roster and key changes, lost final ACK OK', flush=True)
+    print('Mobile reload, direct and group resume, discard, quote recalls, roster and key changes, lost final ACK OK', flush=True)

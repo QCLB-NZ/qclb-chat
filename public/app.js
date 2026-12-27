@@ -566,6 +566,7 @@ const isGroup = name => name?.startsWith('g:');
 const title = name => S.groups.get(name)?.title || name;
 const peers = name => isGroup(name) ? S.groups.get(name).members : [S.me, name];
 const label = m => m.text || m.attachment?.name || '附件';
+const quoteFor = m => m.from + '：' + label(m).slice(0, 160);
 const current = token => token && S.token === token;
 function check(token) {
   if (!current(token)) throw new Error('会话已结束');
@@ -1039,6 +1040,16 @@ function discardReferences(name, removed) {
   if (removed.has(reactionTarget?.id)) closeReactions();
   for (const job of S.queue.get(name) || []) {
     if (removed.has(job.reaction?.id)) clearPending(name, job.id);
+    if (!removed.has(job.quoteId)) continue;
+    // An existing envelope might already have reached the server. Do not
+    // silently change the quoted text and retry under the same clientId.
+    abandon(job);
+    if (!job.body && !job.paused && !S.drafts.has(name) && (!job.file || job.file instanceof Blob)) {
+      S.drafts.set(name, { stamp:job.stamp, text:job.text, file:job.file });
+      if (S.active === name) renderDraft();
+      renderContacts();
+    }
+    toast('原引用已失效，已取消相关待发任务，请核对后再发送');
   }
   const draft = S.drafts.get(name);
   if (!removed.has(draft?.quoteId)) return;
@@ -1189,7 +1200,7 @@ function appendMessage(m, scroll) {
   }
   if (!m.bad) meta.append(messageAction('回复', 'reply', () => {
     if (S.groups.get(S.active)?.muted?.includes(S.me)) return toast('你已被本群禁言');
-    updateDraft({ quote: m.from + '：' + label(m).slice(0,160), quoteId:m.id });
+    updateDraft({ quote:quoteFor(m), quoteId:m.id });
     $('send-text').focus();
   }));
   if (!m.bad) meta.append(messageAction('回应', 'react', () => openReactions(m)));
@@ -1355,7 +1366,7 @@ function attachmentFor(job) {
 }
 async function recoverUploads(token) {
   const store = uploadStore;
-  let invalid = 0;
+  let invalid = 0, missingQuote = false;
   try {
     await store.restore(job => {
       if (!current(token) || store !== uploadStore) return false;
@@ -1364,6 +1375,16 @@ async function recoverUploads(token) {
         cancelUnboundUpload(job.uploadId, token);
         invalid++;
         return false;
+      }
+      if (job.quote || job.quoteId) {
+        // Initial sync has finished, including recalls and retention sweeps
+        // that happened while the sender was offline.
+        const source = S.msgs.get(job.name)?.find(m => m.id === job.quoteId);
+        if (!source || source.recalled || source.bad || quoteFor(source) !== job.quote) {
+          cancelUnboundUpload(job.uploadId, token);
+          missingQuote = true;
+          return false;
+        }
       }
       const queue = S.queue.get(job.name) || [];
       if (job.body) job.attachment = attachmentFor(job);
@@ -1376,6 +1397,7 @@ async function recoverUploads(token) {
     });
     if (!current(token) || store !== uploadStore) return;
     if (invalid) toast('收件人密钥或群资料已变化，相关续传任务已移除');
+    else if (missingQuote) toast('原引用已失效，相关续传任务已移除');
   } catch { if (current(token)) toast('本机续传记录暂时无法读取'); }
 }
 

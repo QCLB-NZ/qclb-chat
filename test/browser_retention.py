@@ -79,6 +79,25 @@ def run(browser, base, data, tick):
     expect(images).to_have_count(2)
     expect(images.last).to_have_js_property('naturalWidth', 1)
     new_url = images.last.get_attribute('src')
+    tick('sweep', half_day)
+    assert len(json.loads((data / 'db.json').read_text())['messages']) == 4
+    # The first quote is already in a transfer. A newer draft independently
+    # quotes the same message and must not be overwritten when it expires.
+    held = []
+
+    def hold_part(route):
+        if route.request.method == 'PUT':
+            held.append(route)
+        else:
+            route.continue_()
+
+    b.route('**/api/files/upload*', hold_part)
+    b.locator('.meta').first.get_by_text('回复').click()
+    b.set_input_files('#file', {'name':'pending.bin', 'mimeType':'application/octet-stream', 'buffer':bytes(530000)})
+    b.fill('#send-text', 'do not restore this older caption')
+    with b.expect_request(lambda req: req.method == 'PUT' and '/api/files/upload?' in req.url):
+        b.click('#send-btn')
+    expect(b.locator('.pending progress')).to_be_visible()
     b.locator('.meta').first.get_by_text('回复').click()
     b.fill('#send-text', 'keep this draft')
     expect(b.locator('#draft-summary')).to_contain_text('expired direct')
@@ -90,9 +109,12 @@ def run(browser, base, data, tick):
     key = 'qclb.cache.v1.bob'
     b.wait_for_function('k => !!localStorage.getItem(k)', arg=key)
     old_cache = b.evaluate('key => localStorage.getItem(key)', key)
-    tick('sweep', half_day)
-    assert len(json.loads((data / 'db.json').read_text())['messages']) == 4
-    tick('sweep', 1)
+    with b.expect_response(lambda r: r.request.method == 'DELETE' and '/api/files/upload?' in r.url) as cancel:
+        tick('sweep', 1)
+    assert cancel.value.ok
+    held.pop().abort()
+    expect(b.locator('#queue')).to_be_empty()
+    assert not list((data / 'upload-progress').glob('*.json'))
     expect(a.locator('#reaction-dialog')).to_be_hidden()
     expect(a.locator('#messages')).not_to_contain_text('expired')
     expect(group).not_to_contain_text('expired group')
