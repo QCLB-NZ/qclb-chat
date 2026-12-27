@@ -107,6 +107,16 @@ function revealPassword(show) {
   toggle.title = show ? '隐藏口令' : '显示口令';
   toggle.setAttribute('aria-label', toggle.title);
 }
+function renderInviteField() {
+  // A slow or failed config request must not lock users out of invite-only sites.
+  const required = S.config.inviteRequired;
+  const visible = S.mode === 'register' && required !== false;
+  const field = $('f-invite');
+  field.closest('.invite-row').classList.toggle('hidden', !visible);
+  field.required = visible && required === true;
+  field.placeholder = field.required ? '请输入邀请码' : '站点要求时填写';
+  if (required === false) field.value = '';
+}
 function setMode(mode) {
   revealPassword(false);
   $('tab-login').setAttribute('aria-pressed', String(mode === 'login'));
@@ -122,7 +132,7 @@ function setMode(mode) {
   $('tab-login').classList.toggle('active', mode === 'login');
   $('tab-register').classList.toggle('active', mode === 'register');
   document.querySelectorAll('.reg-only').forEach((el) => el.classList.toggle('hidden', mode !== 'register'));
-  if (mode === 'register' && !S.config.inviteRequired) document.querySelector('.invite-row').classList.add('hidden');
+  renderInviteField();
   $('f-password').autocomplete = mode === 'register' ? 'new-password' : 'current-password';
   $('auth-submit').textContent = mode === 'register' ? '生成密钥并注册' : '登录';
   authMsg('');
@@ -2422,7 +2432,7 @@ async function init() {
     S.config = config;
     $('attach').title = '加密附件，最大 ' + maxFileSize() / 1048576 + ' MiB';
     if (S.token && S.me && config.experimentalMls) pollLoop();
-    if (S.mode === 'register') document.querySelector('.invite-row').classList.toggle('hidden', !config.inviteRequired);
+    renderInviteField();
   }).catch(() => {});
   if (!androidShell && 'serviceWorker' in navigator) {
     try {

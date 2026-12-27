@@ -182,6 +182,29 @@ def check_shell(page):
     assert set(urls) == expected, 'incomplete shell or non-static response in cache'
 
 
+def test_invite_fallback(browser, url):
+    # Missing config does not imply that the site allows open registration.
+    page = browser.new_page(viewport={'width':360, 'height':740}, service_workers='block')
+    page.route('**/api/config', lambda route: route.abort())
+    page.route('**/api/register', lambda route: route.fulfill(status=403, json={'error':'test rejected'}))
+    page.goto(url)
+    page.click('#tab-register')
+    field = page.locator('#f-invite')
+    expect(field).to_be_visible()
+    assert not field.evaluate('el => el.required')
+    page.fill('#f-username', 'offline.config')
+    page.fill('#f-password', password)
+    page.fill('#f-password2', password)
+    for value in ('', 'test-only'):
+        field.fill(value)
+        with page.expect_request('**/api/register', timeout=10000) as sent:
+            page.click('#auth-submit')
+        assert sent.value.post_data_json['invite'] == value
+        expect(page.locator('#auth-msg')).to_contain_text('test rejected')
+        expect(page.locator('#auth-submit')).to_be_enabled()
+    page.close()
+
+
 def run(browser, url, data):
     errors = []
 
@@ -195,6 +218,7 @@ def run(browser, url, data):
     expect(entry.locator('#f-password')).to_have_attribute('type', 'password')
     expect(entry.locator('#tab-register')).to_have_attribute('aria-pressed', 'true')
     expect(entry.locator('#f-password2')).to_be_enabled()
+    expect(entry.locator('#f-invite')).to_be_hidden()
     assert entry.evaluate('document.body.scrollWidth <= innerWidth')
     entry.fill('#f-password2', 'short')
     entry.click('#tab-login')
@@ -225,6 +249,7 @@ def run(browser, url, data):
         entry.click('#import-backup')
     assert picker.value.element.get_attribute('id') == 'f-import'
     entry.close()
+    test_invite_fallback(browser, url)
 
     def register(name, width):
         context = browser.new_context(viewport={'width': width, 'height': 760}, service_workers='allow')
