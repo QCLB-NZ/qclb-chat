@@ -898,7 +898,7 @@ const searching = () => messageSearch.open();
 const timeline = initTimeline({ unread:() => unread(S.active), read:markRead, searching,
   locate:id => messageSearch.close({ id }) });
 const messageSearch = initMessageSearch({
-  timeline, messages:() => S.msgs.get(S.active) || [], active:() => !!S.active, read:markRead,
+  timeline, group:() => isGroup(S.active), messages:() => S.msgs.get(S.active) || [], active:() => !!S.active, read:markRead,
 });
 function markRead() {
   const name = S.active;

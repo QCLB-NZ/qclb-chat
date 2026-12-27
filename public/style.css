@@ -372,9 +372,10 @@ dialog h2 { margin-top:0; font-size:19px; }
 #message-search button { width:34px; height:36px; border:0; padding:6px; color:#235fae; }
 #message-search #search-files { width:auto; flex:none; padding:0 9px; background:#eff4fa; border-radius:10px; }
 #message-search #search-files[aria-pressed=true] { background:var(--accent); color:white; }
-@media (max-width:440px) {
+#search-sender { width:112px; min-width:0; height:36px; padding:0 6px; font:inherit; color:#235fae; background:#eff4fa; border:0; border-radius:10px; }
+@media (max-width:540px), (min-width:701px) and (max-width:880px) {
   #message-search:not([hidden]) { flex-wrap:wrap; }
-  #message-search input { flex-basis:100%; }
+  #message-search input { flex-basis:calc(100% - 115px); }
   #search-count { margin-right:auto; }
 }
 #message-search svg { width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; vertical-align:middle; }
