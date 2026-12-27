@@ -1505,6 +1505,23 @@ function addAttachment(b, m) {
   b.append(btn);
 }
 
+function attachFile(file) {
+  const limit = maxFileSize();
+  if (file.size > limit) return toast('附件最大 ' + limit / 1048576 + ' MiB');
+  updateDraft({ file });
+}
+
+function pasteImage(event) {
+  if (!S.active || $('attach').disabled || event.defaultPrevented) return;
+  const data = event.clipboardData;
+  if (!data || data.types.includes('text/plain') || data.files.length !== 1) return;
+  const file = data.files[0];
+  if (!file.size || !/^image\/(png|jpeg|webp)$/.test(file.type)) return;
+  event.preventDefault();
+  if (S.drafts.get(S.active)?.file) return toast('已有附件，请先移除再粘贴');
+  attachFile(file);
+}
+
 function updateDraft(patch) {
   if (!S.active) return;
   const hadDraft = S.drafts.has(S.active);
@@ -2312,11 +2329,9 @@ async function init() {
   $('attach').onclick = () => $('file').click();
   $('file').onchange = () => {
     const file = $('file').files[0]; $('file').value = '';
-    if (!file) return;
-    const limit = maxFileSize();
-    if (file.size > limit) return toast('附件最大 ' + limit / 1048576 + ' MiB');
-    updateDraft({ file });
+    if (file) attachFile(file);
   };
+  $('send-text').onpaste = pasteImage;
   $('clear-draft').onclick = () => updateDraft({ file:null, quote:'', quoteId:null });
   window.addEventListener('online', () => {
     if (!S.me) return;

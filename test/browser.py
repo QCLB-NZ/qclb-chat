@@ -21,6 +21,54 @@ password = 'example-test-only'
 png = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
 
 
+def paste_image(page, mime='image/png', count=1, text='', oversized=False, target='#send-text'):
+    # Synthetic paste events leave the system clipboard untouched.
+    return page.locator(target).evaluate('''(el, {mime, count, text, oversized, png}) => {
+        const data = new DataTransfer();
+        if (text) data.setData('text/plain', text);
+        const bytes = oversized ? new Uint8Array(8 * 1048576 + 1) :
+            Uint8Array.from(atob(png), c => c.charCodeAt(0));
+        for (let i = 0; i < count; i++)
+            data.items.add(new File([bytes], (i ? 'second' : 'secret-photo') + '.' + mime.split('/')[1], {type:mime}));
+        return !el.dispatchEvent(new ClipboardEvent('paste', {
+            clipboardData:data, bubbles:true, cancelable:true
+        }));
+    }''', dict(mime=mime, count=count, text=text, oversized=oversized,
+               png=base64.b64encode(png).decode()))
+
+
+def test_image_draft(page):
+    uploads = []
+
+    def watch_uploads(request):
+        if request.method == 'POST' and '/api/files' in request.url:
+            uploads.append(request.url)
+
+    page.on('request', watch_uploads)
+    summary = page.locator('#draft-summary')
+    quote = summary.inner_text()
+    assert 'private text' in quote
+    assert not paste_image(page, target='body')
+    assert not paste_image(page, text='ordinary text')
+    assert not paste_image(page, count=2)
+    assert not paste_image(page, mime='image/svg+xml')
+    assert paste_image(page, oversized=True)
+    expect(page.locator('#toast')).to_contain_text('附件最大')
+    expect(summary).to_have_text(quote)
+    for mime in ['image/jpeg', 'image/webp']:
+        assert paste_image(page, mime=mime)
+        expect(summary).to_have_text(quote + ' · secret-photo.' + mime.split('/')[1])
+        assert paste_image(page)
+        expect(page.locator('#toast')).to_contain_text('已有附件')
+        expect(summary).to_have_text(quote + ' · secret-photo.' + mime.split('/')[1])
+        expect(page.locator('#send-text')).to_have_value('unsent draft')
+        page.click('#clear-draft')
+        page.locator('.meta').last.get_by_text('回复').click()
+    page.remove_listener('request', watch_uploads)
+    assert not uploads
+    print('image paste, text fallback, limits and quote preservation OK', flush=True)
+
+
 def contact(page, name):
     page.locator('#contacts li').filter(has_text=re.compile(r'^(?:群 · )?' + re.escape(name))).first.click()
 
@@ -241,6 +289,7 @@ def run(browser, url, data):
     expect(b.locator('.reactions button')).to_have_count(0)
     print('encrypted reactions, replacement, removal and draft preservation OK', flush=True)
     b.locator('.meta').last.get_by_text('回复').click()
+    test_image_draft(b)
     with b.expect_request(lambda r: r.method == 'POST' and r.url == url + '/api/messages') as quoted:
         send(b, 'reply 🙂')
     assert all(word not in quoted.value.post_data for word in ['replyTo', 'private text', 'quote'])
@@ -468,7 +517,8 @@ def run(browser, url, data):
     expect(a.locator('#toast')).to_contain_text('新成员无法查看')
     expect(a.locator('#reaction-dialog')).not_to_be_visible()
     a.context.set_offline(True)
-    a.set_input_files('#file', {'name':'secret-photo.png','mimeType':'image/png','buffer':png})
+    assert paste_image(a)
+    expect(a.locator('#draft-summary')).to_have_text('secret-photo.png')
     a.fill('#send-text', 'new group message')
     a.click('#send-btn')
     expect(a.locator('.failed')).to_be_visible()
@@ -590,7 +640,7 @@ def run(browser, url, data):
     c.click('#search-close')
     print('group recall and audio disposal OK', flush=True)
     test_upload(b, c)
-    test_moderation(a, b, c)
+    test_moderation(a, b, c, paste_image)
     a.click('#group-edit')
     a.set_viewport_size({'width':320, 'height':600})
     a.click('#selected-only')
