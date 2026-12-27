@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 from urllib.parse import parse_qs, urlparse
 from playwright.sync_api import expect, sync_playwright
+from browser_upload_store import test_upload_store
 
 root = Path(__file__).resolve().parents[1]
 
@@ -147,6 +148,7 @@ def main():
             binary = os.getenv('QCLB_TEST_CHROMIUM') or (None if os.getenv('CI') else shutil.which('chromium'))
             browser = pw.chromium.launch(executable_path=binary, channel=None if binary else 'chromium')
             try:
+                test_upload_store(browser, match[1].decode())
                 with tempfile.TemporaryDirectory() as files:
                     run(browser, match[1].decode(), Path(data), Path(files) / '大文件测试-private-name.bin')
             finally:
