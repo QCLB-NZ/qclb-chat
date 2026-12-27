@@ -859,6 +859,32 @@ def run(browser, url, data):
     expect(a.locator('#draft')).to_be_hidden()
     a.fill('#send-text', '')
     assert a.evaluate("JSON.parse(localStorage['qclb.drafts.v1.alice']).rows.length") == 0
+    # Another tab can disable and re-enable saving while this dialog stays open.
+    a.fill('#send-text', 'keep this text in memory')
+    expect(a.locator('#draft-state')).to_contain_text('已加密保存')
+    a.click('#account-open')
+    a.click('#storage-open')
+    other = a.context.new_page()
+    other.goto(url)
+    other.evaluate("""() => {
+        localStorage.setItem('qclb.drafts.v1.carol', '{"epoch":"test","rows":[]}');
+        localStorage.removeItem('qclb.drafts.v1.carol');
+    }""")
+    expect(a.locator('#draft-state')).to_contain_text('已加密保存')
+    other.evaluate("localStorage.removeItem('qclb.drafts.v1.alice')")
+    expect(a.locator('#draft-toggle')).to_have_text('开启草稿')
+    expect(a.locator('#draft-state')).to_be_empty()
+    expect(a.locator('#send-text')).to_have_value('keep this text in memory')
+    other.evaluate("""localStorage.setItem('qclb.drafts.v1.alice', '{"epoch":"new","rows":[]}')""")
+    expect(a.locator('#draft-toggle')).to_have_text('清除并停用草稿')
+    other.close()
+    a.click('#storage-close')
+    contact(a, 'Secret team')
+    contact(a, 'carol')
+    expect(a.locator('#send-text')).to_have_value('keep this text in memory')
+    expect(a.locator('#draft-state')).to_be_empty()
+    assert a.evaluate("JSON.parse(localStorage['qclb.drafts.v1.alice']).rows.length") == 0
+    a.fill('#send-text', '')
     a.click('#account-open')
     a.click('#storage-open')
     a.once('dialog', lambda dialog: dialog.accept())

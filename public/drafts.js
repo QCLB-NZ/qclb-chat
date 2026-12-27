@@ -21,8 +21,11 @@ export function localDrafts({ user, identity, binding, status, warn, storage = l
     clearTimeout(pending.get(peer)?.timer);
     pending.delete(peer);
   }
-  function clear() {
+  function cancelAll() {
     for (const peer of pending.keys()) cancel(peer);
+  }
+  function clear() {
+    cancelAll();
     storage.removeItem(key);
   }
   function forget(peer) {
@@ -52,7 +55,7 @@ export function localDrafts({ user, identity, binding, status, warn, storage = l
         const box = await sealDraft(identity, user, peer, { text, stamp, at:Date.now() });
         if (closed || pending.get(peer) !== job || stamp !== binding(peer)) return;
         const data = read();
-        if (epoch !== data?.epoch) return status(peer, '本机草稿设置已变化');
+        if (epoch !== data?.epoch) return status(peer, '');
         const rows = [{ peer, box }, ...data.rows.filter(row => row.peer !== peer)];
         data.rows = rows.slice(0, 20);
         storage.setItem(key, JSON.stringify(data));
@@ -92,7 +95,7 @@ export function localDrafts({ user, identity, binding, status, warn, storage = l
   }));
   function close() {
     closed = true;
-    for (const peer of pending.keys()) cancel(peer);
+    cancelAll();
   }
-  return { enabled, enable, clear, forget, save, restore, flush, close };
+  return { cancelAll, enabled, enable, clear, forget, save, restore, flush, close };
 }

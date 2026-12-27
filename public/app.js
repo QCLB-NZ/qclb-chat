@@ -492,13 +492,20 @@ function storageButtons() {
   $('upload-toggle').textContent = clearing ? '重试清除续传副本' : enabled ? '清除并停用续传保存' : '开启续传保存';
   $('draft-toggle').textContent = draftStore.enabled() ? '清除并停用草稿' : '开启草稿';
 }
+function clearDraftStatuses() {
+  for (const [name, draft] of S.drafts) {
+    // Keep warnings about changed recipients, independent of local storage.
+    if (draft.stamp && draft.stamp !== draftBinding(name)) continue;
+    delete draft.status;
+  }
+  $('draft-state').textContent = S.drafts.get(S.active)?.status || '';
+}
 function toggleDrafts() {
   try {
     if (draftStore.enabled()) {
       if (!confirm('删除本机已保存的文字草稿并停用保存？当前输入框不受影响。')) return;
       draftStore.clear();
-      for (const draft of S.drafts.values()) delete draft.status;
-      $('draft-state').textContent = '';
+      clearDraftStatuses();
     } else {
       if (!confirm('在此浏览器加密保存单聊和群聊的文字草稿？退出后仍保留，共用设备请勿开启。')) return;
       draftStore.enable();
@@ -2339,10 +2346,16 @@ async function init() {
   $('draft-toggle').onclick = toggleDrafts;
   $('upload-toggle').onclick = toggleUploads;
   window.addEventListener('storage', e => {
-    if (uploadStore && S.me && (e.key === uploadPreference(S.me) || e.key === null)) {
-      resetUploadStore();
-      if ($('storage-dialog').open) storageButtons();
+    if (!S.me || e.storageArea !== localStorage) return;
+    const draftsChanged = draftStore && (e.key === draftKey(S.me) || e.key === null);
+    const uploadsChanged = uploadStore && (e.key === uploadPreference(S.me) || e.key === null);
+    if (draftsChanged && e.newValue === null) {
+      // A subsequent enable may already have queued edits under a new epoch.
+      if (!draftStore.enabled()) draftStore.cancelAll();
+      clearDraftStatuses();
     }
+    if (uploadsChanged) resetUploadStore();
+    if ((draftsChanged || uploadsChanged) && $('storage-dialog').open) storageButtons();
   });
   window.addEventListener('pagehide', () => draftStore?.flush());
   $('link-receive').onclick = () => $('link-file').click();

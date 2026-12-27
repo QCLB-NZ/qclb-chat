@@ -86,7 +86,9 @@ test('draft store is opt-in, drops expired or changed threads, and cancels obsol
   const identity = await generateIdentity();
   const user = 'alice', key = draftKey(user);
   const stamps = { bob:'key1', group:'v1' };
-  const store = localDrafts({ user, identity, storage, binding:p => stamps[p], status:() => {}, warn:assert.fail });
+  const statuses = new Map();
+  const store = localDrafts({ user, identity, storage, binding:p => stamps[p],
+    status:(peer, message) => statuses.set(peer, message), warn:assert.fail });
   store.save('bob', 'disabled');
   assert.equal(map.size, 0);
   store.enable();
@@ -107,6 +109,13 @@ test('draft store is opt-in, drops expired or changed threads, and cancels obsol
   store.forget('bob');
   await pending;
   assert.equal((await store.restore()).size, 0);
+  store.save('bob', 'previous epoch');
+  const obsolete = store.flush();
+  storage.removeItem(key);
+  store.enable();
+  await obsolete;
+  assert.equal(statuses.get('bob'), '');
+  assert.deepEqual(JSON.parse(map.get(key)).rows, []);
   store.save('bob', 'cleared');
   const saving = store.flush();
   store.clear();
