@@ -139,6 +139,13 @@ def run(browser, base, data, tick):
     b.click('#offline-read')
     expect(b.locator('#offline-list')).to_contain_text('surviving image')
     expect(b.locator('#offline-list')).not_to_contain_text('expired')
+    a.get_by_text('查看图片 · new.png').click()
+    a.click('.image-open')
+    expect(a.locator('#image-dialog')).to_be_visible()
+    tick('sweep', half_day)
+    expect(a.locator('#image-dialog')).to_be_hidden()
+    expect(a.locator('#image-dialog img[src]')).to_have_count(0)
+    expect(a.locator('#image-name')).to_be_empty()
     assert not errors, errors
     print('Retention sync, group preview, search, draft, media release and offline cache OK', flush=True)
 

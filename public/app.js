@@ -1332,7 +1332,15 @@ function appendMessage(m, scroll) {
 const transfers = fileTransfers({ token:() => S.token, expired:() => logout(true), toast, documents });
 const maxFileSize = () => attachmentLimit(S.config);
 const urls = new Map();
+let viewingImage;
+function closeImage() {
+  viewingImage = undefined;
+  $('image-dialog').close();
+  $('image-full').removeAttribute('src');
+  $('image-name').textContent = '';
+}
 function releaseMedia(root, id) {
+  if (id === undefined || id === viewingImage) closeImage();
   transfers.clear(id);
   for (const player of root.querySelectorAll('audio')) {
     player.pause(); player.removeAttribute('src'); player.load();
@@ -1370,7 +1378,17 @@ function addAttachment(b, m) {
         img.alt = a.name; img.src = url;
         const follow = timeline.atEnd();
         img.onload = () => { if (follow && b.isConnected && $('jump-latest').hidden && !searching()) timeline.end(); };
-        b.insertBefore(img,btn);
+        const open = button('', () => {
+          if (!current(token) || !b.isConnected || urls.get(m.id) !== url) return;
+          viewingImage = m.id;
+          $('image-name').textContent = a.name;
+          $('image-full').src = url;
+          $('image-dialog').showModal();
+        });
+        open.className = 'image-open';
+        open.setAttribute('aria-label', '查看大图 · ' + a.name);
+        open.append(img);
+        b.insertBefore(open, btn);
       } else if (audio) {
         const player = document.createElement('audio');
         player.setAttribute('aria-label', a.name);
@@ -2206,7 +2224,8 @@ async function init() {
     connection('正在同步');
     pollLoop();
   });
-  window.addEventListener('pagehide', () => { transfers.clear(); notices.clear(); });
+  $('image-close').onclick = $('image-dialog').oncancel = closeImage;
+  window.addEventListener('pagehide', () => { closeImage(); transfers.clear(); notices.clear(); });
   window.addEventListener('offline', () => {
     if (!S.me) return;
     deferRetries();
