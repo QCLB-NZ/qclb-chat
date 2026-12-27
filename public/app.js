@@ -705,7 +705,6 @@ async function syncState(r, token, gen) {
     }
   }
   inbox.sync(r.invitations || []);
-  if (editing && $('group-dialog').open) memberControls?.invitations(inbox.outgoing(editing.group));
   if (!S.revision) {
     const stored = await draftStore.restore();
     if (!current(token) || gen !== S.pollGen) return;
@@ -821,6 +820,7 @@ async function pollLoop() {
       S.recallWindowMs = r.recallWindowMs || 0;
       S.clockOffset = r.serverTime ? r.serverTime - Date.now() : 0;
       if (r.revision) await syncState(r, token, gen);
+      else inbox.expireDue();
       if (!current(token) || gen !== S.pollGen) break;
       for (const m of r.messages) {
         await receive(m, !S.ready, token, gen);
@@ -2234,6 +2234,10 @@ async function init() {
     return;
   }
   inbox = initGroupInbox({ api, title, checkedKeys, getBase, account:() => ({ token:S.token, me:S.me }),
+    now:() => Date.now() + S.clockOffset,
+    onChange() {
+      if (editing && $('group-dialog').open) memberControls?.invitations(inbox.outgoing(editing.group));
+    },
     refresh(group) {
       if (group && S.groups.has(group)) openConv(group);
       else if (group) S.nextGroup = group;
@@ -2338,6 +2342,7 @@ async function init() {
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) return pauseVoices();
     if (!S.me) return;
+    inbox.expireDue();
     uploadStore?.expireDue();
     if (uploadStore?.enabled()) S.checkSavedUploads = true;
     pollLoop();

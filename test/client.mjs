@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { applyReaction, canReference, counts, makeReaction } from '../public/reactions.js';
 import { quoteFor, replyReference, quotedMessage } from '../public/quotes.js';
+import { initGroupInbox } from '../public/group-inbox.js';
 import { draftKey, localDrafts } from '../public/drafts.js';
 import { generateIdentity, sealDraft, openDraft, openSnapshot } from '../public/qcrypto.js';
 import { uploadChunks } from '../public/upload.js';
@@ -232,4 +233,38 @@ test('reply links require an earlier matching source in this conversation', () =
     assert.equal(replyReference([{ ...first, ...mutation }], draft), undefined);
     assert.equal(quotedMessage([{ ...first, ...mutation }], reply), undefined);
   }
+});
+
+test('inbox expires in deadline order, reschedules after clock correction and cancels on logout', t => {
+  const nodes = {};
+  globalThis.document = { getElementById:id => nodes[id] ??= { replaceChildren() {}, close() {} } };
+  t.after(() => { delete globalThis.document; });
+  const timers = new Map();
+  t.mock.method(globalThis, 'setTimeout', (fn, delay) => {
+    const id = Symbol();
+    timers.set(id, { fn, delay });
+    return id;
+  });
+  t.mock.method(globalThis, 'clearTimeout', id => timers.delete(id));
+  const delays = () => [...timers.values()].map(timer => timer.delay);
+  let time = 100, token = 'session';
+  const inbox = initGroupInbox({
+    account:() => ({ me:'alice', token }), now:() => time, onChange() {},
+  });
+  const items = [300, 100, 200].map(id => ({ id, group:'g:' + id, from:'alice', expiresAt:id }));
+  inbox.sync(items);
+  assert.equal(nodes['invites-open'].textContent, '群邀请 · 2');
+  assert.deepEqual(delays(), [100]);
+  time = 180;
+  inbox.sync(items);
+  assert.deepEqual(delays(), [20]);
+  time = 200;
+  timers.values().next().value.fn();
+  assert.equal(inbox.outgoing('g:200'), undefined);
+  assert.equal(inbox.outgoing('g:300'), items[0]);
+  assert.deepEqual(delays(), [100]);
+  token = null;
+  inbox.sync([]);
+  assert.equal(timers.size, 0);
+  assert.equal(nodes['invites-open'].hidden, true);
 });
