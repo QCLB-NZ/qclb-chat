@@ -505,8 +505,8 @@ async function logout(expired = false) {
   Object.assign(S, { reads:{}, revision:'', directory:'', ready:false, nextGroup:null, recallWindowMs:0, clockOffset:0,
     syncBeforeRetry:false });
   $('group-dialog').close(); editing = memberControls = null;
-  for (const id of ['group-title','contact-filter','file']) $(id).value = '';
-  for (const id of ['members','draft-summary','me-name','me-fp','peer-name','peer-fp']) $(id).replaceChildren();
+  for (const id of ['group-title','member-search','contact-filter','file']) $(id).value = '';
+  for (const id of ['members','member-results','draft-summary','me-name','me-fp','peer-name','peer-fp']) $(id).replaceChildren();
   closeConv();
   contactList.reset();
   $('chat-view').classList.add('hidden');
@@ -1857,6 +1857,7 @@ function groupDialog(g) {
   const editable = !g || g.from === S.me;
   $('group-heading').textContent = g ? '群成员' : '创建加密群聊';
   $('group-title').value = g?.title || '';
+  $('member-search').value = $('member-results').textContent = '';
   $('group-title').disabled = !editable;
   $('group-error').textContent = '';
   $('group-save').hidden = !editable;
@@ -2124,6 +2125,14 @@ async function init() {
   $('send-text').oninput = () => updateDraft({ text:$('send-text').value });
   $('create-group').onclick = () => groupDialog(null);
   $('group-edit').onclick = () => groupDialog(S.groups.get(S.active));
+  $('member-search').onkeydown = event => {
+    if (event.key === 'Enter' && !event.isComposing) event.preventDefault();
+  };
+  $('member-search').oninput = event => {
+    const query = event.target.value.trim();
+    const count = memberControls.filter(query);
+    $('member-results').textContent = !query ? '' : count ? `找到 ${count} 个账号` : '未找到匹配的账号';
+  };
   $('group-cancel').onclick = () => $('group-dialog').close();
   $('group-leave').onclick = leaveGroup;
   $('group-form').onsubmit = saveGroup;
