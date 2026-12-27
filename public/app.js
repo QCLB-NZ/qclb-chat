@@ -1382,8 +1382,16 @@ const transfers = fileTransfers({ token:() => S.token, expired:() => logout(true
 const maxFileSize = () => attachmentLimit(S.config);
 const urls = new Map();
 let viewingImage;
+function setImageZoom(actual) {
+  const view = $('image-view');
+  view.classList.toggle('actual', actual);
+  view.tabIndex = actual ? 0 : -1;
+  view.scrollTo(0, 0);
+  $('image-zoom').textContent = actual ? '适应屏幕' : '实际像素';
+}
 function closeImage() {
   viewingImage = undefined;
+  setImageZoom(false);
   $('image-dialog').close();
   $('image-full').removeAttribute('src');
   $('image-name').textContent = '';
@@ -1463,6 +1471,7 @@ function addAttachment(b, m) {
         const open = button('', () => {
           if (!current(token) || !b.isConnected || urls.get(m.id) !== url) return;
           viewingImage = m.id;
+          setImageZoom(false);
           $('image-name').textContent = a.name;
           $('image-full').src = url;
           $('image-dialog').showModal();
@@ -2312,6 +2321,7 @@ async function init() {
     connection('正在同步');
     pollLoop();
   });
+  $('image-zoom').onclick = () => setImageZoom(!$('image-view').classList.contains('actual'));
   $('image-close').onclick = $('image-dialog').oncancel = closeImage;
   window.addEventListener('qclb-background', () => pauseVoices());
   window.addEventListener('pagehide', () => { pauseVoices(); closeImage(); transfers.clear(); notices.clear(); });
