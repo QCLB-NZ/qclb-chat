@@ -449,9 +449,9 @@ function draftStatus(name, value) {
 }
 function storageButtons() {
   renderCacheButton();
-  const enabled = uploadStore.enabled();
-  $('upload-setting').hidden = !enabled && (!canStoreUploads() || !supportsCheckpoints(S.config));
-  $('upload-toggle').textContent = enabled ? '清除并停用续传保存' : '开启续传保存';
+  const enabled = uploadStore.enabled(), clearing = uploadStore.pendingClear();
+  $('upload-setting').hidden = !enabled && !clearing && (!canStoreUploads() || !supportsCheckpoints(S.config));
+  $('upload-toggle').textContent = clearing ? '重试清除续传副本' : enabled ? '清除并停用续传保存' : '开启续传保存';
   $('draft-toggle').textContent = draftStore.enabled() ? '清除并停用草稿' : '开启草稿';
 }
 function toggleDrafts() {
@@ -1357,7 +1357,7 @@ function startUploads() {
         if (!job) continue;
         job.saved = false;
         if (job.paused === 'restored') {
-          clearPending(job.name, id);
+          abandon(job);
           toast('本机续传任务已过期，请重新选择附件');
         } else if (S.active === job.name) renderQueue();
       }
@@ -1371,7 +1371,7 @@ function resetUploadStore() {
   for (const queue of S.queue.values()) {
     for (const job of queue) {
       job.saved = false;
-      if (job.paused === 'restored') clearPending(job.name, job.id);
+      if (job.paused === 'restored') abandon(job);
     }
   }
   renderQueue();
@@ -1381,16 +1381,22 @@ async function toggleUploads() {
   const store = uploadStore, control = $('upload-toggle');
   control.disabled = true;
   try {
-    if (store.enabled()) {
-      if (!confirm('清除本机已保存的续传任务并停用保存？正在发送的附件仍会继续。')) return;
+    if (store.enabled() || store.pendingClear()) {
+      if (store.enabled() && !confirm('清除本机已保存的续传任务并停用保存？正在发送的附件仍会继续。')) return;
       await store.clear();
       if (store === uploadStore) resetUploadStore();
     } else {
       if (!confirm('加密保存最多两份分片上传任务？文件和说明会占用本机空间，退出后仍可在一小时内恢复。共用设备请勿开启。')) return;
       await store.enable();
     }
-  } catch { if (store === uploadStore) toast('无法更改续传设置，请检查本机存储空间'); }
-  finally {
+  } catch {
+    if (store === uploadStore) {
+      if (store.pendingClear()) {
+        resetUploadStore();
+        toast('已停用续传保存，部分副本未清除，请重试');
+      } else toast('无法更改续传设置，请检查本机存储空间');
+    }
+  } finally {
     control.disabled = false;
     if (S.me) storageButtons();
   }
@@ -1439,7 +1445,12 @@ async function recoverUploads(token) {
     if (!current(token) || store !== uploadStore) return;
     if (invalid) toast('收件人密钥或群资料已变化，相关续传任务已移除');
     else if (missingQuote) toast('原引用已失效，相关续传任务已移除');
-  } catch { if (current(token)) toast('本机续传记录暂时无法读取'); }
+  } catch {
+    if (current(token) && store === uploadStore) toast(store.pendingClear()
+      ? '续传副本未清除，请在本机存储中重试' : '本机续传记录暂时无法读取');
+  } finally {
+    if (current(token) && store === uploadStore && $('storage-dialog').open) storageButtons();
+  }
 }
 
 // A manual pause stops only this request. The next POST reconciles even
