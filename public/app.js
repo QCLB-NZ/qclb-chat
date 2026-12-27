@@ -1765,7 +1765,10 @@ function resumeUpload(job) {
     const info = ['继续向「' + title(job.name) + '」发送以下附件？', job.file.name + ' · ' + fileSize(job.file.size)];
     if (job.text) info.push('说明：' + job.text.slice(0, 240));
     if (job.quote) info.push('引用：' + job.quote);
-    if (!confirm(info.join('\n'))) return;
+    const confirmed = confirm(info.join('\n'));
+    // A native dialog can block expiry timers even if the user cancels.
+    uploadStore.expireDue();
+    if (!confirmed || !S.queue.get(job.name)?.includes(job)) return;
     if (!uploadStore.owns(job.id) || !matchesDestination(job)) return toast('任务已失效');
   }
   job.paused = false;
@@ -2399,6 +2402,11 @@ async function init() {
   });
   window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); S.installPrompt = e; refreshBanners(); });
   window.addEventListener('appinstalled', () => { S.installPrompt = null; refreshBanners(); });
+  // Focus and back/forward cache restores can occur without a visibility change.
+  window.addEventListener('focus', () => uploadStore?.expireDue());
+  window.addEventListener('pageshow', event => {
+    if (event.persisted) uploadStore?.expireDue();
+  });
   // 从后台切回：安卓会冻结后台页面导致长轮询挂死，立即重建
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) return pauseVoices();

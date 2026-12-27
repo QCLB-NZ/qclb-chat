@@ -82,7 +82,7 @@ def test_upload_resume(browser, base, data):
             sender.wait_for_timeout(50)
         assert len(held) == 1
 
-    def interrupt(source, caption, between=None, pause=False):
+    def hold_upload(source, caption):
         nonlocal mode
         mode = 'block'
         history.clear()
@@ -94,6 +94,10 @@ def test_upload_resume(browser, base, data):
         wait_held()
         assert offsets == [0, chunk]
         expect(sender.locator('#queue')).to_contain_text('已存续传副本')
+
+    def interrupt(source, caption, between=None, pause=False):
+        nonlocal mode
+        hold_upload(source, caption)
         if pause:
             previous = sender.viewport_size
             sender.set_viewport_size({'width':320, 'height':640})
@@ -252,6 +256,47 @@ def test_upload_resume(browser, base, data):
                        'direct checkpoint message')
         expect(receiver.locator('blockquote')).to_contain_text('keep this quote')
         sender.click('#btn-back')
+        # Suspend the expiry timer and reach the saved deadline without a
+        # visibilitychange. Only a manually paused original should survive.
+        small.write_bytes(contents)
+        for wake in ('focus', 'pageshow', 'confirm'):
+            direct.click()
+            if wake == 'focus':
+                hold_upload(small, 'expire while paused')
+                sender.locator('#queue').get_by_text('暂停', exact=True).click()
+                held.pop().abort()
+                mode = ''
+            else:
+                interrupt(small, 'expire before confirmation')
+                sender.click('#resume-inbox')
+            item = sender.locator('.paused-upload')
+            expect(item.locator('time')).to_be_visible()
+            with sender.expect_response(deleting) as deletion:
+                sender.evaluate("""wake => {
+                  const now = Date.now, confirm = window.confirm;
+                  const deadline = Date.parse(document.querySelector('.paused-upload time').dateTime);
+                  try {
+                    if (wake === 'confirm') {
+                      window.confirm = () => { Date.now = () => deadline; return true; };
+                      document.querySelector('.paused-upload button').click();
+                    } else {
+                      Date.now = () => deadline;
+                      window.dispatchEvent(wake === 'focus' ? new FocusEvent('focus') :
+                        new PageTransitionEvent('pageshow', { persisted:true }));
+                    }
+                  } finally { Date.now = now; window.confirm = confirm; }
+                }""", wake)
+                if wake == 'focus':
+                    expect(item).to_contain_text('仅本页')
+                    expect(item.locator('time')).to_have_count(0)
+                    expect(item.get_by_text('继续', exact=True)).to_be_enabled()
+                    assert counts() == [0, 0]
+                    item.get_by_text('放弃', exact=True).click()
+            assert deletion.value.ok
+            expect(sender.locator('#queue')).to_be_empty()
+            confirm_removed()
+            assert len(history) == 1 and offsets == [0, chunk]
+            sender.click('#btn-back')
         sender.click('#create-group')
         sender.fill('#group-title', 'Resume group')
         sender.check('#members input[value=recipient]')
