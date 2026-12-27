@@ -520,7 +520,7 @@ async function logout(expired = false) {
     syncBeforeRetry:false, checkSavedUploads:false });
   $('group-dialog').close(); editing = memberControls = null;
   for (const id of ['group-title','member-search','contact-filter','file']) $(id).value = '';
-  for (const id of ['members','member-count','member-results','draft-summary','me-name','me-fp','peer-name','peer-fp']) $(id).replaceChildren();
+  for (const id of ['members','member-count','member-results','draft-summary','draft-size','me-name','me-fp','peer-name','peer-fp']) $(id).replaceChildren();
   closeConv();
   contactList.reset();
   $('chat-view').classList.add('hidden');
@@ -1524,6 +1524,7 @@ function renderDraft() {
   autoGrow();
   $('draft').classList.toggle('hidden', !d.quote && !d.file);
   const largeSize = d.file?.size > regularLimit ? fileSize(d.file.size) : '';
+  $('draft-size').textContent = d.file && !largeSize ? fileSize(d.file.size) : '';
   $('draft-summary').textContent = [d.quote, largeSize, d.file?.name].filter(Boolean).join(' · ');
 }
 // The browser may have closed between receiving an upload ACK and binding

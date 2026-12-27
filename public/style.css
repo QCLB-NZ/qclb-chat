@@ -276,6 +276,8 @@ button.primary:hover { background:#1d50d2; }
 
 .tools, #draft, .pending { display:flex; align-items:center; gap:8px; }
 .tools, #draft, .pending { justify-content:space-between; padding:8px 12px; }
+#draft-size { white-space:nowrap; color:#4c6080; }
+#draft-size:empty { display:none; }
 #draft span, .pending span { flex:1; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 .reactions:not(:empty), #reaction-options { display:flex; flex-wrap:wrap; gap:5px; margin-top:5px; }
 .mine .reactions { justify-content:flex-end; }

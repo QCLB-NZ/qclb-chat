@@ -2,8 +2,18 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { attachmentLimit, regularLimit, uploadParts, validParts, downloadParts, prepareFile, verifyPreparedFile, fileContext } from '../public/file-parts.js';
+import { fileSize } from '../public/file-transfer.js';
 import { uploadChunks } from '../public/upload.js';
 import { openBytes } from '../public/qcrypto.js';
+
+test('attachment sizes use binary units and keep one decimal for MiB', () => {
+  assert.equal(fileSize(0), '0 字节');
+  assert.equal(fileSize(1023), '1023 字节');
+  assert.equal(fileSize(1024), '1.0 KiB');
+  assert.equal(fileSize(1536), '1.5 KiB');
+  assert.equal(fileSize(1048576), '1.0 MiB');
+  assert.equal(fileSize(regularLimit + 105), '8.0 MiB');
+});
 
 const chunk = 524288;
 const size = regularLimit + 105;
