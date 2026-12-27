@@ -1019,6 +1019,35 @@ def run(browser, url, data):
     print('removal, re-login, encrypted storage OK')
 
 
+def test_registration_retry(browser, url):
+    # A confirmed registration must not be repeated if only auto-login failed.
+    page = browser.new_page(viewport={'width':360, 'height':740}, service_workers='block')
+    page.route('**/api/config', lambda route: route.fulfill(json={'inviteRequired':True}))
+    page.route('**/api/login', lambda route: route.abort(), times=1)
+    attempts = []
+    page.on('request', lambda req: attempts.append(req.url.rsplit('/', 1)[-1])
+            if req.url.endswith(('/api/register', '/api/login')) else None)
+    page.goto(url)
+    page.click('#tab-register')
+    page.fill('#f-username', ' Retry.Login ')
+    page.fill('#f-password', password)
+    page.fill('#f-password2', password)
+    page.fill('#f-invite', 'test-only')
+    page.click('#auth-submit')
+    expect(page.locator('#auth-msg')).to_contain_text('注册成功')
+    expect(page.locator('#auth-msg')).to_contain_text('重试登录')
+    expect(page.locator('#tab-login')).to_have_attribute('aria-pressed', 'true')
+    expect(page.locator('#f-username')).to_have_value('retry.login')
+    expect(page.locator('#f-password2')).to_have_value('')
+    expect(page.locator('#f-invite')).to_have_value('')
+    expect(page.locator('#auth-submit')).to_be_enabled()
+    expect(page.locator('#auth-submit')).to_be_focused()
+    page.keyboard.press('Enter')
+    expect(page.locator('#connection')).to_contain_text('已连接')
+    assert attempts == ['register', 'login', 'login']
+    page.close()
+
+
 with tempfile.TemporaryDirectory() as data, sync_playwright() as pw:
     env = dict((k, v) for k, v in os.environ.items() if not k.upper().startswith('QCLB_'))
     env.update(QCLB_DATA_DIR=data, QCLB_EXPERIMENTAL_MLS='0', QCLB_INVITE='', PORT='0', HOST='127.0.0.1')
@@ -1037,6 +1066,7 @@ with tempfile.TemporaryDirectory() as data, sync_playwright() as pw:
             url = match[1].decode()
             run(browser, url, data)
             test_recovery(browser, url, password)
+            test_registration_retry(browser, url)
         except Exception as exc:
             if os.getenv('GITHUB_ACTIONS'):
                 frames = traceback.extract_tb(exc.__traceback__)

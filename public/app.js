@@ -166,13 +166,23 @@ async function onAuthSubmit(ev) {
     if (S.config.inviteRequired && !invite) return authFieldError('f-invite', '请输入邀请码');
   }
   $('auth-submit').disabled = true;
+  $('auth-view').inert = true;
+  let registered = false;
   try {
-    if (S.mode === 'register') await withBusy(() => register(username, password, invite));
+    if (S.mode === 'register') {
+      await withBusy(() => register(username, password, invite));
+      // The account and local identity are confirmed. Retry only the login.
+      registered = true;
+      $('f-invite').value = '';
+      setMode('login');
+    }
     await withBusy(() => login(username, password));
   } catch (e) {
-    authMsg(e.message || String(e));
+    authMsg((registered ? '注册成功，请重试登录。' : '') + (e.message || String(e)));
   } finally {
+    $('auth-view').inert = false;
     $('auth-submit').disabled = false;
+    if (registered && !S.me) $('auth-submit').focus();
   }
 }
 
@@ -260,7 +270,11 @@ async function login(username, password) {
   const backup = S.importedBlob;
   importVersion++;
   const auth = await Q.deriveAuth(username, password);
-  const r = await api('POST', '/api/login', { username, auth });
+  const r = await api('POST', '/api/login', { username, auth }, AbortSignal.timeout(30000)).catch(err => {
+    if (err.name === 'TimeoutError') throw new Error('登录超时，请稍后重试');
+    if (err instanceof TypeError) throw new Error('无法连接服务器，请检查网络');
+    throw err;
+  });
   S.token = r.token;
   try {
     let transfer;
