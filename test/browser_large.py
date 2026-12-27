@@ -121,6 +121,8 @@ def run(browser, base, data, source):
         requests.append(part)
         if mode == 'hold' and part == 1:
             held.append(route)
+        elif mode == 'hold-third' and part == 2:
+            held.append(route)
         elif mode == 'corrupt' and part == 1:
             response = route.fetch()
             body = response.body()
@@ -158,6 +160,45 @@ def run(browser, base, data, source):
         }""", action)
         expect(button).to_have_text('下载文件')
         expect(b.locator('.file-transfer progress')).not_to_be_visible()
+
+    # Retrying the same block must not renew the lifetime of verified bytes.
+    pause_second()
+    pause.click()
+    expect(resume).to_be_visible()
+    held.pop().abort()
+    b.evaluate('window.realNow = Date.now; Date.now = () => window.realNow() + 60000')
+    try:
+        with b.expect_request('**/api/files?message=*&part=1'):
+            resume.click()
+        pause.click()
+        expect(resume).to_be_visible()
+        held.pop().abort()
+    finally:
+        b.evaluate('Date.now = window.realNow; delete window.realNow')
+    after_sleep('foreground')
+    assert requests == [0, 1, 1] and not saved
+
+    # A newly verified block does earn a fresh pause window.
+    pause_second()
+    pause.click()
+    expect(resume).to_be_visible()
+    held.pop().abort()
+    mode = 'hold-third'
+    b.evaluate('window.realNow = Date.now; Date.now = () => window.realNow() + 60000')
+    try:
+        with b.expect_request('**/api/files?message=*&part=2'):
+            resume.click()
+        pause.click()
+        expect(resume).to_be_visible()
+        held.pop().abort()
+        b.evaluate('Date.now = () => window.realNow() + 120001; document.dispatchEvent(new Event("visibilitychange"))')
+        expect(resume).to_be_visible()
+        expect(b.locator('.file-transfer progress')).to_have_js_property('value', 2 * (chunk-16))
+        button.click()
+        assert requests == [0, 1, 1, 2] and not saved
+    finally:
+        b.evaluate('Date.now = window.realNow; delete window.realNow')
+    mode = 'hold'
 
     for action in ('foreground', 'continue'):
         pause_second()

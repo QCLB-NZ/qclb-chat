@@ -54,7 +54,7 @@ export function fileTransfers({ token, expired, toast, documents }) {
       const ctrl = new AbortController();
       const task = current = { id:m.id, busy:true, reset };
       const valid = () => current === task && token() === session && bubble.isConnected;
-      let url, timer, deadline;
+      let url, timer, deadline, pauseUntil;
       function releaseTimer() {
         clearTimeout(timer);
         deadline = null;
@@ -67,9 +67,9 @@ export function fileTransfers({ token, expired, toast, documents }) {
         reset();
         return false;
       }
-      function hold() {
-        deadline = Date.now() + holdMs;
-        timer = setTimeout(reset, holdMs);
+      function hold(until = Date.now() + holdMs) {
+        deadline = until;
+        timer = setTimeout(reset, Math.max(0, until - Date.now()));
         document.addEventListener('visibilitychange', checkDeadline);
       }
       const toggle = document.createElement('button');
@@ -87,6 +87,9 @@ export function fileTransfers({ token, expired, toast, documents }) {
       function progress(done, total) {
         if (!valid()) return;
         meter.hidden = false;
+        // Resume redraws the same progress. Only a newly verified block
+        // earns another full pause window.
+        if (done > meter.value) pauseUntil = undefined;
         meter.value = done;
         describe('已校验 ' + Math.floor(done * 100 / total) + '%');
       }
@@ -97,9 +100,13 @@ export function fileTransfers({ token, expired, toast, documents }) {
       function waitForRetry(manual) {
         if (!valid()) return reset();
         task.busy = false;
-        describe((manual ? '已暂停' : '网络中断') + '，进度仅在本页保留 2 分钟');
+        const now = Date.now();
+        pauseUntil ??= now + holdMs;
+        if (now >= pauseUntil) return reset();
+        const seconds = Math.ceil((pauseUntil - now) / 1000);
+        describe((manual ? '已暂停' : '网络中断') + '，本页进度最多再保留 ' + seconds + ' 秒');
         toggle.textContent = '继续下载';
-        hold();
+        hold(pauseUntil);
         return new Promise(resolve => {
           function finish() {
             releaseTimer();
