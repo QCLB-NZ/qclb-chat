@@ -181,40 +181,62 @@ async function fetchBlock(request, i, expected, signal) {
   }
 }
 
-// Retry only the current transport request. A failed authentication or invalid
-// manifest ends the whole download, with no partial result exposed to the UI.
-export async function downloadParts({ attachment:a, from, clientId, request, signal, progress, wait = pause, waitForRetry }) {
+// Only temporary transport failures may offer a retry. Invalid lengths, access
+// errors and authentication failures always discard the entire download.
+async function requestBlock(request, i, expected, signal, wait, canRetry) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fetchBlock(request, i, expected, signal);
+    } catch (e) {
+      signal.throwIfAborted();
+      const transient = e instanceof TypeError || e.name === 'TimeoutError' ||
+        [408, 500, 502, 503, 504].includes(e.status);
+      if (!transient) throw e;
+      if (attempt === 3) {
+        if (canRetry) return null;
+        throw e;
+      }
+      await wait(1000 * 2 ** attempt, signal);
+    }
+  }
+}
+
+export async function downloadParts({ attachment:a, from, clientId, request, signal, progress,
+  wait = pause, waitForRetry, onPauseReady }) {
   if (!validParts(a) || !validId(clientId)) throw new Error('附件分块信息无效');
   const blobs = [];
-  for (let i = 0; i < a.parts.length; i++) {
-    const length = Math.min(segment, a.size - i * segment);
-    let encrypted;
-    for (let attempt = 0; ; attempt++) {
-      try {
-        encrypted = await fetchBlock(request, i, length + 16, signal);
-        break;
-      } catch (e) {
+  // Pausing interrupts network I/O and backoff, never the lifetime signal.
+  const paused = new DOMException('下载已暂停', 'AbortError');
+  while (blobs.length < a.parts.length) {
+    signal.throwIfAborted();
+    const transport = new AbortController();
+    const cancel = () => transport.abort(signal.reason);
+    signal.addEventListener('abort', cancel, { once:true });
+    try {
+      if (waitForRetry) onPauseReady?.(() => transport.abort(paused));
+      while (blobs.length < a.parts.length) {
+        const i = blobs.length;
+        const length = Math.min(segment, a.size - i * segment);
+        const encrypted = await requestBlock(request, i, length + 16, transport.signal, wait, i && waitForRetry);
+        if (!encrypted) break;
         signal.throwIfAborted();
-        const transient = e instanceof TypeError || e.name === 'TimeoutError' ||
-          [408, 500, 502, 503, 504].includes(e.status);
-        if (!transient) throw e;
-        if (attempt === 3) {
-          // Keep the verified prefix private to this invocation and its original signal.
-          if (!i || !waitForRetry) throw e;
-          await waitForRetry();
+        const data = new Uint8Array(await openBytes(a.parts[i], encrypted, context(from, clientId, a.size, i)));
+        try {
           signal.throwIfAborted();
-          attempt = -1;
-        } else await wait(1000 * 2 ** attempt, signal);
+          if (data.length !== length) throw new Error('解密长度不匹配');
+          blobs.push(new Blob([data]));
+        } finally { data.fill(0); }
+        progress(i * segment + length, a.size);
+        transport.signal.throwIfAborted();
       }
+    } catch (error) {
+      if (error !== paused) throw error;
+    } finally {
+      signal.removeEventListener('abort', cancel);
     }
     signal.throwIfAborted();
-    const data = new Uint8Array(await openBytes(a.parts[i], encrypted, context(from, clientId, a.size, i)));
-    try {
-      signal.throwIfAborted();
-      if (data.length !== length) throw new Error('解密长度不匹配');
-      blobs.push(new Blob([data]));
-    } finally { data.fill(0); }
-    progress(i * segment + length, a.size);
+    const manual = transport.signal.reason === paused;
+    if (manual || blobs.length < a.parts.length) await waitForRetry(manual);
   }
   signal.throwIfAborted();
   return new Blob(blobs, { type:'application/octet-stream' });
