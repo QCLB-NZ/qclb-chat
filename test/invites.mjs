@@ -85,6 +85,26 @@ export async function testInvites({ api, check, alice, bob, carol, keys, dir, sy
   check('新成员可验证群主预封装资料，不能读取入群前历史',
     (await Q.openGroupProfile(targetBase, 'carol', after)).title === title &&
     !(await sync(carol)).messages.some(m => m.group === group));
+  const beforeRead = await sync(carol);
+  await api('POST', '/api/read', { id:sent.data.id }, bob.token);
+  const afterRead = await sync(carol);
+  check('入群前消息的回执不暴露给新成员，也不推进其资料游标',
+    (await sync(alice)).reads[group]?.bob === sent.data.id &&
+    !afterRead.reads[group] && afterRead.revision === beforeRead.revision);
+  const common = { ...prior, version:3, clientId:randomUUID() };
+  const { id } = (await api('POST', '/api/messages', { ...common, keys,
+    ...await Q.sealGroup(common, after.members, ownerBase, { t:'shared history' }) }, alice.token)).data;
+  await api('POST', '/api/read', { id }, bob.token);
+  check('所有当前收件人可见共同历史的新回执', (await sync(carol)).reads[group]?.bob === id &&
+    (await sync(alice)).reads[group]?.bob === id);
+  const recalled = await api('POST', '/api/messages/recall', { id, clientId:common.clientId }, alice.token);
+  check('撤回保留原已读位置，原消息与撤回通知均不能再次上报',
+    recalled.status === 200 && (await sync(carol)).reads[group]?.bob === id &&
+    (await api('POST','/api/read',{ id },carol.token)).status === 404 &&
+    (await api('POST','/api/read',{ id:recalled.data.id },carol.token)).status === 404);
+  await stop();
+  await start();
+  check('重启恢复撤回前可见的已读位置', (await sync(carol)).reads[group]?.bob === id);
   await update(4);
   const beforeKeyChange = await proposal();
   await issue(beforeKeyChange);

@@ -315,6 +315,8 @@ try {
   check('重新入群', (await updateGroup(3, members)).status === 200);
   check('重入不恢复历史附件或消息', (await download()).status === 404 &&
     !(await sync(bob)).messages.some(m => m.id === id));
+  check('重入者看不到旧已读位置，原成员仍可见', !(await sync(bob)).reads[group] &&
+    (await sync(alice)).reads[group]?.carol === id);
   const recallFeed = async (user, since = 0, rev = '') => (await api('GET',
     '/api/messages?recalls=1&since=' + since + '&revision=' + encodeURIComponent(rev) + '&wait=' + (rev ? 2 : 0),
     null, user.token)).data;
@@ -344,6 +346,8 @@ try {
     headers: { Authorization: 'Bearer ' + carol.token },
   })).ok);
   check('重启保留重入边界', (await download()).status === 404);
+  check('重启不会向重入者暴露原回执', !(await sync(bob)).reads[group] &&
+    (await sync(alice)).reads[group]?.carol === id);
   check('重启后保留撤回事件与去重依据', (await recallFeed(carol)).messages.filter(m => m.recalledId === recallId).length === 1 &&
     (await post(recallBody)).data.code === 'MESSAGE_RECALLED');
   check('重启后原样重试不重复落库', (await post(body)).data.id === id &&

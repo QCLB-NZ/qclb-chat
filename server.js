@@ -111,6 +111,10 @@ function loadDatabase() {
 
 /** @type {{users:Object<string,any>, sessions:Object<string,any>, messages:any[], nextId:number}} */
 let db = { invitations:{}, groups:{}, reads:{}, ...loadDatabase() };
+// Read receipts refer to the original display position. A recall has a new
+// poll cursor but replaces the message at the old position, including on restart.
+const byPosition = new Map();
+for (const m of db.messages) byPosition.set(m.recalledId ?? m.id, m);
 fs.mkdirSync(CFG.dataDir, { recursive:true, mode:0o700 });
 
 let saveTimer = null;
@@ -345,7 +349,12 @@ function syncFor(u) {
   const reads = {};
   for (const [thread, positions] of Object.entries(db.reads)) {
     if (thread.startsWith('g:')) {
-      if (db.groups[thread]?.members.includes(u)) reads[thread] = positions;
+      if (!db.groups[thread]?.members.includes(u)) continue;
+      const visible = Object.entries(positions).filter(([reader, id]) => {
+        const m = byPosition.get(id);
+        return m?.group === thread && includesUser(m, reader) && includesUser(m, u);
+      });
+      if (visible.length) reads[thread] = Object.fromEntries(visible);
     } else {
       const pair = thread.split(':');
       if (pair.includes(u)) reads[pair.find(n => n !== u)] = positions;
@@ -573,8 +582,8 @@ const attachmentRoutes = {
   },
   'GET /api/files': async (req, res, url) => {
     const { username } = authUser(req);
-    const m = db.messages.find(x => x.id === Number(url.searchParams.get('message')));
-    if (!m?.file || !includesUser(m, username) || !filePattern.test(m.file) || !fs.existsSync(filePath(m.file)))
+    const m = byPosition.get(Number(url.searchParams.get('message')));
+    if (!m?.file || m.recalledId || !includesUser(m, username) || !filePattern.test(m.file) || !fs.existsSync(filePath(m.file)))
       throw new HttpError(404, '附件不存在或已过期');
     const file = filePath(m.file);
     const size = fs.statSync(file).size;
@@ -1204,14 +1213,14 @@ const routes = {
   'POST /api/read': async (req) => {
     const { id } = await readJson(req);
     const { username } = authUser(req);
-    const m = db.messages.find(x => x.id === id);
+    const m = byPosition.get(id);
     if (!m || m.recalledId || m.from === username || !includesUser(m, username)) throw new HttpError(404, '消息不存在');
     const thread = m.group || [m.from, m.to].sort().join(':');
     const positions = db.reads[thread] ??= {};
     if (id > (positions[username] || 0)) {
       positions[username] = id;
       save();
-      changed(m.group ? db.groups[m.group].members : [m.from,m.to]);
+      changed(m.group ? participants(m).filter(name => currentMember(m, name)) : [m.from,m.to]);
     }
     return { ok: true };
   },
@@ -1219,7 +1228,7 @@ const routes = {
   'POST /api/messages/recall': async (req) => {
     const { id, clientId } = await readJson(req);
     const { username } = authUser(req);
-    const m = db.messages.find(x => (x.recalledId ?? x.id) === id);
+    const m = byPosition.get(id);
     if (!m || m.from !== username || m.clientId !== clientId || !includesUser(m, username))
       throw new HttpError(404, '消息不存在或不可撤回');
     if (m.recalledId) return forUser(m, username);
@@ -1232,6 +1241,7 @@ const routes = {
     const messages = db.messages.filter(x => x !== m);
     messages.push(event);
     saveNow({ ...db, messages, nextId: db.nextId + 1 });
+    byPosition.set(id, event);
     if (m.file && filePattern.test(m.file)) {
       // An open download can delay physical deletion. The message no longer authorizes
       // a download and the regular orphan cleanup will retry.
@@ -1289,6 +1299,7 @@ const routes = {
     const m = { id: db.nextId++, from, ts: Date.now(), ...payload, clientId, file };
     db.messages.push(m);
     try { saveNow(); } catch (err) { db.messages.pop(); db.nextId--; throw err; }
+    byPosition.set(m.id, m);
     forgetUpload(file);
     notify(participants(m));
     return { id: m.id, ts: m.ts };
@@ -1384,6 +1395,7 @@ function housekeeping() {
     const before = db.messages.length;
     db.messages = db.messages.filter(m => {
       if (m.ts >= cutoff) return true;
+      byPosition.delete(m.recalledId ?? m.id);
       if (m.file) expired.add(m.file);
       for (const user of participants(m)) {
         if (!m.group || currentMember(m, user)) affected.add(user);
@@ -1396,10 +1408,9 @@ function housekeeping() {
       dirty = true;
     }
   }
-  const retained = new Set(db.messages.map(m => m.recalledId ?? m.id));
   for (const [thread, positions] of Object.entries(db.reads)) {
     for (const [name, id] of Object.entries(positions)) {
-      if (!retained.has(id) || (thread.startsWith('g:') && !db.groups[thread]?.members.includes(name))) {
+      if (!byPosition.has(id) || (thread.startsWith('g:') && !db.groups[thread]?.members.includes(name))) {
         delete positions[name];
         dirty = true;
         for (const user of thread.startsWith('g:') ? db.groups[thread]?.members || [] : thread.split(':'))
