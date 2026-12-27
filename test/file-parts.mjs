@@ -198,3 +198,45 @@ test('a cancelled preparation never publishes a partial file', async () => {
   } }), { name:'AbortError' });
   assert.deepEqual(seen, [1]);
 });
+
+test('manual retries keep authenticated blocks across transport failures only', async () => {
+  const { options, data } = setup();
+  const attachment = await uploadParts(options);
+  const seen = [], waits = [], done = [];
+  let retries = 0;
+  const download = { ...sender, attachment, signal:options.signal, progress:n => done.push(n),
+    wait:async ms => waits.push(ms),
+    waitForRetry:async () => { retries++; },
+    request:async i => {
+      seen.push(i);
+      if (i === 2 && retries === 0) return new Response(null, { status:503 });
+      if (i === 2 && retries === 1) throw new TypeError('offline');
+      return response(data[i]);
+    } };
+  const blob = await downloadParts(download);
+  assert.equal(retries, 2);
+  assert.deepEqual(waits, [1000, 2000, 4000, 1000, 2000, 4000]);
+  assert.deepEqual(seen, [0, 1, ...Array(9).fill(2), ...Array.from({ length:14 }, (_, i) => i+3)]);
+  assert.equal(done.length, data.length);
+  assert.ok(Buffer.from(await blob.arrayBuffer()).equals(bytes));
+
+  for (const r of [response(data[0]), response(data[1], 12), new Response(null, { status:401 }),
+    new Response(null, { status:404 })]) {
+    await assert.rejects(downloadParts({ ...download, request:async i => i ? r : response(data[0]) }));
+  }
+  assert.equal(retries, 2);
+});
+
+test('cancelling while waiting for a manual retry discards the prefix', async () => {
+  const { options, data, controller } = setup();
+  const attachment = await uploadParts(options);
+  const seen = [];
+  await assert.rejects(downloadParts({ ...sender, attachment, signal:controller.signal, progress:() => {},
+    wait:async () => {}, waitForRetry:async () => controller.abort(),
+    request:async i => {
+      seen.push(i);
+      if (i > 0) throw new TypeError('offline');
+      return response(data[i]);
+    } }), { name:'AbortError' });
+  assert.deepEqual(seen, [0, 1, 1, 1, 1]);
+});
