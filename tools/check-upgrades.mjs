@@ -1,4 +1,4 @@
-// From a full checkout, run two published server/client combinations on synthetic
+// From a full checkout, run published server/client combinations on synthetic
 // data. No release downloads, service URLs, account credentials or user paths.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
@@ -12,10 +12,11 @@ import * as current from '../public/qcrypto.js';
 import { verify, rehearse, restore } from './backup.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-// The four files in each pinned tree match the corresponding published ZIP.
+// Read the server, client and backup tool from the pinned release commits.
 const releases = [
   ['0.2.0', '09a25c7264ccd556c9b4f3dc474b9728f68a202b', false],
   ['0.3.0', '9cc2a87c2acd92d25a97e934b8bd2f928d73ec49', true],
+  ['0.3.1', '18166e159e33f1f148cd028a26326d724bf13d5f', true],
 ];
 function materialize(target, commit, version) {
   for (const file of ['package.json', 'server.js', 'public/qcrypto.js', 'tools/backup.mjs']) {
