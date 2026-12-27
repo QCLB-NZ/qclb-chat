@@ -83,7 +83,7 @@ export function groupMembers({ list, group, names, me, enabled, onMute, onInvite
     controls.push({ name, row, box, selected, refresh });
   }
   return {
-    filter(value, selectedOnly) {
+    filter(value, selectedOnly, mutedOnly) {
       const query = value.trim().toLowerCase();
       let visible = 0, checked = 0, added = 0, removed = 0;
       for (const { name, row, box } of controls) {
@@ -92,7 +92,8 @@ export function groupMembers({ list, group, names, me, enabled, onMute, onInvite
           if (box.checked) added++;
           else removed++;
         }
-        const matches = (!selectedOnly || box.checked) && name.toLowerCase().includes(query);
+        const matches = (!selectedOnly || box.checked) && (!mutedOnly || live.muted?.includes(name)) &&
+          name.toLowerCase().includes(query);
         row.classList.toggle('hidden', !matches);
         if (matches) visible++;
       }

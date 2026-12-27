@@ -531,6 +531,7 @@ def run(browser, url, data):
     b.click('[data-filter=groups]')
     expect(b.locator('#contacts-empty')).to_have_text('还没有群聊')
     a.click('#create-group')
+    expect(a.locator('#muted-only')).to_be_hidden()
     a.fill('#group-title','Secret team')
     expect(a.locator('#member-count')).to_have_text('已选 1/24 人')
     a.click('#selected-only')
