@@ -256,3 +256,11 @@ export async function openLiveHandshake(base, context, box) {
   const key = await msgKey(base, salt, info);
   return new Uint8Array(await subtle.decrypt({ name:'AES-GCM', iv, additionalData:info }, key, b64dec(box.ct)));
 }
+
+// Keep pending transfer keys separate from chat messages, drafts and snapshots.
+// Bind the account, opt-in generation and client message ID to the sealed record.
+const uploadContext = (user, scope, id) => 'qclb/local-upload/v1|' + user + '|' + scope + '|' + id;
+export const sealUpload = (identity, user, scope, id, record) =>
+  sealLocal(identity, uploadContext(user, scope, id), record);
+export const openUpload = (identity, user, scope, id, box) =>
+  openLocal(identity, uploadContext(user, scope, id), box);
