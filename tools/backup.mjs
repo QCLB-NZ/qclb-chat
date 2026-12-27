@@ -75,10 +75,17 @@ function database(root, files) {
   requireCheck(record(db) && record(db.users) && record(db.sessions) && Array.isArray(db.messages) &&
     ['groups','reads','invitations'].every(k => db[k] === undefined || record(db[k])), '数据库结构不受支持');
   let previous = 0;
+  const used = new Set();
   for (const m of db.messages) {
     requireCheck(record(m) && Number.isSafeInteger(m.id) && m.id > previous && Number.isFinite(m.ts) &&
       Object.hasOwn(db.users, m.from) && (m.group ? Object.hasOwn(db.groups || {}, m.group) : Object.hasOwn(db.users, m.to)),
       '消息顺序、时间或引用无效');
+    if (m.recalledId !== undefined) {
+      requireCheck(Number.isSafeInteger(m.recalledId) && m.recalledId >= 1 &&
+        m.recalledId < m.id && !used.has(m.recalledId), '撤回消息编号无效或冲突');
+      used.add(m.recalledId);
+    }
+    used.add(m.id);
     previous = m.id;
     if (!m.file) continue;
     const size = sizes.get('attachments/' + m.file);

@@ -63,6 +63,34 @@ test('invalid database input stops before upload recovery and never prints the J
   }
 });
 
+test('startup and offline backup reject ambiguous recall positions before modifying data', t => {
+  const root = temporary(t), dir = path.join(root, 'source'), snapshot = path.join(root, 'backup');
+  fs.mkdirSync(dir);
+  const dbFile = path.join(dir, 'db.json');
+  const old = writeOldFile(dir, 'upload-progress', randomUUID() + '.json');
+  const msg = { id:1, from:'alice', to:'bob', ts:Date.now() };
+  const notice = { ...msg, id:4, recalledId:2 };
+  const data = { users:{ alice:{}, bob:{} }, sessions:{}, nextId:7 };
+  for (const messages of [
+    ...[0, -1, 1.5, '2', null, 4, 5].map(recalledId => [{ ...notice, recalledId }]),
+    [msg, { ...notice, recalledId:1 }],
+    [notice, { ...notice, id:5 }],
+    [notice, { ...notice, id:6, recalledId:4 }],
+  ]) {
+    const raw = JSON.stringify({ ...data, messages });
+    fs.writeFileSync(dbFile, raw);
+    assert.throws(() => create(dir, snapshot), /撤回/);
+    assert.ok(!fs.existsSync(snapshot));
+    refused(dir, /撤回/);
+    assert.equal(fs.readFileSync(dbFile, 'utf8'), raw);
+    assert.equal(fs.readFileSync(old, 'utf8'), 'private-test-value');
+  }
+  // Out-of-order recalls and gaps from retention remain valid.
+  fs.writeFileSync(dbFile, JSON.stringify({ ...data, messages:[notice, { ...notice, id:6, recalledId:1 }] }));
+  const copy = create(dir, snapshot);
+  assert.equal(verify(snapshot, copy.sha256).messages, 2);
+});
+
 test('the original snapshot and unfinished restore directories cannot become live stores', t => {
   const dir = temporary(t);
   const source = path.join(dir, 'source'), copy = path.join(dir, 'backup');
