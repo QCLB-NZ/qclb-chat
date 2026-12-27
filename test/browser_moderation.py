@@ -2,7 +2,7 @@
 from playwright.sync_api import expect
 
 
-def test_moderation(owner, admin, member, paste_image):
+def test_moderation(owner, admin, member, paste_image, drop_file):
     owner.click('#group-edit')
     grant = owner.locator('[data-member=bob] .admin-role')
     expect(grant).to_have_attribute('aria-pressed', 'false')
@@ -46,6 +46,7 @@ def test_moderation(owner, admin, member, paste_image):
     for selector in ['#send-btn','#send-text','#attach','#voice','#emoji-toggle']:
         expect(member.locator(selector)).to_be_disabled()
     assert not paste_image(member)
+    assert drop_file(member) == [True, True]
     expect(member.locator('#draft')).to_be_hidden()
     expect(member.locator('#send-text')).to_have_value('preserved while muted')
     member.locator('.meta').last.get_by_text('回应', exact=True).click()

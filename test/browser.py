@@ -37,7 +37,29 @@ def paste_image(page, mime='image/png', count=1, text='', oversized=False, targe
                png=base64.b64encode(png).decode()))
 
 
-def test_image_draft(page):
+def drop_file(page, kind='single', target='#send-text'):
+    return page.locator(target).evaluate("""(el, kind) => {
+        const data = new DataTransfer();
+        if (kind === 'text') data.setData('text/plain', 'ordinary text');
+        else {
+            const content = kind === 'large' ? new Uint8Array(8 * 1048576 + 1) : 'hello';
+            data.items.add(new File([content], 'report.txt'));
+            if (kind === 'multiple') data.items.add(new File(['extra'], 'extra.txt'));
+        }
+        // Chromium returns fresh item wrappers when reading data.items.
+        const original = DataTransferItem.prototype.webkitGetAsEntry;
+        try {
+            if (kind === 'directory') DataTransferItem.prototype.webkitGetAsEntry = () => ({isDirectory:true});
+            return ['dragover', 'drop'].map(type => !el.dispatchEvent(new DragEvent(type, {
+                dataTransfer:data, bubbles:true, cancelable:true
+            })));
+        } finally {
+            DataTransferItem.prototype.webkitGetAsEntry = original;
+        }
+    }""", kind)
+
+
+def test_attachment_draft(page):
     uploads = []
 
     def watch_uploads(request):
@@ -48,6 +70,21 @@ def test_image_draft(page):
     summary = page.locator('#draft-summary')
     quote = summary.inner_text()
     assert 'private text' in quote
+    assert drop_file(page, 'text') == [False, False]
+    assert drop_file(page, target='body') == [True, True]
+    expect(summary).to_have_text(quote)
+    for kind in ['multiple', 'directory']:
+        assert drop_file(page, kind) == [True, True]
+        expect(page.locator('#toast')).to_contain_text('只拖入一个文件')
+        expect(summary).to_have_text(quote)
+    assert drop_file(page, 'large') == [True, True]
+    expect(page.locator('#toast')).to_contain_text('附件最大')
+    expect(summary).to_have_text(quote)
+    assert drop_file(page, target='#send-form') == [True, True]
+    expect(summary).to_have_text(quote + ' · report.txt')
+    expect(page.locator('#send-text')).to_have_value('unsent draft')
+    page.click('#clear-draft')
+    page.locator('.meta').last.get_by_text('回复').click()
     assert not paste_image(page, target='body')
     assert not paste_image(page, text='ordinary text')
     assert not paste_image(page, count=2)
@@ -58,6 +95,9 @@ def test_image_draft(page):
     for mime in ['image/jpeg', 'image/webp']:
         assert paste_image(page, mime=mime)
         expect(summary).to_have_text(quote + ' · secret-photo.' + mime.split('/')[1])
+        assert drop_file(page) == [True, True]
+        expect(page.locator('#toast')).to_contain_text('已有附件')
+        expect(summary).to_have_text(quote + ' · secret-photo.' + mime.split('/')[1])
         assert paste_image(page)
         expect(page.locator('#toast')).to_contain_text('已有附件')
         expect(summary).to_have_text(quote + ' · secret-photo.' + mime.split('/')[1])
@@ -66,7 +106,7 @@ def test_image_draft(page):
         page.locator('.meta').last.get_by_text('回复').click()
     page.remove_listener('request', watch_uploads)
     assert not uploads
-    print('image paste, text fallback, limits and quote preservation OK', flush=True)
+    print('file drop, image paste, text fallback, limits and quote preservation OK', flush=True)
 
 
 def contact(page, name):
@@ -290,7 +330,7 @@ def run(browser, url, data):
     expect(b.locator('.reactions button')).to_have_count(0)
     print('encrypted reactions, replacement, removal and draft preservation OK', flush=True)
     b.locator('.meta').last.get_by_text('回复').click()
-    test_image_draft(b)
+    test_attachment_draft(b)
     with b.expect_request(lambda r: r.method == 'POST' and r.url == url + '/api/messages') as quoted:
         send(b, 'reply 🙂')
     assert all(word not in quoted.value.post_data for word in ['replyTo', 'private text', 'quote'])
@@ -655,7 +695,7 @@ def run(browser, url, data):
     c.click('#search-close')
     print('group recall and audio disposal OK', flush=True)
     test_upload(b, c)
-    test_moderation(a, b, c, paste_image)
+    test_moderation(a, b, c, paste_image, drop_file)
     # Carol keeps the same conversation open while Alice changes membership.
     carol_receipt = c.locator('[data-sent]').first
     expect(carol_receipt).to_have_text('2 人已读')
@@ -790,6 +830,8 @@ def run(browser, url, data):
     expect(a.locator('.badge')).to_have_count(0)
     expect(a.locator('#send-btn')).to_be_disabled()
     expect(a.locator('#verify')).to_be_hidden()
+    assert drop_file(a) == [True, True]
+    expect(a.locator('#draft')).to_be_hidden()
     contact(a, 'bob')
     b.click('#btn-back')
     contact(b, 'alice')

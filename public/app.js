@@ -1544,6 +1544,24 @@ function attachFile(file) {
   updateDraft({ file });
 }
 
+function dragFile(event) {
+  const data = event.dataTransfer;
+  // During dragover the file list is protected. Cancel file navigation page-wide.
+  if (event.defaultPrevented || !data?.types.includes('Files')) return;
+  event.preventDefault();
+  const allowed = S.active && !$('attach').disabled && $('send-form').contains(event.target);
+  if (event.type === 'dragover') {
+    data.dropEffect = allowed ? 'copy' : 'none';
+    return;
+  }
+  if (!allowed) return;
+  if (S.drafts.get(S.active)?.file) return toast('已有附件，请先移除再拖入');
+  const items = Array.from(data.items).filter(item => item.kind === 'file');
+  if (items.length !== 1 || data.files.length !== 1 || items[0].webkitGetAsEntry?.()?.isDirectory)
+    return toast('请只拖入一个文件，不支持文件夹');
+  attachFile(data.files[0]);
+}
+
 function pasteImage(event) {
   if (!S.active || $('attach').disabled || event.defaultPrevented) return;
   const data = event.clipboardData;
@@ -2375,6 +2393,8 @@ async function init() {
     const file = $('file').files[0]; $('file').value = '';
     if (file) attachFile(file);
   };
+  document.addEventListener('dragover', dragFile);
+  document.addEventListener('drop', dragFile);
   $('send-text').onpaste = pasteImage;
   $('clear-draft').onclick = () => updateDraft({ file:null, quote:'', quoteId:null });
   window.addEventListener('online', () => {
