@@ -145,6 +145,7 @@
       </header>
       <button type="button" id="live-inbox" aria-haspopup="dialog" hidden>临时单聊邀请</button>
       <button type="button" id="invites-open" aria-haspopup="dialog" hidden>群邀请</button>
+      <button type="button" id="resume-inbox" hidden>待续传附件</button>
       <label class="contact-search">
         <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="m12 12 5 5"/></svg>
         <input id="contact-filter" type="search" aria-keyshortcuts="Control+k Meta+k" title="搜索联系人或群聊（Ctrl / ⌘ + K）" placeholder="搜索联系人或群聊" aria-label="搜索联系人或群聊">
@@ -326,6 +327,11 @@
       <strong>加密文字草稿</strong>
       <p>最多 20 个会话，保留 7 天。只保存输入框文字，联系人或群编号可在本机存储中看到。</p>
       <button id="draft-toggle">开启草稿</button>
+    </section>
+    <section id="upload-setting" hidden>
+      <strong>刷新后续传附件</strong>
+      <p>最多加密保存两份分片上传的文件和说明，一小时内可恢复。重新登录后需确认收件人才能续传。</p>
+      <button id="upload-toggle">开启续传保存</button>
     </section>
   </dialog>
 

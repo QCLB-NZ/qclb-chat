@@ -15,7 +15,8 @@ import { androidAlerts } from './android-alerts.js';
 import { androidDocuments } from './android-documents.js';
 import { initVoice } from './voice.js';
 import { uploadChunks } from './upload.js';
-import { attachmentLimit, regularLimit, uploadParts, validParts, fileContext } from './file-parts.js';
+import { localUploads, canStoreUploads, clearStoredUploads, uploadPreference } from './upload-store.js';
+import { attachmentLimit, regularLimit, uploadParts, validParts, fileContext, prepareFile, uploadChunkSize } from './file-parts.js';
 import { fileTransfers, fileSize } from './file-transfer.js';
 import { browserNotices } from './notifications.js';
 import { preferenceKey, readPreferences, savePreference, notificationText } from './preferences.js';
@@ -161,6 +162,7 @@ function storeIdentity(blob, changed) {
       localStorage.removeItem(LS_BACKUP(username));
       localStorage.removeItem(cacheKey(username));
       localStorage.removeItem(draftKey(username));
+      clearStoredUploads(username).catch(() => toast('旧续传副本清理失败，请检查本机存储'));
     }
     localStorage.setItem(LS_ID(username), JSON.stringify(blob));
     localStorage.removeItem(pendingIdentity(username, pub));
@@ -431,7 +433,7 @@ async function offlineRead() {
   } catch (err) { authMsg(err.name === 'Error' ? err.message : '缓存无法解锁，可能已损坏或更换密钥'); }
 }
 
-let closeDevices, closeBackup, cancelVoice, draftStore;
+let closeDevices, closeBackup, cancelVoice, draftStore, uploadStore;
 function draftBinding(name) {
   const g = S.groups.get(name);
   if (g?.invalid || (isGroup(name) && !g)) return;
@@ -447,6 +449,9 @@ function draftStatus(name, value) {
 }
 function storageButtons() {
   renderCacheButton();
+  const enabled = uploadStore.enabled();
+  $('upload-setting').hidden = !enabled && (!canStoreUploads() || !supportsCheckpoints(S.config));
+  $('upload-toggle').textContent = enabled ? '清除并停用续传保存' : '开启续传保存';
   $('draft-toggle').textContent = draftStore.enabled() ? '清除并停用草稿' : '开启草稿';
 }
 function toggleDrafts() {
@@ -475,6 +480,8 @@ async function logout(expired = false) {
   for (const jobs of S.queue.values()) {
     for (const job of jobs) { clearTimeout(job.retryTimer); job.uploadAbort?.abort(); }
   }
+  uploadStore?.close();
+  uploadStore = null;
   draftStore?.close();
   draftStore = null;
   $('storage-dialog').close();
@@ -508,6 +515,7 @@ async function logout(expired = false) {
 
 // ---------------- 聊天主界面 ----------------
 async function enterChat() {
+  startUploads();
   S.preferences = readPreferences(localStorage.getItem(preferenceKey(S.me)));
   draftStore = localDrafts({ user:S.me, identity:{ privateKey:S.priv, pubJwk:S.myPub },
     binding:draftBinding, status:draftStatus, warn:toast });
@@ -667,6 +675,13 @@ async function syncState(r, token, gen) {
     if (editing?.group === name) $('group-dialog').close();
   }
   S.groups = groups;
+  for (const jobs of S.queue.values()) {
+    for (const job of jobs) {
+      if (!job.paused || matchesDestination(job)) continue;
+      clearPending(job.name, job.id);
+      toast('收件人已变化，原续传任务已移除');
+    }
+  }
   inbox.sync(r.invitations || []);
   if (editing && $('group-dialog').open) memberControls?.invitations(inbox.outgoing(editing.group));
   if (!S.revision) {
@@ -771,7 +786,11 @@ async function pollLoop() {
       }
       // Only sends ahead of the ordered poll cursor still need deduplication.
       for (const id of S.seen) if (id <= S.lastId) S.seen.delete(id);
-      if (!S.ready && r.messages.length < 200) { S.ready = true; scheduleCache(); }
+      if (!S.ready && r.messages.length < 200) {
+        S.ready = true;
+        scheduleCache();
+        recoverUploads(token);
+      }
       await liveChat.sync(r.live);
       if (!current(token) || gen !== S.pollGen) break;
       connection(S.ready ? '已连接 · 端到端加密' : '同步历史消息…');
@@ -862,6 +881,7 @@ function contactRows() {
     const draft = S.drafts.has(name) && !pref?.private;
     const by = m?.from === S.me ? '我 · ' : group && m ? m.from + ' · ' : '';
     const preview = pref?.private ? '已隐藏预览' : draft ? '草稿' :
+      S.queue.get(name)?.some(job => job.paused) ? '附件待确认续传' :
       S.queue.get(name)?.length ? '有待发送的消息' :
       m ? by + label(m).slice(0,60) : group ? group.members.length + ' 位成员' : '发起加密会话';
     return {
@@ -884,7 +904,15 @@ function showContactList(focus) {
   focus();
 }
 const contactList = initContacts({ rows:contactRows, open:openConv, showList:showContactList });
-const renderContacts = contactList.draw;
+function renderContacts() {
+  contactList.draw();
+  const control = $('resume-inbox');
+  const paused = [...S.queue.values()].flat().filter(job => job.paused);
+  control.hidden = !paused.length;
+  control.textContent = paused.length ? '待续传附件 · ' + paused.length : '';
+  const next = (paused.find(job => job.name !== S.active) || paused[0])?.name;
+  control.onclick = next ? () => openConv(next) : null;
+}
 const closeEmoji = initEmojiPanel({
   toggle:$('emoji-toggle'), panel:$('emoji-panel'), input:$('send-text'), warn:toast,
 });
@@ -1063,7 +1091,7 @@ function applyRecall(name, event) {
   const list = S.msgs.get(name);
   const index = list?.findIndex(m => m.id === id) ?? -1;
   if (index >= 0 && list[index].recalled) return;
-  const notice = { id, from, ts, recalled:true, text:(from === S.me ? '我' : from) + '撤回了一条消息' };
+  const notice = { id, from, ts, clientId, recalled:true, text:(from === S.me ? '我' : from) + '撤回了一条消息' };
   if (from === S.me && clientId) clearPending(name, clientId);
   discardReferences(name, new Set([id]));
   if (!isGroup(name)) invalidateCache();
@@ -1264,10 +1292,126 @@ function renderDraft() {
   const largeSize = d.file?.size > regularLimit ? fileSize(d.file.size) : '';
   $('draft-summary').textContent = [d.quote, largeSize, d.file?.name].filter(Boolean).join(' · ');
 }
+// The browser may have closed between receiving an upload ACK and binding
+// the encrypted file to a message. Never resume a restored job automatically.
+const supportsCheckpoints = config => config.uploadCheckpoints === true && config.chunkSize === uploadChunkSize;
+function startUploads() {
+  uploadStore = localUploads({
+    user:S.me, identity:{ privateKey:S.priv, pubJwk:S.myPub }, warn:toast,
+    expired(id) {
+      for (const jobs of S.queue.values()) {
+        const job = jobs.find(item => item.id === id);
+        if (!job) continue;
+        job.saved = false;
+        if (job.paused) {
+          clearPending(job.name, id);
+          toast('本机续传任务已过期，请重新选择附件');
+        } else if (S.active === job.name) renderQueue();
+      }
+    },
+  });
+}
+
+function resetUploadStore() {
+  uploadStore?.close();
+  startUploads();
+  for (const queue of S.queue.values()) {
+    for (const job of queue) {
+      job.saved = false;
+      if (job.paused) clearPending(job.name, job.id);
+    }
+  }
+  renderQueue();
+}
+
+async function toggleUploads() {
+  const store = uploadStore, control = $('upload-toggle');
+  control.disabled = true;
+  try {
+    if (store.enabled()) {
+      if (!confirm('清除本机已保存的续传任务并停用保存？正在发送的附件仍会继续。')) return;
+      await store.clear();
+      if (store === uploadStore) resetUploadStore();
+    } else {
+      if (!confirm('加密保存最多两份分片上传任务？文件和说明会占用本机空间，退出后仍可在一小时内恢复。共用设备请勿开启。')) return;
+      await store.enable();
+    }
+  } catch { if (store === uploadStore) toast('无法更改续传设置，请检查本机存储空间'); }
+  finally {
+    control.disabled = false;
+    if (S.me) storageButtons();
+  }
+}
+
+function matchesDestination(job) {
+  const group = S.groups.get(job.name);
+  if (job.from !== S.me || job.version !== group?.version || (isGroup(job.name) && (!group || group.invalid)))
+    return false;
+  try { return JSON.stringify(job.keys) === JSON.stringify(checkedKeys(peers(job.name))); }
+  catch { return false; }
+}
+function attachmentFor(job) {
+  return { ...job.prepared.keys, id:job.uploadId, name:job.file.name, type:job.file.type };
+}
+async function recoverUploads(token) {
+  const store = uploadStore;
+  let invalid = 0;
+  try {
+    await store.restore(job => {
+      if (!current(token) || store !== uploadStore) return false;
+      if (S.msgs.get(job.name)?.some(m => m.from === S.me && m.clientId === job.id)) return false;
+      if (!matchesDestination(job)) { invalid++; return false; }
+      const queue = S.queue.get(job.name) || [];
+      if (job.body) job.attachment = attachmentFor(job);
+      Object.assign(job, { paused:true, saved:true, token });
+      queue.push(job);
+      S.queue.set(job.name, queue);
+      renderContacts();
+      if (S.active === job.name) renderQueue();
+      return true;
+    });
+    if (!current(token) || store !== uploadStore) return;
+    if (invalid) toast('收件人密钥或群资料已变化，相关续传任务已移除');
+  } catch { if (current(token)) toast('本机续传记录暂时无法读取'); }
+}
+
+function resumeUpload(job) {
+  if (!job.paused || !current(job.token) || !S.queue.get(job.name)?.includes(job)) return;
+  if (!uploadStore.owns(job.id) || !matchesDestination(job)) {
+    clearPending(job.name, job.id);
+    return toast('任务已过期或收件人已变化，请重新选择附件');
+  }
+  if (!supportsCheckpoints(S.config) || job.file.size > maxFileSize())
+    return toast('当前服务不支持此附件的续传，请稍后再试');
+  const info = ['继续向「' + title(job.name) + '」发送以下附件？', job.file.name + ' · ' + fileSize(job.file.size)];
+  if (job.text) info.push('说明：' + job.text.slice(0, 240));
+  if (job.quote) info.push('引用：' + job.quote);
+  if (!confirm(info.join('\n'))) return;
+  if (!uploadStore.owns(job.id) || !matchesDestination(job)) return toast('任务已失效');
+  job.paused = false;
+  renderContacts();
+  transmit(job);
+}
+
+async function checkpointUpload(job) {
+  if (!job.saved || !current(job.token)) return;
+  const store = uploadStore;
+  try { if (await store.checkpoint(job)) return; }
+  catch { /* Don't leave a stale envelope on disk if a newer one failed to save. */ }
+  if (current(job.token) && store === uploadStore && job.saved) {
+    job.saved = false;
+    await store.forget(job.id);
+    if (current(job.token)) toast('保存进度失败，本次仅在当前页面续传');
+  }
+}
+
 function clearPending(name,id) {
   const queue = S.queue.get(name);
   if (!queue) return;
-  clearTimeout(queue.find(job => job.id === id)?.retryTimer);
+  const pending = queue.find(job => job.id === id);
+  if (!pending) return;
+  clearTimeout(pending.retryTimer);
+  uploadStore?.forget(id);
   S.queue.set(name, queue.filter(job => job.id !== id));
   if (S.active === name) renderQueue();
   renderContacts();
@@ -1280,23 +1424,42 @@ function abandon(job) {
       .catch(() => {}); // Busy, already bound or offline. Unbound files expire automatically.
   }
 }
+function savedFileInfo(node, job, detail) {
+  node.classList.add('saved-file');
+  const name = document.createElement('strong'), status = document.createElement('small');
+  name.textContent = job.file.name;
+  name.dir = 'auto';
+  status.textContent = detail;
+  node.title = job.file.name + ' · ' + detail;
+  node.replaceChildren(name, status);
+}
 function renderQueue() {
   const el = $('queue');
   el.replaceChildren();
   for (const job of S.queue.get(S.active) || []) {
     const line = document.createElement('div'); line.className = 'pending';
     const info = document.createElement('span');
+    if (job.paused) {
+      line.classList.add('paused-upload');
+      savedFileInfo(info, job, '待确认续传 · ' + fileSize(job.file.size));
+      const resume = button('续传', () => resumeUpload(job));
+      resume.disabled = !!S.groups.get(job.name)?.muted?.includes(S.me);
+      line.append(info, resume, button('放弃', () => abandon(job)));
+      el.append(line);
+      continue;
+    }
     const stage = job.uploadAbort ? (job.percent == null ? '正在加密' : '上传 ' + job.percent + '%') : '发送中';
     info.textContent = (job.error || stage) + ' · ' + (job.reaction ? '表情回应' : job.file?.name || job.text);
+    if (job.saved) savedFileInfo(info, job, (job.error || stage) + ' · 已存续传副本');
     line.append(info);
     if (job.percent != null && job.percent < 100) {
       const meter = document.createElement('progress');
       meter.max = 100; meter.value = job.percent;
       meter.setAttribute('aria-label', '附件上传进度');
-      line.append(meter);
+      (job.saved ? info : line).append(meter);
     }
     if (job.error) {
-      info.className = 'failed';
+      info.classList.add('failed');
       const retry = button('重试', () => { job.retries = 0; transmit(job); });
       retry.disabled = !!S.groups.get(job.name)?.muted?.includes(S.me);
       line.append(retry, button('放弃', () => abandon(job)));
@@ -1324,6 +1487,26 @@ async function upload(job) {
   }
   refresh();
   try {
+    const store = uploadStore;
+    if (!job.prepared && store.enabled() && supportsCheckpoints(S.config) && job.file.size + 16 > uploadChunkSize) {
+      job.prepared = await prepareFile({ file:job.file, from:job.from, clientId:job.id, signal:ctrl.signal });
+      checkDestination(job);
+      try { job.saved = await store.save(job, ctrl.signal); }
+      catch { job.saved = false; }
+      ctrl.signal.throwIfAborted();
+      if (!job.saved) toast('续传副本未保存，本次仅在当前页面续传。请检查存储空间和待发数量');
+      refresh();
+    }
+    if (job.prepared) {
+      await uploadChunks({ clientId:job.id, ct:job.prepared.blob, fileVersion:job.prepared.keys.v,
+        expectedChunkSize:uploadChunkSize, request, progress:async (id, done, size) => {
+          const changed = job.uploadId !== id;
+          progress(id, done, size);
+          if (changed) await checkpointUpload(job);
+        } });
+      ctrl.signal.throwIfAborted();
+      return attachmentFor(job);
+    }
     if (job.file.size > regularLimit) {
       job.parts ??= {};
       return await uploadParts({ file:job.file, from:job.from, clientId:job.id, state:job.parts,
@@ -1384,7 +1567,7 @@ function checkDestination({ token, name, version, keys }) {
   return group;
 }
 async function transmit(job, refreshUpload = true) {
-  if (job.busy || !current(job.token) || !S.queue.get(job.name)?.includes(job)) return;
+  if (job.busy || job.paused || !current(job.token) || !S.queue.get(job.name)?.includes(job)) return;
   clearTimeout(job.retryTimer);
   job.retryOnline = false; job.busy = true; job.error = ''; renderQueue();
   const { name, from, text, token, id, keys, version } = job;
@@ -1402,6 +1585,8 @@ async function transmit(job, refreshUpload = true) {
         job.body = { ...base, to:name, ...await Q.encryptMessage(await getBase(name),from,name,text,details) };
       }
     }
+    if (!S.queue.get(name)?.includes(job)) return;
+    if (job.saved) await checkpointUpload(job);
     if (!S.queue.get(name)?.includes(job)) return;
     checkDestination(job);
     const result = await api('POST','/api/messages',job.body,AbortSignal.timeout(30000));
@@ -1702,6 +1887,13 @@ async function init() {
     if ($('conversation-dialog').open) loadConversationSettings();
   });
   $('draft-toggle').onclick = toggleDrafts;
+  $('upload-toggle').onclick = toggleUploads;
+  window.addEventListener('storage', e => {
+    if (uploadStore && S.me && (e.key === uploadPreference(S.me) || e.key === null)) {
+      resetUploadStore();
+      if ($('storage-dialog').open) storageButtons();
+    }
+  });
   window.addEventListener('pagehide', () => draftStore?.flush());
   $('link-receive').onclick = () => $('link-file').click();
   $('link-file').onchange = onImport;
