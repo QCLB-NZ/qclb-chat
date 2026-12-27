@@ -210,5 +210,8 @@ export function localUploads({ user, identity, expired, warn }) {
     controller.abort();
     releaseAll();
   }
-  return { enabled, enable, clear, save, restore, checkpoint, forget, close };
+  function owns(id) {
+    try { return !!current(id, held.get(id)); } catch { return false; }
+  }
+  return { enabled, enable, clear, save, restore, checkpoint, forget, owns, close };
 }

@@ -8,6 +8,7 @@ import tempfile
 from urllib.parse import parse_qs, urlparse
 from playwright.sync_api import expect, sync_playwright
 from browser_upload_store import test_upload_store
+from browser_upload_resume import test_upload_resume
 
 root = Path(__file__).resolve().parents[1]
 
@@ -151,6 +152,7 @@ def main():
                 test_upload_store(browser, match[1].decode())
                 with tempfile.TemporaryDirectory() as files:
                     run(browser, match[1].decode(), Path(data), Path(files) / '大文件测试-private-name.bin')
+                test_upload_resume(browser, match[1].decode(), Path(data))
             finally:
                 browser.close()
         finally:
