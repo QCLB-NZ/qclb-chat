@@ -186,8 +186,10 @@ button.primary:hover { background:#1d50d2; }
 .key-warn { background:#ffebe9; color:#82071e; padding:9px 16px; border-bottom:1px solid #ffcecb; overflow-wrap:anywhere; }
 .key-warn button { margin-left:8px; }
 .timeline { position:relative; display:flex; flex:1; min-height:0; }
-#jump-latest { position:absolute; bottom:12px; right:16px; color:#1259ba; background:white; border:1px solid #cadaf2; box-shadow:0 3px 14px #25467426; border-radius:24px; min-height:38px; padding:7px 13px; font-size:13px; font-weight:500; }
-#jump-latest:hover { background:#edf4ff; }
+#jump-reply { left:16px; }
+#jump-latest { right:16px; }
+#jump-reply, #jump-latest { position:absolute; bottom:12px; color:#1259ba; background:white; border:1px solid #cadaf2; box-shadow:0 3px 14px #25467426; border-radius:24px; min-height:38px; padding:7px 13px; font-size:13px; font-weight:500; }
+#jump-reply:hover, #jump-latest:hover { background:#edf4ff; }
 #jump-latest svg { width:16px; height:16px; margin-left:6px; vertical-align:middle; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; }
 .messages:focus-visible { outline:2px solid var(--focus); outline-offset:-2px; }
 .messages { min-width:0; overscroll-behavior:contain; list-style:none; margin:0; padding:25px clamp(22px,3.2vw,68px) 8px; overflow-y:auto; flex:1; display:flex; flex-direction:column; gap:10px; }

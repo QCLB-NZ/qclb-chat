@@ -56,6 +56,7 @@ export function initMessageSearch({ timeline, messages, active, read }) {
     const position = saved;
     reset();
     if (target) {
+      timeline.clearReply();
       const row = list.querySelector('[data-message="' + target.id + '"]');
       if (row) {
         const margin = Math.max(12, (list.clientHeight - row.offsetHeight) / 2);

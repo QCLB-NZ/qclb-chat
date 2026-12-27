@@ -869,7 +869,8 @@ function unread(name) {
   return count;
 }
 const searching = () => messageSearch.open();
-const timeline = initTimeline({ unread:() => unread(S.active), read:markRead, searching });
+const timeline = initTimeline({ unread:() => unread(S.active), read:markRead, searching,
+  locate:id => messageSearch.close({ id }) });
 const messageSearch = initMessageSearch({
   timeline, messages:() => S.msgs.get(S.active) || [], active:() => !!S.active, read:markRead,
 });
@@ -1056,6 +1057,7 @@ function openConv(name, push = true) {
   $('conv-empty').classList.add('hidden');
   $('conv-box').classList.remove('hidden');
   $('chat-view').classList.add('in-conv');
+  timeline.clearReply();
   messageSearch.reset();
   const last = S.reads[name]?.[S.me] || 0;
   const first = S.msgs.get(name)?.find(m => m.id > last && m.from !== S.me && !m.recalled);
@@ -1074,6 +1076,7 @@ function closeConv() {
   cancelVoice?.();
   closeVerification();
   S.active = null;
+  timeline.clearReply();
   $('chat-view').classList.remove('in-conv');
   $('conv-box').classList.add('hidden');
   $('conv-empty').classList.remove('hidden');
@@ -1160,6 +1163,7 @@ function keepUnsentDraft(job) {
   renderContacts();
 }
 function discardReferences(name, removed) {
+  if (S.active === name) timeline.clearReply(removed);
   if (removed.has(reactionTarget?.id)) closeReactions();
   for (const job of S.queue.get(name) || []) {
     if (removed.has(job.reaction?.id)) clearPending(name, job.id);
@@ -1325,6 +1329,7 @@ function appendMessage(m, scroll) {
         const source = quotedMessage(S.msgs.get(S.active), m);
         if (!source || !li.isConnected) return toast('原消息不可用');
         messageSearch.close(source);
+        timeline.rememberReply(source.id, m.id);
       });
       link.title = '定位原消息';
       link.setAttribute('aria-label', '定位原消息 · ' + m.quote);
