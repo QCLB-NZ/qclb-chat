@@ -231,10 +231,26 @@ def run(browser, url, data):
     assert len(attempts) == 2 and attempts[0] == attempts[1]
     a.unroute('**/api/messages', temporary_outage)
     expect(a.locator('[data-sent]').last).to_have_text('已读')
+    wide = a.evaluate('''() => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 2400;
+        canvas.height = 1600;
+        return canvas.toDataURL().split(',')[1];
+    }''')
+    filename = 'x' * 90 + '.png'
+    a.set_input_files('#file', {'name':filename, 'mimeType':'image/png', 'buffer':base64.b64decode(wide)})
     send(a, 'temporary message')
-    expect(b.locator('.bubble').last).to_have_text('temporary message')
+    expect(b.locator('.bubble').last).to_contain_text('temporary message')
     b.locator('.meta').last.get_by_text('回复').click()
     expect(b.locator('#draft-summary')).to_contain_text('temporary message')
+    expect(b.locator('.image-open')).to_have_count(0)
+    b.set_viewport_size({'width':320, 'height':560})
+    b.get_by_text('查看图片 · ' + filename).click()
+    b.click('.image-open')
+    expect(b.locator('#image-full')).to_have_js_property('naturalWidth', 2400)
+    expect(b.locator('#image-close')).to_be_in_viewport()
+    assert b.locator('#image-dialog').evaluate('e => e.scrollWidth <= e.clientWidth')
+    assert b.locator('#image-full').bounding_box()['width'] > b.locator('.bubble img').bounding_box()['width']
     b.context.set_offline(True)
     a.once('dialog', lambda dialog: dialog.accept())
     a.locator('[data-recall]').last.click()
@@ -242,6 +258,10 @@ def run(browser, url, data):
     expect(a.locator('#messages')).not_to_contain_text('temporary message')
     b.context.set_offline(False)
     expect(b.locator('.recalled')).to_contain_text('alice撤回')
+    expect(b.locator('#image-dialog')).to_be_hidden()
+    expect(b.locator('#image-dialog img[src]')).to_have_count(0)
+    expect(b.locator('#image-name')).to_be_empty()
+    b.set_viewport_size({'width':390, 'height':760})
     expect(b.locator('#draft')).not_to_be_visible()
     expect(b.locator('#messages')).not_to_contain_text('temporary message')
     print('direct recall, reconnect and draft quote cleanup OK', flush=True)
@@ -356,10 +376,37 @@ def run(browser, url, data):
     expect(a.locator('.failed')).to_be_visible()
     a.context.set_offline(False)
     expect(a.locator('.pending')).to_have_count(0)
+    downloads = []
+    def track_photo(request):
+        if '/api/files?message=' in request.url:
+            downloads.append(request.url)
+    b.on('request', track_photo)
     for page in [b,c]:
         expect(page.locator('.bubble').last).to_contain_text('new group message')
         page.get_by_text('查看图片',exact=False).first.click()
         expect(page.locator('.bubble img').first).to_have_js_property('naturalWidth', 1)
+        page.locator('.image-open').press('Enter')
+        expect(page.locator('#image-dialog')).to_be_visible()
+        expect(page.locator('#image-full')).to_have_attribute('src', page.locator('.bubble img').get_attribute('src'))
+        expect(page.locator('#image-name')).to_have_text('secret-photo.png')
+        expect(page.locator('#image-close')).to_be_in_viewport()
+        assert page.locator('#image-dialog').evaluate('e => e.scrollWidth <= e.clientWidth')
+        page.keyboard.press('Escape')
+        expect(page.locator('#image-dialog img[src]')).to_have_count(0)
+        expect(page.locator('.image-open')).to_be_focused()
+        page.click('.image-open')
+        page.click('#image-close')
+        expect(page.locator('#image-name')).to_be_empty()
+    with b.expect_download() as photo:
+        b.get_by_text('保存 · secret-photo.png').click()
+    assert photo.value.path().read_bytes() == png and len(downloads) == 1
+    b.remove_listener('request', track_photo)
+    b.click('.image-open')
+    b.evaluate('history.back()')
+    expect(b.locator('#contacts')).to_be_visible()
+    expect(b.locator('#image-dialog')).to_be_hidden()
+    expect(b.locator('#image-dialog img[src]')).to_have_count(0)
+    contact(b, 'Secret team')
     expect(a.locator('[data-sent]').last).to_have_text('2 人已读')
     expect(a.locator('[data-sent]').first).to_have_text('1 人已读')
     assert b.evaluate('document.body.scrollWidth <= innerWidth')
@@ -649,6 +696,11 @@ def run(browser, url, data):
     send(mobile, 'from my second login')
     contact(a, 'bob')
     expect(a.locator('.mine .bubble').last).to_have_text('from my second login')
+    mobile.click('#btn-back')
+    contact(mobile, 'Secret team')
+    mobile.get_by_text('查看图片 · secret-photo.png').click()
+    mobile.click('.image-open')
+    expect(mobile.locator('#image-dialog')).to_be_visible()
     a.click('#account-open')
     a.click('#devices-open')
     expect(a.locator('.device-current')).to_have_count(1)
@@ -663,6 +715,8 @@ def run(browser, url, data):
     expect(a.locator('#devices-status')).to_contain_text('已退出 1 个会话')
     expect(mobile.locator('#auth-view')).to_be_visible()
     expect(mobile.locator('#messages')).to_be_empty()
+    expect(mobile.locator('#image-dialog')).to_be_hidden()
+    expect(mobile.locator('#image-dialog img[src]')).to_have_count(0)
     expect(a.locator('#devices-list')).not_to_contain_text('Android')
     a.click('#devices-close')
     send(a, 'still signed in')
