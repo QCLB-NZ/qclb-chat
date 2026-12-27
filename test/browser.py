@@ -990,6 +990,22 @@ def run(browser, url, data):
     a.fill('#link-password', password)
     a.click('#link-create')
     expect(a.locator('#link-code')).to_be_visible()
+    # Advance wall time within one JS task so no interval can mask a missed resume.
+    assert a.evaluate('''() => {
+        const now = Date.now;
+        try {
+            Date.now = () => now() + 3600000;
+            document.dispatchEvent(new Event('visibilitychange'));
+            const code = document.getElementById('link-code');
+            return code.hidden && code.width === 0 &&
+                document.getElementById('link-status').textContent.includes('已过期');
+        } finally {
+            Date.now = now;
+        }
+    }''')
+    a.fill('#link-password', password)
+    a.click('#link-create')
+    expect(a.locator('#link-code')).to_be_visible()
     code_image = a.locator('#link-code').screenshot()
     mobile.set_input_files('#link-file', {'name':'link.png','mimeType':'image/png','buffer':code_image})
     expect(mobile.locator('#import-status')).to_contain_text('即将关联 alice')
