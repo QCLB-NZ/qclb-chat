@@ -21,6 +21,39 @@ python3 android/check-assets.py android/app/build/outputs/apk/debug/app-debug.ap
 
 请勿使用此阶段的 APK 注册需要长期保存密钥的账号。正式分发需要独立的签名与真机验证，仓库不存放签名密钥。
 
+## 升级前核对
+
+GitHub 公开的 v0.2.0 和 v0.3.0 调试包使用相同包名 `com.qclb.chat.debug`，签名证书不同。无法直接用这两个 APK 做常规覆盖升级。不要以卸载作为第一步。
+
+1. 先在原安装中导出密钥到应用目录以外的安全位置，用「验证备份」重新输入口令并核对身份指纹。只有口令无法找回被删除的私钥。
+2. 条件允许时，用独立设备或浏览器从备份登录，确认指纹与重要消息可以正常解密。确认本机草稿、待发送文件与重要下载已另行处理。系统不会为不同安装自动迁移这些内容。
+3. 下载后先比对发布页的文件 SHA-256。以下工具额外检查 Android 签名、包名、版本号与最低系统版本。文件摘要和签名证书指纹的含义不同。
+
+```sh
+python3 android/apk_info.py QCLB-Chat-v0.3.1-android-debug.apk --kind debug --previous QCLB-Chat-v0.3.0-android-debug.apk
+```
+
+使用 Android SDK Build Tools 35.0.0，设置 `ANDROID_HOME` 或 `ANDROID_SDK_ROOT`，无需连接设备。可用 `--certificate` 传入从独立可信渠道取得的 64 位十六进制证书 SHA-256。没有指定 `--previous` 时只校验当前包。退出码 0 表示所选检查通过，1 表示工具运行或验签、识别失败，2 表示无法确认常规升级。上述两个公开调试包预期返回 2。
+
+工具要求单一签名证书和递增的 versionCode，无法判断证书轮换谱系、系统策略以及设备剩余空间。检查通过后仍需在目标设备试装。应用未建立正式签名分发渠道。
+
+## 维护者本机签名
+
+正式分发前先确定签名责任人，使用受控环境和独立的长期签名密钥。将密钥文件、恢复副本和口令分别保管在仓库之外，另行记录证书 SHA-256。丢失签名密钥可能导致后续版本无法覆盖升级。请勿在 PR、日志、聊天或仓库中传递密钥与口令。
+
+以下步骤仅生成本机文件。需安装 Python 3.10 或以上版本、JDK 17、Gradle 8.11.1 和 Android SDK 35。在干净、已审核的源码目录执行，核对 `package.json` 与 `android/app/build.gradle` 版本。后续版本要增加 `versionCode`。
+
+```sh
+gradle -p android --no-daemon :app:assembleRelease :app:testReleaseUnitTest :app:lintRelease
+python3 android/sign_release.py --keystore "/secure/qclb.p12" --alias "qclb" --certificate "<证书 SHA-256>" --output "/secure/qclb-candidate"
+```
+
+签名证书指纹为去除冒号的 64 位十六进制字串。Android SDK 在签署时直接读取密钥并提示输入口令。后续每次升级请在末尾加上 `--previous "/secure/previous.apk"`，用上一次可信的非调试包核对签名、版本和系统要求。
+
+工具仅使用本次构建的 `app-release-unsigned.apk`，检查包名、版本、调试状态和全部前端资源，在独立副本上签署并验签。指定输出目录必须尚不存在。成功后核对目录中的 APK、`APK-INFO.json` 和 `SHA256SUMS`。资源核对不能证明原生代码来源，请在可信环境中自己构建。非调试包使用 `com.qclb.chat`，可与调试版同时安装，仍需单独导入密钥并验证历史记录。
+
+在未接入正式签名密钥的环境，可用 `python3 android/test_signing.py` 演练。该脚本使用一次性证书，测试后删除临时目录。CI 仅运行演练，仍只上传调试 APK。签名流程不会自动更新公开下载页，真机和升级验收仍需单独完成。
+
 ## 自建后台提醒
 
 先确认服务端支持 [提醒接口](../docs/CHAT-API.md#自建后台提醒)。登录后点左上角账号，选择「开启后台提醒」。Android 13 及以上需允许通知。旧服务端不会自动切换到其他提供商。

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { create, verify, rehearse } from '../tools/backup.mjs';
+import { create, verify, rehearse, restore } from '../tools/backup.mjs';
 
 function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qclb-backup-test-'));
@@ -90,4 +90,139 @@ test('backup CLI reports counts and checksums without names or private values', 
   assert.equal(result.status, 0);
   assert.doesNotMatch(first.stdout + result.stdout, /alice|bob|private-test-value|other private file/);
   assert.equal(run('verify', dest, 'incorrect').status, 1);
+});
+
+test('restore publishes only verified files in a new private directory without running retention', t => {
+  const { root, dest, file, files } = fixture(t);
+  const upload = randomUUID(), progress = path.join(root, 'upload-progress');
+  fs.mkdirSync(progress);
+  fs.writeFileSync(path.join(progress, upload + '.json'), '{"offset":0}');
+  fs.writeFileSync(path.join(files, upload), 'partial data');
+  const created = create(root, dest);
+  const target = dest + '-restore';
+  assert.throws(() => restore(dest, target), /SHA-256/);
+  assert.throws(() => restore(dest, target, 'f'.repeat(64)), /摘要/);
+  assert.equal(fs.existsSync(target), false);
+  assert.throws(() => restore(dest, dest + '/data/restore', created.sha256), /之外/);
+  assert.throws(() => restore(dest, root, created.sha256), { code:'EEXIST' });
+  assert.deepEqual(restore(dest, target, created.sha256), created);
+  assert.deepEqual(fs.readdirSync(target), ['data']);
+  const data = path.join(target, 'data');
+  for (const f of ['db.json', 'attachments/' + file, 'attachments/' + upload,
+    'upload-progress/' + upload + '.json', 'extra/other']) {
+    assert.deepEqual(fs.readFileSync(path.join(data, f)), fs.readFileSync(path.join(root, f)));
+  }
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(target).mode & 0o077, 0);
+    assert.equal(fs.statSync(data).mode & 0o077, 0);
+    assert.equal(fs.statSync(path.join(data,'db.json')).mode & 0o077, 0);
+  }
+  fs.writeFileSync(path.join(data, 'db.json'), 'changed after restore');
+  assert.throws(() => restore(dest, target, created.sha256), { code:'EEXIST' });
+  assert.equal(fs.readFileSync(path.join(data, 'db.json'), 'utf8'), 'changed after restore');
+  assert.deepEqual(verify(dest, created.sha256), created);
+});
+
+test('restore CLI refuses an altered backup and never prints its data', t => {
+  const { root, dest } = fixture(t);
+  const { sha256 } = create(root, dest);
+  const target = dest + '-copy';
+  const run = (...args) => spawnSync(process.execPath, ['tools/backup.mjs', 'restore', dest, target, ...args],
+    { encoding:'utf8' });
+  assert.equal(run().status, 1);
+  const res = run(sha256);
+  assert.equal(res.status, 0);
+  assert.equal(JSON.parse(res.stdout).sha256, sha256);
+  assert.doesNotMatch(res.stdout + res.stderr, /alice|bob|private-test-value|other private file/);
+  fs.writeFileSync(path.join(dest, 'data/db.json'), 'damaged');
+  const next = dest + '-cannot-restore';
+  const failure = spawnSync(process.execPath, ['tools/backup.mjs', 'restore', dest, next, sha256], { encoding:'utf8' });
+  assert.equal(failure.status, 1);
+  assert.equal(fs.existsSync(next), false);
+  assert.doesNotMatch(failure.stdout + failure.stderr, /alice|bob|private-test-value|other private file/);
+});
+
+test('opt-in restore clears only the staged session table and rejects unknown options', t => {
+  const { root, dest, file, files } = fixture(t);
+  const original = JSON.parse(fs.readFileSync(path.join(root, 'db.json'), 'utf8'));
+  const { sha256 } = create(root, dest);
+  const output = dest + '-new-logins';
+  const run = flag => spawnSync(process.execPath, ['tools/backup.mjs', 'restore', dest, output, sha256, flag],
+    { encoding:'utf8' });
+  assert.equal(run('--drop-session').status, 1);
+  assert.ok(!fs.existsSync(output));
+  const result = run('--drop-sessions');
+  assert.equal(result.status, 0);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.sessions, 0);
+  assert.equal(report.droppedSessions, 2);
+  assert.equal(report.sha256, sha256);
+  assert.doesNotMatch(result.stdout + result.stderr, /alice|bob|private-test-value|other private file/);
+  const restored = path.join(output, 'data');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(restored, 'db.json'))), { ...original, sessions:{} });
+  assert.deepEqual(fs.readFileSync(path.join(restored, 'attachments', file)), fs.readFileSync(path.join(files, file)));
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, 'db.json'))), original);
+  assert.equal(verify(dest, sha256).sessions, 2);
+});
+
+test('upgrade rehearsal uses the deployment file limit and verifies resumed ciphertext prefixes', async t => {
+  const { root, files, dest } = fixture(t);
+  const folder = path.join(root, 'upload-progress');
+  fs.mkdirSync(folder);
+  const chunk = 512 * 1024;
+  function checkpoint(info, length) {
+    const id = randomUUID();
+    fs.writeFileSync(path.join(files, id), Buffer.alloc(length, 232));
+    fs.writeFileSync(path.join(folder, id + '.json'), JSON.stringify({
+      version:1, at:Date.now(), username:'bob', clientId:randomUUID(), offset:chunk, size:chunk + 100, ...info,
+    }));
+    return id;
+  }
+  const large = checkpoint({ fileVersion:2, size:17 * chunk }, chunk + 59);
+  checkpoint({ at:Date.now() - 3601000 }, chunk);
+  checkpoint({ offset:chunk - 1 }, chunk);
+  checkpoint({ offset:0 }, 0);
+  checkpoint({ offset:chunk + 100 }, chunk + 100);
+  const { sha256 } = create(root, dest);
+  const lower = await rehearse(dest, sha256, 30, 8);
+  assert.equal(lower.maxFileMiB, 8);
+  assert.deepEqual(lower.uploads, { records:5, resumed:2, discarded:3, confirmedBytes:chunk+100, truncatedBytes:0 });
+  const raised = spawnSync(process.execPath, ['tools/backup.mjs', 'rehearse', dest, sha256], {
+    env:{ ...process.env, QCLB_MAX_FILE_MIB:'64' }, encoding:'utf8',
+  });
+  assert.equal(raised.status, 0);
+  const report = JSON.parse(raised.stdout);
+  assert.equal(report.maxFileMiB, 64);
+  assert.deepEqual(report.uploads, {
+    records:5, resumed:3, discarded:2, confirmedBytes:2*chunk+100, truncatedBytes:59,
+  });
+  assert.ok(!raised.stdout.includes(large));
+  assert.doesNotMatch(raised.stdout + raised.stderr, /alice|bob|clientId|upload-progress/);
+  assert.equal(fs.statSync(path.join(dest, 'data', 'attachments', large)).size, chunk + 59);
+  assert.equal(fs.statSync(path.join(files, large)).size, chunk + 59);
+  assert.equal(verify(dest, sha256).sha256, sha256);
+});
+
+test('rehearsal follows production expiry settings and removes malformed sessions only in the copy', async t => {
+  const { root, dest } = fixture(t);
+  const dbFile = path.join(root, 'db.json');
+  const db = JSON.parse(fs.readFileSync(dbFile));
+  Object.assign(db.sessions, { empty:null, absent:{ u:'bob' }, badDate:{ u:'bob', exp:'tomorrow' },
+    unknown:{ u:'missing', exp:Date.now()+300000 } });
+  fs.writeFileSync(dbFile, JSON.stringify(db));
+  const { sha256 } = create(root, dest);
+  const run = options => spawnSync(process.execPath, ['tools/backup.mjs', 'rehearse', dest, sha256], {
+    env:options, encoding:'utf8',
+  });
+  for (const options of [{ QCLB_RETENTION_DAYS:' ' }, { QCLB_RETENTION_DAYS:'1e-1000' },
+                         { QCLB_SESSION_DAYS:'0' }]) assert.equal(run(options).status, 1);
+  const result = run({ QCLB_RETENTION_DAYS:'0.5', QCLB_SESSION_DAYS:'0.25' });
+  assert.equal(result.status, 0);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.retentionDays, 0.5);
+  assert.equal(report.before.sessions, 6);
+  assert.equal(report.after.sessions, 1);
+  assert.equal(report.after.messages, 1);
+  assert.equal(verify(dest, sha256).sessions, 6);
+  assert.deepEqual(JSON.parse(fs.readFileSync(dbFile)), db);
 });
