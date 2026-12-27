@@ -161,6 +161,33 @@ def run(browser, base, data, source):
         expect(button).to_have_text('下载文件')
         expect(b.locator('.file-transfer progress')).not_to_be_visible()
 
+    # Check the live countdown and an immediate refresh after a suspended tab wakes.
+    pause_second()
+    b.evaluate('window.realNow = Date.now; window.now = Date.now(); Date.now = () => window.now')
+    try:
+        pause.click()
+        expect(resume).to_be_visible()
+        held.pop().abort()
+        transfer = b.locator('.file-transfer')
+        expect(transfer).to_contain_text('已暂停，本页进度最多再保留 120 秒')
+        b.evaluate('window.now += 1000')
+        expect(transfer).to_contain_text('再保留 119 秒')
+        assert '再保留 60 秒' in transfer.evaluate('''el => {
+          window.now += 59500;
+          document.dispatchEvent(new Event('visibilitychange'));
+          return el.textContent;
+        }''')
+        with b.expect_request('**/api/files?message=*&part=1'):
+            resume.click()
+        b.evaluate('window.now += 60000; document.dispatchEvent(new Event("visibilitychange"))')
+        expect(transfer).to_contain_text('已校验')
+        expect(pause).to_be_visible()
+        button.click()
+        held.pop().abort()
+        assert requests == [0, 1, 1] and not saved
+    finally:
+        b.evaluate('Date.now = window.realNow; delete window.realNow; delete window.now')
+
     # Retrying the same block must not renew the lifetime of verified bytes.
     pause_second()
     pause.click()
@@ -242,6 +269,7 @@ def run(browser, base, data, source):
         requests.clear()
         button.click()
         expect(resume).to_be_visible(timeout=18000)
+        expect(b.locator('.file-transfer')).to_contain_text('网络中断，本页进度最多再保留')
         assert requests == [0, 1, 2, 2, 2, 2] and not saved
         expect(b.locator('.file-transfer progress')).to_have_js_property('value', 2 * (chunk-16))
         assert b.evaluate('document.querySelector("#messages").scrollWidth <= document.querySelector("#messages").clientWidth')

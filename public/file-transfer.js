@@ -103,17 +103,28 @@ export function fileTransfers({ token, expired, toast, documents }) {
         const now = Date.now();
         pauseUntil ??= now + holdMs;
         if (now >= pauseUntil) return reset();
-        const seconds = Math.ceil((pauseUntil - now) / 1000);
-        describe((manual ? '已暂停' : '网络中断') + '，本页进度最多再保留 ' + seconds + ' 秒');
         toggle.textContent = '继续下载';
         hold(pauseUntil);
         return new Promise(resolve => {
+          // Keep the original expiry timer independent of display updates.
+          let tick;
+          function countdown() {
+            clearTimeout(tick);
+            const remaining = pauseUntil - Date.now();
+            if (remaining <= 0) return reset();
+            const seconds = Math.ceil(remaining / 1000);
+            describe((manual ? '已暂停' : '网络中断') + '，本页进度最多再保留 ' + seconds + ' 秒');
+            if (!document.hidden) tick = setTimeout(countdown, remaining - (seconds - 1) * 1000);
+          }
           function finish() {
+            clearTimeout(tick);
+            document.removeEventListener('visibilitychange', countdown);
             releaseTimer();
             ctrl.signal.removeEventListener('abort', finish);
             resolve();
           }
           ctrl.signal.addEventListener('abort', finish);
+          document.addEventListener('visibilitychange', countdown);
           toggle.onclick = () => {
             if (!checkDeadline()) return;
             if (!valid()) return reset();
@@ -121,6 +132,7 @@ export function fileTransfers({ token, expired, toast, documents }) {
             progress(meter.value, a.size);
             finish();
           };
+          countdown();
         });
       }
       progress(0, a.size);
