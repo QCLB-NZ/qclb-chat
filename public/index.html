@@ -475,6 +475,10 @@
       <p class="muted" id="group-policy"></p>
       <p class="muted" id="group-invite-tip" hidden>勾选后保存会直接添加。点「邀请」则等待对方确认，每群一次可邀请一人。</p>
       <input id="member-search" type="search" aria-label="搜索账号" placeholder="搜索账号" aria-controls="members" autocomplete="off" spellcheck="false">
+      <div id="member-selection">
+        <span id="member-count" role="status"></span>
+        <button id="selected-only" type="button" aria-controls="members" aria-pressed="false">仅看已选</button>
+      </div>
       <p id="member-results" class="muted" role="status"></p>
       <div id="members"></div>
       <p id="group-error" role="alert"></p>
