@@ -111,15 +111,16 @@ async function seed(api, Q) {
 
   const { chunkSize } = await api('GET', 'config');
   const clientId = randomUUID();
-  const pending = await Q.sealBytes(randomBytes(chunkSize + 19), 'qclb/file/v1|alice|' + clientId);
+  const pendingBytes = randomBytes(chunkSize + 19);
+  const pending = await Q.sealBytes(pendingBytes, 'qclb/file/v1|alice|' + clientId);
   const request = { clientId, size:pending.ct.byteLength };
   const { id } = await api('POST', upload, alice.token, request);
   const part = await api('PUT', upload + '?id=' + id + '&offset=0', alice.token, pending.ct.slice(0, chunkSize));
   assert.equal(part.offset, chunkSize);
-  return { alice, bob, keys, group, bytes, body, request, chunkSize, id, pending };
+  return { alice, bob, keys, group, bytes, body, request, chunkSize, id, pending, pendingBytes, bobKey:dir.bob };
 }
 
-async function checkHistory(api, Q, state, expectReply = false) {
+async function checkHistory(api, Q, state, completedFile) {
   const { alice, bob, group, bytes, keys } = state;
   const { users } = await api('GET', 'users', bob.token);
   const dir = Object.fromEntries(users.map(u => [u.username, u.pubKey]));
@@ -128,7 +129,7 @@ async function checkHistory(api, Q, state, expectReply = false) {
   const base = name => Q.derivePairBase(privateKey, dir[name]);
   const pair = await base('alice');
   const { groups, messages } = await sync(api, bob.token);
-  assert.deepEqual(messages.map(m => m.id), expectReply ? [1,2,3] : [1,2]);
+  assert.deepEqual(messages.map(m => m.id), completedFile ? [1,2,3,4] : [1,2]);
   assert.equal((await Q.decryptMessage(pair, messages[0])).t, '升级前的单聊');
   assert.equal((await Q.openGroupProfile(base, 'bob', groups[0])).title, '升级前的群');
   assert.equal((await sync(api, alice.token)).reads[group].bob, 2);
@@ -137,7 +138,16 @@ async function checkHistory(api, Q, state, expectReply = false) {
   const ct = await api('GET', 'files?message=2', bob.token);
   const context = 'qclb/file/v1|alice|' + messages[1].clientId;
   assert.ok(bytes.equals(Buffer.from(await Q.openBytes(attachment, ct, context))), 'Attachment changed');
-  if (expectReply) assert.equal((await Q.decryptMessage(pair, messages[2])).t, '升级后的回复');
+  if (completedFile) {
+    assert.equal((await Q.decryptMessage(pair, messages[2])).t, '升级后的回复');
+    const message = messages[3];
+    assert.equal(message.clientId, state.request.clientId);
+    const { attachment } = await Q.decryptMessage(pair, message);
+    assert.equal(attachment.id, completedFile);
+    const ciphertext = await api('GET', 'files?message=' + message.id, bob.token);
+    const plaintext = await Q.openBytes(attachment, ciphertext, 'qclb/file/v1|alice|' + message.clientId);
+    assert.ok(state.pendingBytes.equals(Buffer.from(plaintext)), 'Resumed attachment changed');
+  }
   return pair;
 }
 
@@ -163,6 +173,7 @@ async function exercise(tmp, version, commit, checkpoints) {
 
   const upgraded = copy('upgraded');
   const { alice, bob, keys, request, pending, chunkSize } = state;
+  let completedFile;
   await serve(root, upgraded, async api => {
     const pair = await checkHistory(api, current, state);
     assert.equal((await api('POST', 'messages', alice.token, state.body)).id, 2);
@@ -178,8 +189,18 @@ async function exercise(tmp, version, commit, checkpoints) {
     const reply = { to:'alice', clientId:randomUUID(), keys,
       ...await current.encryptMessage(pair, 'bob', 'alice', '升级后的回复') };
     assert.equal((await api('POST', 'messages', bob.token, reply)).id, 3);
+
+    // Bind the completed upload to the original clientId, even if the file ID changed.
+    const { privateKey } = await current.unwrapIdentity(alice.blob, 'alice', alice.password);
+    const sender = await current.derivePairBase(privateKey, state.bobKey);
+    const attachment = { id, key:pending.key, iv:pending.iv, name:'续传样本.bin',
+      type:'application/octet-stream', size:state.pendingBytes.length };
+    const message = { to:'bob', clientId:request.clientId, keys, file:id,
+      ...await current.encryptMessage(sender, 'alice', 'bob', '', { attachment }) };
+    assert.equal((await api('POST', 'messages', alice.token, message)).id, 4);
+    completedFile = id;
   });
-  await serve(root, upgraded, api => checkHistory(api, legacy, state, true));
+  await serve(root, upgraded, api => checkHistory(api, legacy, state, completedFile));
   await serve(root, copy('fresh', '--drop-sessions'), async api => {
     const fresh = { ...state };
     for (const name of members) {
