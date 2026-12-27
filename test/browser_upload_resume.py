@@ -309,6 +309,35 @@ def test_upload_resume(browser, base, data):
         expect(receiver.locator('#messages')).not_to_contain_text('never forward this')
         test_reconnect(sender, receiver, 'uploader')
 
+        interrupt(small, 'clear even after a storage failure')
+        expect(direct).to_contain_text('附件待确认续传')
+        settings()
+        sender.evaluate("""() => {
+          const original = IDBObjectStore.prototype.delete;
+          IDBObjectStore.prototype.delete = function(...args) {
+            if (this.name === 'ciphertext') {
+              IDBObjectStore.prototype.delete = original;
+              throw new DOMException('unavailable', 'UnknownError');
+            }
+            return original.apply(this, args);
+          };
+        }""")
+        sender.once('dialog', lambda d: d.accept())
+        with sender.expect_response(deleting) as cleared:
+            control.click()
+        assert cleared.value.ok
+        expect(control).to_have_text('重试清除续传副本')
+        expect(sender.locator('#resume-inbox')).to_be_hidden()
+        assert counts() == [1, 1]
+        control.click()
+        expect(control).to_have_text('开启续传保存')
+        confirm_removed()
+        sender.once('dialog', lambda d: d.accept())
+        control.click()
+        expect(control).to_have_text('清除并停用续传保存')
+        sender.click('#storage-close')
+        direct.click()
+
         # Replace the other account's test identity while no sender is running.
         def replace_recipient_key():
             replacement = browser.new_page()

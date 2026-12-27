@@ -19,10 +19,10 @@ def test_upload_store(browser, base):
             user, identity:pair, expired:()=>{}, warn:message=>warnings.push(message),
           });
           const original = new Blob(['private file bytes', new Uint8Array(530000)]);
-          async function job() {
+          async function job(from='one') {
             const id = crypto.randomUUID();
-            const prepared = await prepareFile({ from:'one', clientId:id, signal, file:original });
-            return { id, from:'one', name:'private-peer', text:'private caption', token:'not-a-saved-token',
+            const prepared = await prepareFile({ from, clientId:id, signal, file:original });
+            return { id, from, name:'private-peer', text:'private caption', token:'not-a-saved-token',
               file:{ name:'private-file.bin', type:'application/octet-stream', size:original.size },
               keys:{ one:'public key one' }, prepared };
           }
@@ -121,9 +121,39 @@ def test_upload_store(browser, base):
           assert(!await late && !localStorage.getItem(uploadPreference('one')), 'clear cancels stale writes');
           assert(other.enabled() && (await inspect()).every(v => !v.length), 'clear stays local to one account');
           latest.close();
+          // Losing access to IndexedDB halfway through opt-out must not lose
+          // the scope, re-enable saving, or offer the old file on the next login.
+          const interrupted = store();
+          await interrupted.enable();
+          const isolated = await job('two');
+          assert(await other.save(isolated, signal), 'keep a separate account active');
+          assert(await interrupted.save(a, signal), 'fixture before interrupted deletion');
+          const remove = IDBObjectStore.prototype.delete;
+          try {
+            IDBObjectStore.prototype.delete = function(...args) {
+              if (this.name === 'ciphertext') throw new DOMException('unavailable', 'UnknownError');
+              return remove.apply(this, args);
+            };
+            assert(await interrupted.clear().then(() => false, () => true), 'report failed clear');
+            assert(!interrupted.enabled() && !!localStorage.getItem(uploadPreference('one')),
+              'opt-out keeps a retryable cleanup marker');
+            assert((await inspect()).every(v => v.length === 2), 'failed clear rolls back both stores');
+            assert(await interrupted.enable().then(() => false, () => true), 'cannot overwrite pending deletion');
+            assert(!await interrupted.save(b, signal), 'cannot save while clearing');
+          } finally { IDBObjectStore.prototype.delete = remove; }
+          interrupted.close();
+          const login = store();
+          await login.restore(accept);
+          const [left, ciphertext] = await inspect();
+          assert(!login.enabled() && !localStorage.getItem(uploadPreference('one')) &&
+            found.length === 1 && left.length === 1 && left[0].id === isolated.id && ciphertext.length === 1 &&
+            other.owns(isolated.id), 'next login retries cleanup only for this account');
+          await other.clear();
+          assert((await inspect()).every(v => !v.length), 'other account can clear its own copy');
+          login.close();
           other.close();
         }""")
     finally:
         page.close()
     assert not errors, errors
-    print('Encrypted pending upload storage, account isolation, expiry, locking and quota rollback OK', flush=True)
+    print('Encrypted upload storage, account isolation, expiry, locking, quota rollback and deletion retry OK', flush=True)

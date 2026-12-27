@@ -5,9 +5,13 @@ import { verifyPreparedFile } from './file-parts.js';
 
 const lifetime = 3600000;
 const limit = 2;
-const uuid = id => typeof id === 'string' && /^[a-f0-9-]{36}$/.test(id);
+const uuid = id => typeof id === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id);
 export const uploadPreference = user => 'qclb.uploads.v1.' + user;
 export const canStoreUploads = () => 'indexedDB' in globalThis && !!navigator.locks?.request;
+// Same length as the scope UUID even at the localStorage quota. All tabs
+// immediately stop saving, but can still identify the encrypted rows to purge.
+const deletionMarker = scope => 'del:' + scope.replaceAll('-', '');
+const deleting = value => /^del:[a-f0-9]{32}$/.test(value);
 
 function openDatabase() {
   return new Promise((resolve, reject) => {
@@ -52,11 +56,15 @@ async function transact(edit) {
 
 export async function clearStoredUploads(user) {
   const key = uploadPreference(user), scope = localStorage.getItem(key);
-  localStorage.removeItem(key);
   if (!scope) return;
+  if (!uuid(scope) && !deleting(scope)) { localStorage.removeItem(key); return; }
+  const marker = deleting(scope) ? scope : deletionMarker(scope);
+  localStorage.setItem(key, marker);
   await transact(({ rows, drop }) => {
-    for (const row of rows) if (row.scope === scope) drop(row.id);
+    for (const row of rows) if (deletionMarker(row.scope) === marker) drop(row.id);
   });
+  // Another tab may have completed the same cleanup and enabled a fresh scope.
+  if (localStorage.getItem(key) === marker) localStorage.removeItem(key);
 }
 
 // Web Locks are released when a page exits. Other live tabs must not offer
@@ -84,10 +92,14 @@ export function localUploads({ user, identity, expired, warn }) {
     try { return !controller.signal.aborted && uuid(scopeNow()); }
     catch { return false; }
   }
+  function pendingClear() {
+    try { return deleting(scopeNow()); } catch { return false; }
+  }
   async function enable() {
     if (!canStoreUploads()) throw new Error('浏览器不支持保存续传任务');
     await transact(() => {});
     controller.signal.throwIfAborted();
+    if (pendingClear()) throw new Error('请先清除旧续传副本');
     if (!enabled()) localStorage.setItem(pref, crypto.randomUUID());
   }
   function release(id) {
@@ -161,6 +173,7 @@ export function localUploads({ user, identity, expired, warn }) {
   }
 
   async function restore(accept) {
+    if (!controller.signal.aborted && pendingClear()) return clearStoredUploads(user);
     if (!enabled() || !canStoreUploads()) return;
     const scope = scopeNow(), signal = controller.signal;
     const ids = await transact(({ rows }) => rows.filter(r => r.scope === scope).slice(0, limit).map(r => r.id));
@@ -203,7 +216,7 @@ export function localUploads({ user, identity, expired, warn }) {
   }
   async function clear() {
     const clearing = clearStoredUploads(user);
-    releaseAll();
+    if (!enabled()) releaseAll();
     await clearing;
   }
   function close() {
@@ -213,5 +226,5 @@ export function localUploads({ user, identity, expired, warn }) {
   function owns(id) {
     try { return !!current(id, held.get(id)); } catch { return false; }
   }
-  return { enabled, enable, clear, save, restore, checkpoint, forget, owns, close };
+  return { enabled, pendingClear, enable, clear, save, restore, checkpoint, forget, owns, close };
 }
