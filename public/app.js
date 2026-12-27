@@ -683,9 +683,12 @@ async function syncState(r, token, gen) {
   S.groups = groups;
   for (const jobs of S.queue.values()) {
     for (const job of jobs) {
-      if (!job.paused || matchesDestination(job)) continue;
+      // A prepared message may already be committed. Only cancel an active
+      // transfer while it is still unbound, even if a PUT is awaiting an ACK.
+      if ((!job.paused && (!job.file || job.body)) || matchesDestination(job)) continue;
       abandon(job);
-      toast('收件人已变化，原续传任务已移除');
+      keepUnsentDraft(job);
+      toast('收件人或群资料已变化，原上传任务已取消');
     }
   }
   inbox.sync(r.invitations || []);
@@ -1127,6 +1130,14 @@ function validQuote(name, draft) {
   const source = S.msgs.get(name)?.find(m => m.id === draft.quoteId);
   return canReference(source, S.groups.get(name)) && quoteFor(source) === draft.quote;
 }
+function keepUnsentDraft(job) {
+  const { name, file, text, stamp } = job;
+  // Restored jobs have encrypted bytes and file metadata, not a source File.
+  if (job.body || S.drafts.has(name) || (file && !(file instanceof Blob))) return;
+  S.drafts.set(name, { stamp, text, file });
+  if (S.active === name) renderDraft();
+  renderContacts();
+}
 function discardReferences(name, removed) {
   if (removed.has(reactionTarget?.id)) closeReactions();
   for (const job of S.queue.get(name) || []) {
@@ -1135,11 +1146,7 @@ function discardReferences(name, removed) {
     // An existing envelope might already have reached the server. Do not
     // silently change the quoted text and retry under the same clientId.
     abandon(job);
-    if (!job.body && !S.drafts.has(name) && (!job.file || job.file instanceof Blob)) {
-      S.drafts.set(name, { stamp:job.stamp, text:job.text, file:job.file });
-      if (S.active === name) renderDraft();
-      renderContacts();
-    }
+    keepUnsentDraft(job);
     toast('原引用已失效，已取消相关待发任务，请核对后再发送');
   }
   const draft = S.drafts.get(name);

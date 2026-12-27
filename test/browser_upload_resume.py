@@ -267,6 +267,15 @@ def test_upload_resume(browser, base, data):
         interrupt(small, 'cancel after group leave')
         expect(group).to_contain_text('附件待确认续传')
         group.click()
+        # One restored job and a second actively uploading file are both
+        # addressed to the old roster. Hold a committed PUT without its ACK.
+        mode = 'block'
+        sender.set_input_files('#file', small)
+        sender.fill('#send-text', 'never send to a changed roster')
+        sender.click('#send-btn')
+        wait_held()
+        expect(sender.locator('.pending')).to_have_count(2)
+        assert counts() == [2, 2]
         receiver.click('#group-edit')
         receiver.once('dialog', lambda d: d.accept())
         with sender.expect_response(deleting) as group_cancel:
@@ -274,8 +283,13 @@ def test_upload_resume(browser, base, data):
         assert group_cancel.value.ok
         expect(sender.locator('#peer-fp')).to_contain_text('1 位')
         expect(sender.locator('#queue')).to_be_empty()
+        expect(sender.locator('#send-text')).to_have_value('never send to a changed roster')
+        expect(sender.locator('#draft-summary')).to_have_text(small.name)
+        held.pop().abort()
+        mode = ''
         confirm_removed()
-        assert len(history) == 1 and offsets == [0, chunk]
+        assert len(history) == 2 and offsets == [0, chunk, 0, chunk]
+        expect(receiver.locator('#messages')).not_to_contain_text('never send to a changed roster')
 
         # Lose both delivery paths after committing the file message. On reload,
         # the initial feed must remove the saved request without uploading again.
