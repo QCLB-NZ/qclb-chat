@@ -104,6 +104,25 @@ def test_voice(sender, recipient, url):
     players.last.evaluate('p => { p.loop = true; return p.play(); }')
     expect(players.first).to_have_js_property('paused', True)
     expect(players.last).to_have_js_property('paused', False)
+    recipient.evaluate("window.dispatchEvent(new Event('qclb-background'))")
+    expect(players.last).to_have_js_property('paused', True)
+    expect(players.first).to_have_js_property('paused', True)
+    players.first.evaluate('p => p.play()')
+    recipient.evaluate('''() => {
+        Object.defineProperty(document, 'hidden', { configurable:true, value:true });
+        document.dispatchEvent(new Event('visibilitychange'));
+    }''')
+    expect(players.first).to_have_js_property('paused', True)
+    position = players.first.evaluate('p => p.currentTime')
+    recipient.evaluate('''() => {
+        delete document.hidden;
+        document.dispatchEvent(new Event('visibilitychange'));
+    }''')
+    expect(players.first).to_have_js_property('paused', True)
+    expect(players.first).to_have_js_property('currentTime', position)
+    expect(players.first).to_have_js_property('playbackRate', 2)
+    players.last.evaluate('p => p.play()')
+    expect(players.last).to_have_js_property('paused', False)
     old = players.last.element_handle()
     recipient.click('#btn-back')
     expect(players).to_have_count(0)

@@ -1399,6 +1399,11 @@ function clearUrls() {
   for (const url of urls.values()) URL.revokeObjectURL(url);
   urls.clear();
 }
+function pauseVoices(except) {
+  for (const player of $('messages').querySelectorAll('audio')) {
+    if (player !== except && !player.paused) player.pause();
+  }
+}
 function playbackSpeeds(player) {
   const speeds = document.createElement('div');
   speeds.className = 'voice-speeds';
@@ -1455,9 +1460,7 @@ function addAttachment(b, m) {
         player.onerror = () => { if (player.isConnected) toast('当前浏览器无法播放，请保存后收听'); };
         player.onplay = () => {
           if (player.paused || !player.isConnected) return;
-          for (const other of $('messages').querySelectorAll('audio')) {
-            if (other !== player && !other.paused) other.pause();
-          }
+          pauseVoices(player);
         };
         btn.before(player, playbackSpeeds(player));
       }
@@ -2246,7 +2249,8 @@ async function init() {
   window.addEventListener('appinstalled', () => { S.installPrompt = null; refreshBanners(); });
   // 从后台切回：安卓会冻结后台页面导致长轮询挂死，立即重建
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden || !S.me) return;
+    if (document.hidden) return pauseVoices();
+    if (!S.me) return;
     uploadStore?.expireDue();
     if (uploadStore?.enabled()) S.checkSavedUploads = true;
     pollLoop();
@@ -2290,7 +2294,8 @@ async function init() {
     pollLoop();
   });
   $('image-close').onclick = $('image-dialog').oncancel = closeImage;
-  window.addEventListener('pagehide', () => { closeImage(); transfers.clear(); notices.clear(); });
+  window.addEventListener('qclb-background', () => pauseVoices());
+  window.addEventListener('pagehide', () => { pauseVoices(); closeImage(); transfers.clear(); notices.clear(); });
   window.addEventListener('offline', () => {
     if (!S.me) return;
     deferRetries();
