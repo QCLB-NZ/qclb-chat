@@ -45,7 +45,7 @@ async function start(experimentalMls = false, fileMiB = 8, rootData = dataDir) {
     cwd: root,
     env: { ...process.env, HOST: '127.0.0.1', PORT: '0', QCLB_DATA_DIR: rootData,
       QCLB_REQUIRE_DB:rootData === dataDir ? '0' : '1',
-      QCLB_MAX_FILE_MIB:String(fileMiB), QCLB_INVITE: INVITE, QCLB_RETENTION_DAYS: '30', QCLB_EXPERIMENTAL_MLS: experimentalMls ? '1' : '0' },
+      QCLB_MAX_FILE_MIB:String(fileMiB), QCLB_INVITE_FILE:undefined, QCLB_INVITE: INVITE, QCLB_RETENTION_DAYS: '30', QCLB_EXPERIMENTAL_MLS: experimentalMls ? '1' : '0' },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
   await new Promise((resolve, reject) => {

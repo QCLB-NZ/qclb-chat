@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
-import { randomUUID } from 'node:crypto';
+import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -135,6 +135,66 @@ function webFixture(t) {
   fs.mkdirSync(web);
   return { root, web };
 }
+
+test('invalid registration secret files stop startup before creating data or disclosing the secret', t => {
+  const { root, web } = webFixture(t);
+  const dir = path.join(root, 'data');
+  const file = path.join(root, 'private-test-value');
+  const reject = (name, extra = {}) => refused(dir, /QCLB_INVITE_FILE/, { QCLB_INVITE_FILE:name, ...extra }, root);
+  reject('');
+  reject(file);
+  reject(root);
+  for (const value of ['', ' ', 'a\nb', 'a\n\n', 'a\0', ' a', 'a ', 'a'.repeat(4097), Buffer.from([0xff])]) {
+    fs.writeFileSync(file, value);
+    reject(file);
+  }
+  fs.writeFileSync(file, 'private-test-value');
+  reject(file, { QCLB_INVITE:'private-test-value' });
+  const exposed = path.join(web, 'invite');
+  fs.copyFileSync(file, exposed);
+  reject(exposed);
+  if (process.platform !== 'win32') {
+    const link = path.join(root, 'link');
+    fs.symlinkSync(exposed, link);
+    reject(link);
+  }
+  assert.ok(!fs.existsSync(dir));
+  fs.mkdirSync(dir);
+  const backedUp = path.join(dir, 'invite');
+  fs.copyFileSync(file, backedUp);
+  reject(backedUp);
+  assert.deepEqual(fs.readdirSync(dir), ['invite']);
+});
+
+test('a registration secret file gates registration without disclosing its content', async t => {
+  const { root } = webFixture(t);
+  const dir = path.join(root, 'data');
+  const file = path.join(root, 'invite');
+  const invite = 'private-test-value';
+  fs.writeFileSync(file, invite + '\r\n');
+  const service = spawn(process.execPath, ['server.js'], { cwd:root,
+    env:{ HOST:'127.0.0.1', PORT:'0', QCLB_DATA_DIR:dir, QCLB_INVITE_FILE:file } });
+  const exit = once(service, 'exit');
+  try {
+    const [line] = await once(createInterface({ input:service.stdout }), 'line', { signal:AbortSignal.timeout(5000) });
+    const base = line.match(/http:\/\/127\.0\.0\.1:\d+/)[0];
+    const config = await (await fetch(base + '/api/config')).json();
+    assert.equal(config.inviteRequired, true);
+    assert.doesNotMatch(line + JSON.stringify(config), /private-test-value/);
+    const pubKey = generateKeyPairSync('ec', { namedCurve:'prime256v1' }).publicKey.export({ format:'jwk' });
+    const account = { username:'alice', auth:randomBytes(32).toString('base64'), pubKey };
+    for (const [code, status] of [[undefined, 403], ['wrong', 403], [invite, 200]]) {
+      const response = await fetch(base + '/api/register', { method:'POST', headers:{ 'Content-Type':'application/json' },
+        body:JSON.stringify({ ...account, invite:code }) });
+      assert.equal(response.status, status);
+      assert.doesNotMatch(await response.text(), /private-test-value/);
+    }
+    assert.doesNotMatch(fs.readFileSync(path.join(dir, 'db.json'), 'utf8'), /private-test-value/);
+  } finally {
+    service.kill();
+    await exit;
+  }
+});
 
 test('data paths inside the public web root are refused before writes, including directory links', t => {
   const { root, web } = webFixture(t);

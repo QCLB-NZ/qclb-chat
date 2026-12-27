@@ -146,7 +146,8 @@ def run(browser, base, data, tick):
 def main():
     expect.set_options(timeout=12000)
     with tempfile.TemporaryDirectory() as directory, sync_playwright() as pw:
-        env = dict(os.environ, HOST='127.0.0.1', PORT='0', QCLB_DATA_DIR=directory, QCLB_INVITE='',
+        env = dict((k, v) for k, v in os.environ.items() if not k.upper().startswith('QCLB_'))
+        env.update(HOST='127.0.0.1', PORT='0', QCLB_DATA_DIR=directory, QCLB_INVITE='',
                    QCLB_REQUIRE_DB='0', QCLB_RETENTION_DAYS='1', QCLB_SESSION_DAYS='7', QCLB_EXPERIMENTAL_MLS='0')
         service = subprocess.Popen(['node', '--import', './test/retention-clock.mjs', 'server.js'],
                                    env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=root)
