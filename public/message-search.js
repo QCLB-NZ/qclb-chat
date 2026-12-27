@@ -3,9 +3,13 @@ const $ = id => document.getElementById(id);
 const pageSize = 40;
 const when = new Intl.DateTimeFormat('zh-CN', { month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit' });
 
-function match(message, pattern) {
+function match(message, pattern, filesOnly) {
   if (message.recalled || message.bad) return;
-  for (const field of [message.text, message.attachment?.name, message.quote]) {
+  if (filesOnly && !message.attachment) return;
+  const name = message.attachment?.name;
+  if (!pattern) return { message, field:name || '附件' };
+  const fields = filesOnly ? [name, message.text] : [message.text, name, message.quote];
+  for (const field of fields) {
     if (!field) continue;
     const hit = pattern.exec(field);
     if (hit) return { message, field, at:hit.index, length:hit[0].length };
@@ -19,12 +23,16 @@ function preview({ message, field, at, length }) {
   const info = document.createElement('small');
   info.textContent = message.from + ' · ' + when.format(message.ts);
   const text = document.createElement('span');
+  item.append(info, text);
+  if (!length) {
+    text.textContent = field;
+    return item;
+  }
   const highlight = document.createElement('mark');
   highlight.textContent = field.slice(at, at + length);
   const end = at + length;
   text.append((at > 30 ? '…' : '') + field.slice(Math.max(0, at - 30), at), highlight,
     field.slice(end, end + 60) + (field.length > end + 60 ? '…' : ''));
-  item.append(info, text);
   return item;
 }
 
@@ -32,6 +40,8 @@ export function initMessageSearch({ timeline, messages, active, read }) {
   const bar = $('message-search'), query = $('query'), hits = $('search-hits');
   const list = $('messages'), toggle = $('find'), count = $('search-count');
   const prev = $('search-prev'), next = $('search-next');
+  const files = $('search-files');
+  const filesOnly = () => files.getAttribute('aria-pressed') === 'true';
   let results = [], selection = 0, saved = null, located, timer;
   const open = () => !bar.hidden;
 
@@ -43,6 +53,7 @@ export function initMessageSearch({ timeline, messages, active, read }) {
   function reset() {
     clearTarget();
     query.value = '';
+    files.setAttribute('aria-pressed', 'false');
     saved = null;
     results = [];
     selection = 0;
@@ -56,6 +67,7 @@ export function initMessageSearch({ timeline, messages, active, read }) {
     const position = saved;
     reset();
     if (target) {
+      timeline.clearReply();
       const row = list.querySelector('[data-message="' + target.id + '"]');
       if (row) {
         const margin = Math.max(12, (list.clientHeight - row.offsetHeight) / 2);
@@ -74,14 +86,14 @@ export function initMessageSearch({ timeline, messages, active, read }) {
   }
 
   function draw() {
-    const searching = !!query.value.trim();
+    const searching = filesOnly() || !!query.value.trim();
     list.classList.toggle('hidden', searching);
     hits.hidden = !searching;
     hits.replaceChildren();
     prev.disabled = next.disabled = results.length < 2;
     count.textContent = !searching ? '' : results.length ? (selection + 1) + ' / ' + results.length : '0';
     if (!searching) { timeline.restore(saved); return; }
-    if (!results.length) { hits.textContent = '没有匹配的消息'; return; }
+    if (!results.length) { hits.textContent = filesOnly() ? '没有匹配的附件' : '没有匹配的消息'; return; }
     const start = Math.floor(selection / pageSize) * pageSize;
     for (const result of results.slice(start, start + pageSize)) hits.append(preview(result));
     const chosen = hits.children[selection - start];
@@ -93,11 +105,12 @@ export function initMessageSearch({ timeline, messages, active, read }) {
     const value = query.value.trim();
     const previous = preserve && results[selection]?.message.id;
     results = [];
-    if (value) {
-      const pattern = new RegExp(value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'iu');
+    const attachments = filesOnly();
+    if (value || attachments) {
+      const pattern = value && new RegExp(value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'iu');
       const all = messages();
       for (let i = all.length - 1; i >= 0; i--) {
-        const result = match(all[i], pattern);
+        const result = match(all[i], pattern, attachments);
         if (result) results.push(result);
       }
     }
@@ -123,6 +136,10 @@ export function initMessageSearch({ timeline, messages, active, read }) {
   }
   toggle.onclick = () => open() ? close() : show();
   $('search-close').onclick = () => close();
+  files.onclick = () => {
+    files.setAttribute('aria-pressed', String(!filesOnly()));
+    refresh(false);
+  };
   query.oninput = () => refresh(false);
   prev.onclick = () => step(-1);
   next.onclick = () => step(1);

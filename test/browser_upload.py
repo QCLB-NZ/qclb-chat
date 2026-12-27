@@ -62,7 +62,8 @@ def test_upload(sender, recipient):
     sender.context.set_offline(True)
     try:
         held[1].abort('internetdisconnected')
-        expect(sender.locator('#queue').get_by_text('重试')).to_be_visible()
+        expect(sender.locator('#queue').get_by_role('button', name='重试', exact=True)).to_be_visible()
+        expect(sender.locator('#queue')).to_contain_text('离线 · 联网后重试')
         expect(sender.locator('.pending .failed small').last).to_have_text('可续传 · 仅本页')
         assert sender.evaluate('document.body.scrollWidth <= innerWidth')
         sender.locator('#queue').get_by_text('暂停', exact=True).click()

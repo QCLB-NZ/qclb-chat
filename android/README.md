@@ -29,14 +29,14 @@ python3 android/check-assets.py android/app/build/outputs/apk/debug/app-debug.ap
 
 ## 升级前核对
 
-GitHub 公开的 v0.2.0 和 v0.3.0 调试包使用相同包名 `com.qclb.chat.debug`，签名证书不同。无法直接用这两个 APK 做常规覆盖升级。不要以卸载作为第一步。
+GitHub 上 v0.3.1 和 v0.4.0 的调试包使用相同包名 `com.qclb.chat.debug`，签名证书不同，无法直接覆盖安装。每次升级请先核对新旧签名和备份，确认可恢复前保留已安装的版本。
 
 1. 先在原安装中导出密钥到应用目录以外的安全位置，用「验证备份」重新输入口令并核对身份指纹。只有口令无法找回被删除的私钥。
 2. 条件允许时，用独立设备或浏览器从备份登录，确认指纹与重要消息可以正常解密。确认本机草稿、待发送文件与重要下载已另行处理。系统不会为不同安装自动迁移这些内容。
 3. 下载后先比对发布页的文件 SHA-256。以下工具额外检查 Android 签名、包名、版本号与最低系统版本。文件摘要和签名证书指纹的含义不同。
 
 ```sh
-python3 android/apk_info.py QCLB-Chat-v0.4.0-android-debug.apk --kind debug --previous QCLB-Chat-v0.3.1-android-debug.apk
+python3 android/apk_info.py QCLB-Chat-v0.4.1-android-debug.apk --kind debug --previous QCLB-Chat-v0.4.0-android-debug.apk
 ```
 
 使用 Android SDK Build Tools 35.0.0，设置 `ANDROID_HOME` 或 `ANDROID_SDK_ROOT`，无需连接设备。可用 `--certificate` 传入从独立可信渠道取得的 64 位十六进制证书 SHA-256。没有指定 `--previous` 时只校验当前包。退出码 0 表示所选检查通过，1 表示工具运行或验签、识别失败，2 表示无法确认常规升级。上述两个公开调试包预期返回 2。

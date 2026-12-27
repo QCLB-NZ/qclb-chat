@@ -2,9 +2,9 @@ import { readInvitation } from './invitations.js';
 
 const $ = id => document.getElementById(id);
 
-export function initGroupInbox({ api, account, title, getBase, checkedKeys, refresh }) {
+export function initGroupInbox({ api, account, title, getBase, checkedKeys, refresh, now, onChange }) {
   const dialog = $('invites-dialog'), list = $('invites-list'), error = $('invites-error');
-  let pending = [], generation = 0, busy = false;
+  let pending = [], generation = 0, busy = false, timer;
 
   function close() {
     generation++;
@@ -13,7 +13,9 @@ export function initGroupInbox({ api, account, title, getBase, checkedKeys, refr
     error.textContent = '';
   }
   async function resolve(item, action) {
+    expireDue();
     if (busy || !pending.includes(item)) return;
+    const run = generation;
     const { token } = account();
     if (action === 'accept') {
       try { checkedKeys([item.from]); }
@@ -25,11 +27,11 @@ export function initGroupInbox({ api, account, title, getBase, checkedKeys, refr
       await api('POST', '/api/groups/invites/resolve',
         { group:item.group, id:item.id, action }, AbortSignal.timeout(15000));
       if (account().token !== token) return;
-      close();
+      if (run === generation) close();
       refresh(action === 'accept' ? item.group : null);
     } catch (e) {
       if (account().token !== token) return;
-      error.textContent = e.status === 404 ? '邀请已失效或已处理' : e.message;
+      if (run === generation) error.textContent = e.status === 404 ? '邀请已失效或已处理' : e.message;
       refresh(null);
     } finally {
       if (account().token === token) busy = false;
@@ -64,6 +66,7 @@ export function initGroupInbox({ api, account, title, getBase, checkedKeys, refr
           sub.textContent = item.from + ' 邀请你加入 · 加入后 ' + plain.size + ' 人';
           actions.append(button('接受邀请', item, 'accept'));
         } catch {
+          if (run !== generation) return;
           heading.textContent = '来自 ' + item.from + ' 的邀请';
           sub.textContent = '邀请无法核验，请先核对群主指纹或请对方重新邀请。';
         }
@@ -78,21 +81,40 @@ export function initGroupInbox({ api, account, title, getBase, checkedKeys, refr
       row.append(heading, sub, time, actions);
       fragment.append(row);
     }
-    if (run === generation && dialog.open) list.replaceChildren(fragment);
+    // Decryption can outlast the deadline while background timers are suspended.
+    if (run !== generation || !dialog.open) return;
+    if (pending.some(item => item.expiresAt <= now())) return expireDue();
+    list.replaceChildren(fragment);
   }
   $('invites-close').onclick = dialog.oncancel = close;
   $('invites-open').onclick = () => {
+    expireDue();
+    if (!pending.length) return;
     dialog.showModal();
     draw();
   };
+  function expireDue() {
+    sync(pending);
+  }
   function sync(items) {
+    clearTimeout(timer);
+    const time = now();
+    items = items.filter(item => item.expiresAt > time);
+    if (items.length) {
+      const next = Math.min(...items.map(item => item.expiresAt));
+      timer = setTimeout(expireDue, next - time);
+    }
     if (!account().token) busy = false;
-    if (items.length === pending.length && items.every((item, i) => item.id === pending[i].id)) return;
+    if (items.length === pending.length && items.every((item, i) =>
+        item.id === pending[i].id && item.expiresAt === pending[i].expiresAt)) return;
     pending = items;
+    onChange();
+    list.replaceChildren();
+    error.textContent = '';
     $('invites-open').hidden = !items.length;
     $('invites-open').textContent = '群邀请 · ' + items.length;
     if (!items.length) close();
     else if (dialog.open) draw();
   }
-  return { sync, outgoing:group => pending.find(item => item.group === group && item.from === account().me) };
+  return { sync, expireDue, outgoing:group => pending.find(item => item.group === group && item.from === account().me) };
 }

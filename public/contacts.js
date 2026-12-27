@@ -64,14 +64,14 @@ export function initContacts({ open, rows, showList }) {
     const count = all.filter(row => row.unread).length;
     $('unread-total').textContent = count ? ' ' + (count > 99 ? '99+' : count) : '';
     const shown = all.filter(row => row.title.toLowerCase().includes(query) &&
-      (filter === 'groups' ? row.group : filter === 'unread' ? row.unread : true))
+      (filter === 'groups' ? row.group : filter === 'unread' ? row.unread : filter === 'drafts' ? row.draft : true))
       .sort((a,b) => Number(!!b.pinned) - Number(!!a.pinned) || b.last - a.last || a.title.localeCompare(b.title));
     const focused = list.contains(document.activeElement) && document.activeElement.dataset.thread;
     const nodes = shown.map(contact);
     list.replaceChildren(...nodes);
     if (focused) (nodes.find(node => node.dataset.thread === focused) || search).focus({ preventScroll:true });
     $('contacts-empty').textContent = shown.length ? '' : query ? '没有匹配的会话' :
-      filter === 'unread' ? '暂无未读消息' : filter === 'groups' ? '还没有群聊' : '等待其他成员加入';
+      filter === 'drafts' ? '暂无草稿' : filter === 'unread' ? '暂无未读消息' : filter === 'groups' ? '还没有群聊' : '等待其他成员加入';
   }
   function select(value) {
     filter = value;

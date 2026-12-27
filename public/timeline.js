@@ -1,8 +1,29 @@
 // Keep a message and its offset on screen as the keyboard, composer or window changes size.
-export function initTimeline({ unread, read, searching }) {
+export function initTimeline({ unread, read, searching, locate }) {
   const list = document.getElementById('messages');
   const jump = document.getElementById('jump-latest');
-  let anchor = null;
+  const back = document.getElementById('jump-reply');
+  let anchor = null, reply = null;
+  function clearReply(removed) {
+    if (!reply || (removed && !removed.has(reply.source) && !removed.has(reply.id))) return;
+    reply = null;
+    back.hidden = true;
+  }
+  function rememberReply(source, id) {
+    reply = { source, id };
+    refresh();
+  }
+  back.onclick = () => {
+    if (reply) locate(reply.id);
+  };
+  list.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || event.defaultPrevented || event.repeat || event.isComposing ||
+        event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (!reply || back.hidden || searching() || document.querySelector('dialog[open], #emoji-panel:not([hidden])')) return;
+    if (event.target.isContentEditable || event.target.closest('input, textarea, select')) return;
+    event.preventDefault();
+    locate(reply.id);
+  });
   const atEnd = () => list.scrollHeight - list.scrollTop - list.clientHeight <= 2;
   function position() {
     if (!list.clientHeight || atEnd()) return null;
@@ -17,7 +38,9 @@ export function initTimeline({ unread, read, searching }) {
     return row && { id:row.dataset.message, offset:row.getBoundingClientRect().top - top };
   }
   function refresh() {
-    jump.hidden = !list.clientHeight || searching() || atEnd();
+    const hidden = !list.clientHeight || searching();
+    back.hidden = hidden || !reply;
+    jump.hidden = hidden || atEnd();
     if (jump.hidden) return;
     const count = unread();
     const label = count ? (count > 99 ? '99+' : count) + ' 条未读' : '回到最新';
@@ -40,7 +63,7 @@ export function initTimeline({ unread, read, searching }) {
     anchor = position();
     refresh();
   }
-  jump.onclick = () => { end(); read(); };
+  jump.onclick = () => { clearReply(); end(); read(); };
   list.addEventListener('scroll', update, { passive:true });
   document.addEventListener('close', read, true);
   // Observe the actual list, including composer growth and the mobile layout changing height.
@@ -49,5 +72,5 @@ export function initTimeline({ unread, read, searching }) {
     restore(anchor);
     read();
   }).observe(list);
-  return { atEnd, end, position, restore, refresh };
+  return { atEnd, end, position, restore, refresh, rememberReply, clearReply };
 }
