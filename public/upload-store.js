@@ -182,7 +182,8 @@ export function localUploads({ user, identity, expired, warn }) {
     if (!controller.signal.aborted && pendingClear()) return clearStoredUploads(user);
     if (!enabled() || !canStoreUploads()) return;
     const scope = scopeNow(), signal = controller.signal;
-    const ids = await transact(({ rows }) => rows.filter(r => r.scope === scope).slice(0, limit).map(r => r.id));
+    const ids = await transact(({ rows }) => rows.filter(r => r.scope === scope)
+      .slice(0, limit).filter(r => !held.has(r.id)).map(r => r.id));
     for (const id of ids) {
       if (signal.aborted || scope !== scopeNow()) break;
       const unlock = await claim(id);

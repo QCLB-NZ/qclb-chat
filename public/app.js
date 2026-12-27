@@ -47,7 +47,7 @@ const S = {
   preferences: new Map(),
   active: null, reads: {}, revision: '', directory: '', ready: false, nextGroup: null,
   recallWindowMs: 0, clockOffset: 0,
-  pollGen: 0, pollAbort: null, syncBeforeRetry:false,
+  pollGen: 0, pollAbort: null, syncBeforeRetry:false, checkSavedUploads:false,
   swReg: null, installPrompt: null,
 };
 
@@ -503,7 +503,7 @@ async function logout(expired = false) {
   [S.users, S.bases, S.msgs, S.groups, S.queue, S.reading, S.drafts].forEach((m) => m.clear());
   S.seen.clear();
   Object.assign(S, { reads:{}, revision:'', directory:'', ready:false, nextGroup:null, recallWindowMs:0, clockOffset:0,
-    syncBeforeRetry:false });
+    syncBeforeRetry:false, checkSavedUploads:false });
   $('group-dialog').close(); editing = memberControls = null;
   for (const id of ['group-title','member-search','contact-filter','file']) $(id).value = '';
   for (const id of ['members','member-count','member-results','draft-summary','me-name','me-fp','peer-name','peer-fp']) $(id).replaceChildren();
@@ -816,6 +816,12 @@ async function pollLoop() {
       if (!S.ready && !immediate) {
         S.ready = true;
         scheduleCache();
+        S.checkSavedUploads = true;
+      }
+      // A background tab may have missed the original owner's exit. Only
+      // offer its files after consuming every page of membership and recalls.
+      if (!immediate && S.checkSavedUploads) {
+        S.checkSavedUploads = false;
         recoverUploads(token);
       }
       await liveChat.sync(r.live);
@@ -1478,6 +1484,7 @@ async function recoverUploads(token) {
   try {
     await store.restore(job => {
       if (!current(token) || store !== uploadStore) return false;
+      if (S.queue.get(job.name)?.some(pending => pending.id === job.id)) return false;
       if (S.msgs.get(job.name)?.some(m => m.from === S.me && m.clientId === job.id)) return false;
       if (!matchesDestination(job)) {
         cancelUnboundUpload(job.uploadId, token);
@@ -2158,6 +2165,7 @@ async function init() {
   document.addEventListener('visibilitychange', () => {
     if (document.hidden || !S.me) return;
     uploadStore?.expireDue();
+    if (uploadStore?.enabled()) S.checkSavedUploads = true;
     pollLoop();
     markRead();
   });

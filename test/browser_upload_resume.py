@@ -15,7 +15,7 @@ def test_upload_resume(browser, base, data):
     errors = []
 
     def register(name, width):
-        page = browser.new_page(viewport={'width':width, 'height':640})
+        page = browser.new_context(viewport={'width':width, 'height':640}).new_page()
         page.set_default_timeout(16000)
         page.on('pageerror', lambda err: errors.append(err.name))
         page.goto(base)
@@ -33,6 +33,7 @@ def test_upload_resume(browser, base, data):
         if between:
             sender.goto('about:blank')
             between()
+        if sender.url == 'about:blank':
             sender.goto(base)
         else:
             sender.reload(wait_until='domcontentloaded')
@@ -188,6 +189,39 @@ def test_upload_resume(browser, base, data):
         expect(sender.locator('#resume-inbox')).to_be_hidden()
         assert not list((data / 'upload-progress').glob('*.json'))
 
+    def take_over_after_close():
+        # The second tab signs in before the first tab releases its Web Lock.
+        # Observe the real lock callback rather than assuming a fixed delay.
+        second = sender.context.new_page()
+        second.on('pageerror', lambda err: errors.append(err.name))
+        second.add_init_script("""{
+          const original = navigator.locks.request.bind(navigator.locks);
+          navigator.locks.request = (id, options, claim) => original(id, options, lock => {
+            if (id.startsWith('qclb.upload.') && !lock) window.busyUpload = true;
+            return claim(lock);
+          });
+        }""")
+        try:
+            second.goto(base)
+            second.fill('#f-username', 'uploader')
+            second.fill('#f-password', password)
+            second.click('#auth-submit')
+            expect(second.locator('#connection')).to_contain_text('已连接')
+            second.wait_for_function('window.busyUpload === true')
+            expect(second.locator('#resume-inbox')).to_be_hidden()
+            sender.goto('about:blank')
+            second.bring_to_front()
+            second.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+            expect(second.locator('#resume-inbox')).to_have_text('待续传附件 · 1')
+            second.click('#resume-inbox')
+            expect(second.locator('.paused-upload')).to_have_count(1)
+            expect(second.locator('.paused-upload')).to_contain_text('待确认续传')
+            second.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+            expect(second.locator('.paused-upload')).to_have_count(1)
+        finally:
+            second.close()
+        relogin()
+
     direct = sender.locator('[data-thread=recipient]')
 
     def quote_from_recipient(text):
@@ -233,6 +267,8 @@ def test_upload_resume(browser, base, data):
 
         small.write_bytes(contents[:3*chunk])
         interrupt(small, 'second conversation')
+        expect(group).to_contain_text('附件待确认续传')
+        take_over_after_close()
         expect(group).to_contain_text('附件待确认续传')
         direct.click()
         interrupt(small, 'discard after restart')
@@ -432,6 +468,6 @@ def test_upload_resume(browser, base, data):
         direct.click()
         expect(sender.locator('#queue')).to_be_empty()
         assert not errors, errors
-    sender.close()
-    receiver.close()
+    sender.context.close()
+    receiver.context.close()
     print('Mobile reload, direct and group resume, discard, quote recalls, roster and key changes, lost final ACK OK', flush=True)
