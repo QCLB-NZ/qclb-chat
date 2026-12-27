@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from time import monotonic
 from urllib.parse import parse_qs, urlparse
 from playwright.sync_api import expect, sync_playwright
 from browser_upload_store import test_upload_store
@@ -43,7 +44,7 @@ def run(browser, base, data, source):
     a.set_input_files('#file', excessive)
     expect(a.locator('#toast')).to_have_text('附件最大 9 MiB')
     expect(a.locator('#draft')).not_to_be_visible()
-    starts, offsets = [], []
+    starts, offsets, delayed = [], [], []
 
     def lost_ack(route):
         request = route.request
@@ -56,16 +57,35 @@ def run(browser, base, data, source):
                 assert res.ok and res.json()['offset'] == 2 * chunk
                 route.fulfill(status=503, json={'error':'lost acknowledgement'})
                 return
+            if len(offsets) == 4:
+                res = route.fetch()
+                assert res.ok and res.json()['offset'] == 4 * chunk
+                delayed.append(route)
+                return
         route.continue_()
 
     a.route('**/api/files/upload*', lost_ack)
     a.set_input_files('#file', source)
     expect(a.locator('#draft-summary')).to_contain_text('8.0 MiB')
     a.click('#send-btn')
+    deadline = monotonic() + 18
+    while not delayed and monotonic() < deadline:
+        a.wait_for_timeout(50)
+    assert len(delayed) == 1
+    a.locator('#queue').get_by_text('暂停', exact=True).click()
+    expect(a.locator('.paused-upload')).to_contain_text('仅本页')
+    delayed.pop().abort()
+    a.evaluate("window.dispatchEvent(new Event('online'))")
+    expect(a.locator('[data-thread=second]')).to_contain_text('附件已暂停')
+    expect(a.locator('#resume-inbox')).to_have_text('待续传附件 · 1')
+    expect(b.locator('.file-transfer')).to_have_count(0)
+    assert len(starts) == 2 and len(offsets) == 4
+    a.locator('#queue').get_by_text('继续', exact=True).click()
     expect(b.locator('.file-transfer strong')).to_have_text(source.name)
     expect(a.locator('#queue')).to_be_empty()
+    expect(a.locator('#resume-inbox')).to_be_hidden()
     assert offsets == [chunk * i for i in range(17)]
-    assert len(starts) == 2 and starts[0] == starts[1]
+    assert len(starts) == 3 and starts[0] == starts[1] == starts[2]
     assert starts[0]['fileVersion'] == 2 and starts[0]['size'] == len(contents) + 17 * 16
     assert set(starts[0]) == {'size', 'fileVersion', 'clientId'}
     for item in data.rglob('*'):

@@ -292,6 +292,10 @@ button.primary:hover { background:#1d50d2; }
 .saved-file:not(.failed) small { color:#455f80; }
 .pending .saved-file progress { width:100%; height:6px; }
 .paused-upload button:first-of-type { background:#1f6feb; color:white; border-color:#1f6feb; }
+@media (max-width:359px) {
+  .pending { gap:6px; padding-inline:8px; }
+  .pending button { padding-inline:8px; min-height:40px; }
+}
 #queue { max-height:25%; overflow:auto; }
 #voice-preview { width:100%; }
 #voice-dialog .tools { padding:0; }

@@ -768,12 +768,13 @@ async function receive(m, initial, token, gen) {
 async function pollLoop() {
   const token = S.token;
   const gen = ++S.pollGen;
+  let immediate = true;
   S.pollAbort?.abort();
   while (current(token) && gen === S.pollGen) {
     try {
       const ctrl = S.pollAbort = new AbortController();
       const url = '/api/messages?since=' + S.lastId + '&revision=' +
-        encodeURIComponent(S.revision) + liveChat.query() + '&recalls=1&wait=' + (S.ready ? 25 : 0);
+        encodeURIComponent(S.revision) + liveChat.query() + '&recalls=1&wait=' + (S.ready && !immediate ? 25 : 0);
       const r = await api('GET', url, null, ctrl.signal);
       if (!current(token) || gen !== S.pollGen) break;
       S.recallWindowMs = r.recallWindowMs || 0;
@@ -794,6 +795,7 @@ async function pollLoop() {
       }
       await liveChat.sync(r.live);
       if (!current(token) || gen !== S.pollGen) break;
+      immediate = false;
       connection(S.ready ? '已连接 · 端到端加密' : '同步历史消息…');
       $('create-group').disabled = !S.directory;
       if (r.messages.length) renderContacts();
@@ -803,6 +805,7 @@ async function pollLoop() {
       markRead();
     } catch {
       if (!current(token) || gen !== S.pollGen) break;
+      immediate = true;
       connection('连接中断 · 正在重连', true);
       await sleep(2500);
     }
@@ -882,7 +885,8 @@ function contactRows() {
     const draft = S.drafts.has(name) && !pref?.private;
     const by = m?.from === S.me ? '我 · ' : group && m ? m.from + ' · ' : '';
     const preview = pref?.private ? '已隐藏预览' : draft ? '草稿' :
-      S.queue.get(name)?.some(job => job.paused) ? '附件待确认续传' :
+      S.queue.get(name)?.some(job => job.paused === 'restored') ? '附件待确认续传' :
+      S.queue.get(name)?.some(job => job.paused) ? '附件已暂停' :
       S.queue.get(name)?.length ? '有待发送的消息' :
       m ? by + label(m).slice(0,60) : group ? group.members.length + ' 位成员' : '发起加密会话';
     return {
@@ -1044,7 +1048,7 @@ function discardReferences(name, removed) {
     // An existing envelope might already have reached the server. Do not
     // silently change the quoted text and retry under the same clientId.
     abandon(job);
-    if (!job.body && !job.paused && !S.drafts.has(name) && (!job.file || job.file instanceof Blob)) {
+    if (!job.body && !S.drafts.has(name) && (!job.file || job.file instanceof Blob)) {
       S.drafts.set(name, { stamp:job.stamp, text:job.text, file:job.file });
       if (S.active === name) renderDraft();
       renderContacts();
@@ -1314,7 +1318,7 @@ function startUploads() {
         const job = jobs.find(item => item.id === id);
         if (!job) continue;
         job.saved = false;
-        if (job.paused) {
+        if (job.paused === 'restored') {
           clearPending(job.name, id);
           toast('本机续传任务已过期，请重新选择附件');
         } else if (S.active === job.name) renderQueue();
@@ -1329,7 +1333,7 @@ function resetUploadStore() {
   for (const queue of S.queue.values()) {
     for (const job of queue) {
       job.saved = false;
-      if (job.paused) clearPending(job.name, job.id);
+      if (job.paused === 'restored') clearPending(job.name, job.id);
     }
   }
   renderQueue();
@@ -1388,7 +1392,7 @@ async function recoverUploads(token) {
       }
       const queue = S.queue.get(job.name) || [];
       if (job.body) job.attachment = attachmentFor(job);
-      Object.assign(job, { paused:true, saved:true, token });
+      Object.assign(job, { paused:'restored', saved:true, token });
       queue.push(job);
       S.queue.set(job.name, queue);
       renderContacts();
@@ -1401,20 +1405,39 @@ async function recoverUploads(token) {
   } catch { if (current(token)) toast('本机续传记录暂时无法读取'); }
 }
 
+// A manual pause stops only this request. The next POST reconciles even
+// a completed PUT whose acknowledgement was lost while aborting.
+function canPause(job) {
+  return !job.paused && !job.body && !!job.uploadId && job.percent < 100 &&
+    !!(job.uploadAbort || job.retryOnline);
+}
+function pauseUpload(job) {
+  if (!canPause(job) || !current(job.token) || !S.queue.get(job.name)?.includes(job)) return;
+  job.paused = 'manual';
+  clearTimeout(job.retryTimer);
+  job.retryOnline = false;
+  job.error = '';
+  job.uploadAbort?.abort();
+  renderQueue();
+  renderContacts();
+}
 function resumeUpload(job) {
-  if (!job.paused || !current(job.token) || !S.queue.get(job.name)?.includes(job)) return;
-  if (!uploadStore.owns(job.id) || !matchesDestination(job)) {
+  if (!job.paused || job.busy || !current(job.token) || !S.queue.get(job.name)?.includes(job)) return;
+  if (!matchesDestination(job) || (job.paused === 'restored' && !uploadStore.owns(job.id))) {
     abandon(job);
     return toast('任务已过期或收件人已变化，请重新选择附件');
   }
-  if (!supportsCheckpoints(S.config) || job.file.size > maxFileSize())
-    return toast('当前服务不支持此附件的续传，请稍后再试');
-  const info = ['继续向「' + title(job.name) + '」发送以下附件？', job.file.name + ' · ' + fileSize(job.file.size)];
-  if (job.text) info.push('说明：' + job.text.slice(0, 240));
-  if (job.quote) info.push('引用：' + job.quote);
-  if (!confirm(info.join('\n'))) return;
-  if (!uploadStore.owns(job.id) || !matchesDestination(job)) return toast('任务已失效');
+  if (job.paused === 'restored') {
+    if (!supportsCheckpoints(S.config) || job.file.size > maxFileSize())
+      return toast('当前服务不支持此附件的续传，请稍后再试');
+    const info = ['继续向「' + title(job.name) + '」发送以下附件？', job.file.name + ' · ' + fileSize(job.file.size)];
+    if (job.text) info.push('说明：' + job.text.slice(0, 240));
+    if (job.quote) info.push('引用：' + job.quote);
+    if (!confirm(info.join('\n'))) return;
+    if (!uploadStore.owns(job.id) || !matchesDestination(job)) return toast('任务已失效');
+  }
   job.paused = false;
+  job.retries = 0;
   renderContacts();
   transmit(job);
 }
@@ -1453,7 +1476,7 @@ function cancelUnboundUpload(id, token) {
       .catch(() => {}); // Busy, already bound or offline. Unbound files expire automatically.
   }
 }
-function savedFileInfo(node, job, detail) {
+function fileInfo(node, job, detail) {
   node.classList.add('saved-file');
   const name = document.createElement('strong'), status = document.createElement('small');
   name.textContent = job.file.name;
@@ -1461,32 +1484,41 @@ function savedFileInfo(node, job, detail) {
   status.textContent = detail;
   node.title = job.file.name + ' · ' + detail;
   node.replaceChildren(name, status);
+  return status;
 }
+const transferMeters = new WeakMap();
+const savedStatus = job => job.saved ? ' · 已存续传副本' : '';
+const uploadStatus = job => '上传 ' + job.percent + '%' + savedStatus(job);
 function renderQueue() {
   const el = $('queue');
   el.replaceChildren();
   for (const job of S.queue.get(S.active) || []) {
     const line = document.createElement('div'); line.className = 'pending';
     const info = document.createElement('span');
+    transferMeters.delete(job);
     if (job.paused) {
       line.classList.add('paused-upload');
-      savedFileInfo(info, job, '待确认续传 · ' + fileSize(job.file.size));
-      const resume = button('续传', () => resumeUpload(job));
-      resume.disabled = !!S.groups.get(job.name)?.muted?.includes(S.me);
+      const local = job.paused === 'manual';
+      fileInfo(info, job, local ? '已暂停 ' + job.percent + '% · ' + (job.saved ? '已保存' : '仅本页') :
+        '待确认续传 · ' + fileSize(job.file.size));
+      const resume = button(local ? '继续' : '续传', () => resumeUpload(job));
+      resume.disabled = job.busy || !!S.groups.get(job.name)?.muted?.includes(S.me);
       line.append(info, resume, button('放弃', () => abandon(job)));
       el.append(line);
       continue;
     }
-    const stage = job.uploadAbort ? (job.percent == null ? '正在加密' : '上传 ' + job.percent + '%') : '发送中';
-    info.textContent = (job.error || stage) + ' · ' + (job.reaction ? '表情回应' : job.file?.name || job.text);
-    if (job.saved) savedFileInfo(info, job, (job.error || stage) + ' · 已存续传副本');
+    const stage = job.uploadAbort ? (job.percent == null ? '正在加密' : uploadStatus(job)) : '发送中' + savedStatus(job);
+    const status = job.file && fileInfo(info, job, job.error ? job.error + savedStatus(job) : stage);
+    if (!job.file) info.textContent = (job.error || stage) + ' · ' + (job.reaction ? '表情回应' : job.text);
     line.append(info);
     if (job.percent != null && job.percent < 100) {
       const meter = document.createElement('progress');
       meter.max = 100; meter.value = job.percent;
       meter.setAttribute('aria-label', '附件上传进度');
-      (job.saved ? info : line).append(meter);
+      info.append(meter);
+      if (job.uploadAbort && canPause(job)) transferMeters.set(job, { status, meter });
     }
+    if (canPause(job)) line.append(button('暂停', () => pauseUpload(job)));
     if (job.error) {
       info.classList.add('failed');
       const retry = button('重试', () => { job.retries = 0; transmit(job); });
@@ -1505,6 +1537,15 @@ async function upload(job) {
   function progress(id, done, size) {
     job.uploadId = id;
     job.percent = Math.floor(done * 100 / size);
+    // Keep the pause and cancel buttons mounted between chunks, including
+    // during a tap or keyboard interaction on a fast connection.
+    const row = transferMeters.get(job);
+    if (row?.meter.isConnected && job.percent < 100) {
+      row.meter.value = job.percent;
+      row.status.textContent = uploadStatus(job);
+      row.status.parentNode.title = job.file.name + ' · ' + row.status.textContent;
+      return;
+    }
     refresh();
   }
   async function request(method, path, body) {
@@ -1626,7 +1667,7 @@ async function transmit(job, refreshUpload = true) {
       attachment:job.attachment, reaction:job.reaction, clientId:id });
     clearPending(name,id);
   } catch (e) {
-    if (!current(token) || !S.queue.get(name)?.includes(job)) return;
+    if (job.paused || !current(token) || !S.queue.get(name)?.includes(job)) return;
     if (current(token) && e.code === 'MESSAGE_RECALLED') {
       clearPending(name, id);
       pollLoop();
