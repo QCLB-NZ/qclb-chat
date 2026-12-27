@@ -506,7 +506,7 @@ async function logout(expired = false) {
     syncBeforeRetry:false });
   $('group-dialog').close(); editing = memberControls = null;
   for (const id of ['group-title','member-search','contact-filter','file']) $(id).value = '';
-  for (const id of ['members','member-results','draft-summary','me-name','me-fp','peer-name','peer-fp']) $(id).replaceChildren();
+  for (const id of ['members','member-count','member-results','draft-summary','me-name','me-fp','peer-name','peer-fp']) $(id).replaceChildren();
   closeConv();
   contactList.reset();
   $('chat-view').classList.add('hidden');
@@ -1852,12 +1852,25 @@ async function inviteMember(name) {
     if (current(token)) pollLoop();
   }
 }
+function updateMemberList() {
+  const query = $('member-search').value.trim();
+  const selectedOnly = $('selected-only').getAttribute('aria-pressed') === 'true';
+  const { visible, checked, added, removed } = memberControls.filter(query, selectedOnly);
+  const summary = [$('selected-only').hidden ? `共 ${checked} 人` : `已选 ${checked}/24 人`];
+  if (added) summary.push(`待添加 ${added} 人`);
+  if (removed) summary.push(`待移除 ${removed} 人`);
+  $('member-count').textContent = summary.join(' · ');
+  const empty = selectedOnly ? '已选成员中没有匹配的账号' : '未找到匹配的账号';
+  $('member-results').textContent = !query ? '' : visible ? `找到 ${visible} 个账号` : empty;
+}
 function groupDialog(g) {
   editing = g;
   const editable = !g || g.from === S.me;
   $('group-heading').textContent = g ? '群成员' : '创建加密群聊';
   $('group-title').value = g?.title || '';
-  $('member-search').value = $('member-results').textContent = '';
+  $('member-search').value = '';
+  $('selected-only').hidden = !editable;
+  $('selected-only').setAttribute('aria-pressed', 'false');
   $('group-title').disabled = !editable;
   $('group-error').textContent = '';
   $('group-save').hidden = !editable;
@@ -1872,6 +1885,7 @@ function groupDialog(g) {
   memberControls = groupMembers({ list:$('members'), group:g, names:S.users.keys(), me:S.me,
     enabled, onMute:setGroupMute, onInvite:invite ? inviteMember : null });
   if (invite) memberControls.invitations(inbox.outgoing(g.group));
+  updateMemberList();
   $('group-dialog').showModal();
 }
 async function leaveGroup() {
@@ -2128,10 +2142,16 @@ async function init() {
   $('member-search').onkeydown = event => {
     if (event.key === 'Enter' && !event.isComposing) event.preventDefault();
   };
-  $('member-search').oninput = event => {
-    const query = event.target.value.trim();
-    const count = memberControls.filter(query);
-    $('member-results').textContent = !query ? '' : count ? `找到 ${count} 个账号` : '未找到匹配的账号';
+  $('members').onchange = updateMemberList;
+  $('member-search').oninput = () => {
+    updateMemberList();
+    $('members').scrollTop = 0;
+  };
+  $('selected-only').onclick = event => {
+    const button = event.currentTarget;
+    button.setAttribute('aria-pressed', String(button.getAttribute('aria-pressed') !== 'true'));
+    updateMemberList();
+    $('members').scrollTop = 0;
   };
   $('group-cancel').onclick = () => $('group-dialog').close();
   $('group-leave').onclick = leaveGroup;
