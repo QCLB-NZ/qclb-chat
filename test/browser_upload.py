@@ -63,6 +63,8 @@ def test_upload(sender, recipient):
     try:
         held[1].abort('internetdisconnected')
         expect(sender.locator('#queue').get_by_text('重试')).to_be_visible()
+        expect(sender.locator('.pending .failed small').last).to_have_text('可续传 · 仅本页')
+        assert sender.evaluate('document.body.scrollWidth <= innerWidth')
         sender.locator('#queue').get_by_text('暂停', exact=True).click()
         expect(sender.locator('.paused-upload')).to_contain_text('仅本页')
     finally:

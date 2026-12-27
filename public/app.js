@@ -1536,6 +1536,7 @@ function fileInfo(node, job, detail) {
 }
 const transferMeters = new WeakMap();
 const savedStatus = job => job.saved ? ' · 已存续传副本' : '';
+const resumeScope = job => job.saved ? '已保存' : '仅本页';
 const uploadStatus = job => '上传 ' + job.percent + '%' + savedStatus(job);
 function renderQueue() {
   const el = $('queue');
@@ -1547,7 +1548,7 @@ function renderQueue() {
     if (job.paused) {
       line.classList.add('paused-upload');
       const local = job.paused === 'manual';
-      fileInfo(info, job, local ? '已暂停 ' + job.percent + '% · ' + (job.saved ? '已保存' : '仅本页') :
+      fileInfo(info, job, local ? '已暂停 ' + job.percent + '% · ' + resumeScope(job) :
         '待确认续传 · ' + fileSize(job.file.size));
       const resume = button(local ? '继续' : '续传', () => resumeUpload(job));
       resume.disabled = job.busy || !!S.groups.get(job.name)?.muted?.includes(S.me);
@@ -1556,7 +1557,14 @@ function renderQueue() {
       continue;
     }
     const stage = job.uploadAbort ? (job.percent == null ? '正在加密' : uploadStatus(job)) : '发送中' + savedStatus(job);
-    const status = job.file && fileInfo(info, job, job.error ? job.error + savedStatus(job) : stage);
+    const interrupted = job.error && canPause(job);
+    const status = job.file && fileInfo(info, job, job.error ? job.error + (interrupted ? '' : savedStatus(job)) : stage);
+    if (interrupted) {
+      const recovery = document.createElement('small');
+      recovery.textContent = '可续传 · ' + resumeScope(job);
+      info.append(recovery);
+      info.title += ' · ' + recovery.textContent;
+    }
     if (!job.file) info.textContent = (job.error || stage) + ' · ' + (job.reaction ? '表情回应' : job.text);
     line.append(info);
     if (job.percent != null && job.percent < 100) {
