@@ -1930,6 +1930,14 @@ async function saveGroup(event) {
   try {
     if (!name || members.length < 2 || members.length > 24) throw new Error('请输入群名并选择 2–24 位成员');
     const keys = checkedKeys(members);
+    const removed = editing?.members.filter(account => !members.includes(account));
+    if (removed?.length) {
+      const added = members.filter(account => !editing.members.includes(account));
+      const changes = [`将移除 ${removed.length} 人：${removed.join('、')}`];
+      if (added.length) changes.push(`将添加 ${added.length} 人：${added.join('、')}`);
+      changes.push('移除后成员不能再从服务器读取群消息和附件，已保存的副本仍会保留。确认保存？');
+      if (!confirm(changes.join('\n'))) return;
+    }
     const sealed = await Q.sealGroup(meta,members,getBase,{ title:name, admins });
     check(token);
     await api('PUT','/api/groups',{ ...meta, ...sealed, keys, admins }, AbortSignal.timeout(15000));

@@ -418,6 +418,28 @@ def run(browser, url, data):
     expect(a.locator('#member-count')).to_have_text('已选 2/24 人 · 待移除 1 人')
     assert a.locator('#group-dialog').evaluate('e => e.scrollWidth <= e.clientWidth')
     a.set_viewport_size({'width':1150, 'height':760})
+    role = a.locator('[data-member=carol] .admin-role')
+    role.click()
+    a.fill('#member-search', 'alice')
+    prompts = []
+
+    def review_changes(dialog):
+        prompts.append(dialog.message.splitlines())
+        dialog.dismiss()
+
+    a.once('dialog', review_changes)
+    a.click('#group-save')
+    assert prompts[0][:-1] == ['将移除 1 人：bob']
+    expect(a.locator('#group-dialog')).to_be_visible()
+    expect(a.locator('#group-save')).to_be_enabled()
+    expect(a.locator('#member-search')).to_have_value('alice')
+    expect(a.locator('#selected-only')).to_have_attribute('aria-pressed', 'true')
+    expect(a.locator('#members input[value=bob]')).not_to_be_checked()
+    expect(a.locator('#members input[value=carol]')).to_be_checked()
+    expect(role).to_have_attribute('aria-pressed', 'true')
+    a.fill('#member-search', '')
+    role.click()
+    a.once('dialog', lambda dialog: dialog.accept())
     a.click('#group-save')
     expect(b.locator('#contacts')).to_be_visible()
     expect(b.locator('#contacts')).not_to_contain_text('Secret team')
@@ -427,6 +449,14 @@ def run(browser, url, data):
     a.click('#group-edit')
     expect(a.locator('#selected-only')).to_have_attribute('aria-pressed', 'false')
     a.check('#members input[value=bob]')
+    # Replacing one member leaves the count unchanged but still needs confirmation.
+    a.uncheck('#members input[value=carol]')
+    a.fill('#member-search', 'alice')
+    a.once('dialog', review_changes)
+    a.click('#group-save')
+    assert prompts[1][:-1] == ['将移除 1 人：carol', '将添加 1 人：bob']
+    a.fill('#member-search', '')
+    a.check('#members input[value=carol]')
     a.fill('#member-search', 'alice')
     expect(a.locator('#member-count')).to_have_text('已选 3/24 人 · 待添加 1 人')
     a.click('#group-save')
