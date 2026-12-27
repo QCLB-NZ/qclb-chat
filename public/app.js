@@ -1416,6 +1416,20 @@ function playbackSpeeds(player) {
   speeds.setAttribute('aria-label', '语音播放速度');
   for (const rate of [1, 1.5, 2]) {
     const option = button(rate + ' 倍', () => { player.playbackRate = rate; });
+    option.addEventListener('keydown', event => {
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      let target;
+      switch (event.key) {
+        case 'ArrowLeft': target = option.previousElementSibling || speeds.lastElementChild; break;
+        case 'ArrowRight': target = option.nextElementSibling || speeds.firstElementChild; break;
+        case 'Home': target = speeds.firstElementChild; break;
+        case 'End': target = speeds.lastElementChild; break;
+        default: return;
+      }
+      event.preventDefault();
+      target.focus();
+      target.click();
+    });
     const sync = () => option.setAttribute('aria-pressed', String(player.playbackRate === rate));
     player.addEventListener('ratechange', sync);
     sync();
