@@ -66,8 +66,7 @@ def test_upload_resume(browser, base, data):
             offset = int(parse_qs(urlparse(req.url).query)['offset'][0])
             offsets.append(offset)
             if mode == 'block' and offset == chunk:
-                # The server commits the second chunk. Drop the whole page
-                # before delivering the response or scheduling any retry.
+                # Commit the second chunk without delivering its response.
                 ack = route.fetch()
                 assert ack.ok and ack.json()['offset'] == 2 * chunk
                 held.append(route)
@@ -99,7 +98,19 @@ def test_upload_resume(browser, base, data):
             sender.set_viewport_size({'width':320, 'height':640})
             status = sender.locator('#queue small')
             assert status.evaluate('el => el.scrollWidth <= el.clientWidth')
-            sender.locator('#queue').get_by_text('暂停', exact=True).click()
+            # Lose the acknowledgement while offline. The saved copy must be
+            # distinguishable from a transfer that only survives in this tab.
+            sender.context.set_offline(True)
+            try:
+                held.pop().abort('internetdisconnected')
+                recovery = sender.locator('.pending .failed small').last
+                expect(recovery).to_have_text('可续传 · 已保存')
+                assert recovery.evaluate('el => el.scrollWidth <= el.clientWidth')
+                assert counts() == [1, 1]
+                sender.locator('#queue').get_by_text('暂停', exact=True).click()
+            finally:
+                sender.context.set_offline(False)
+            expect(sender.locator('#connection')).to_contain_text('已连接')
             expect(sender.locator('.paused-upload')).to_contain_text('已保存')
             assert sender.evaluate('document.body.scrollWidth <= innerWidth')
             assert status.evaluate('el => el.scrollWidth <= el.clientWidth')
@@ -112,7 +123,8 @@ def test_upload_resume(browser, base, data):
             assert len(history) == 1 and offsets == [0, chunk]
         mode = ''
         relogin(between)
-        held.pop().abort()
+        if not pause:
+            held.pop().abort()
 
     def resume(thread, source):
         expect(thread).to_contain_text('附件待确认续传')
