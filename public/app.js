@@ -1558,8 +1558,15 @@ function addAttachment(b, m) {
     const { signal } = controller;
     attachmentDownloads.set(m.id, controller);
     btn.textContent = '取消下载 · ' + a.name;
+    // Bound both the response wait and body read, but not local decryption.
+    const timer = setTimeout(() => {
+      if (attachmentDownloads.get(m.id) !== controller) return;
+      controller.abort();
+      if (current(token) && b.isConnected) toast('附件下载超时，请重试');
+    }, 120000);
     // Restore synchronously so a retry needn't wait for decryption to settle.
     function reset() {
+      clearTimeout(timer);
       attachmentDownloads.delete(m.id);
       btn.textContent = label;
     }
@@ -1568,8 +1575,10 @@ function addAttachment(b, m) {
       const r = await fetch('/api/files?message=' + m.id, {
         headers: { Authorization: 'Bearer ' + token }, cache:'no-store', signal,
       });
+      if (signal.aborted) return;
       if (!r.ok) throw new Error();
       const bytes = await r.arrayBuffer();
+      clearTimeout(timer);
       if (signal.aborted) return;
       const data = await Q.openBytes(a, bytes, fileContext(m.from,m.clientId));
       if (signal.aborted || !current(token) || !b.isConnected) return;
