@@ -50,10 +50,28 @@ def test_voice(sender, recipient, url):
     expect(sender.locator('#voice-status')).not_to_contain_text('· 0 /')
     sender.click('#voice-stop')
     expect(sender.locator('#voice-use')).to_be_visible()
-    sender.evaluate("window.dispatchEvent(new Event('qclb-background'))")
-    expect(sender.locator('#voice-use')).to_be_visible()
     assert sender.evaluate('testTrack.readyState') == 'ended'
-    expect(sender.locator('#voice-preview')).to_have_js_property('readyState', 4)
+    preview = sender.locator('#voice-preview')
+    expect(preview).to_have_js_property('readyState', 4)
+    preview.evaluate('p => { p.loop = true; return p.play(); }')
+    sender.evaluate("window.dispatchEvent(new Event('qclb-background'))")
+    expect(preview).to_have_js_property('paused', True)
+    expect(sender.locator('#voice-use')).to_be_visible()
+    preview.evaluate('p => p.play()')
+    sender.evaluate("""() => {
+        Object.defineProperty(document, 'hidden', { configurable:true, value:true });
+        document.dispatchEvent(new Event('visibilitychange'));
+    }""")
+    expect(preview).to_have_js_property('paused', True)
+    position = preview.evaluate('p => p.currentTime')
+    sender.evaluate("""() => {
+        delete document.hidden;
+        document.dispatchEvent(new Event('visibilitychange'));
+    }""")
+    expect(preview).to_have_js_property('paused', True)
+    expect(preview).to_have_js_property('currentTime', position)
+    preview.evaluate('p => p.play()')
+    expect(preview).to_have_js_property('paused', False)
     with sender.expect_download() as local:
         sender.locator('#voice-preview').evaluate('''player => {
             const link = document.createElement('a');
@@ -147,6 +165,23 @@ def test_voice(sender, recipient, url):
     recipient.get_by_text('解密收听 · 语音', exact=False).click()
     expect(players).to_have_js_property('playbackRate', 1)
     expect(players).to_have_js_property('paused', True)
+    # The OS can resume a decrypted message while the preview dialog is open.
+    sender.get_by_text('解密收听 · 语音', exact=False).click()
+    message = sender.locator('.bubble audio')
+    sender.click('#voice')
+    expect(sender.locator('#voice-stop')).to_be_enabled()
+    expect(sender.locator('#voice-status')).not_to_contain_text('· 0 /')
+    sender.click('#voice-stop')
+    expect(preview).to_be_visible()
+    message.evaluate('p => { p.loop = true; return p.play(); }')
+    preview.evaluate('p => p.play()')
+    expect(message).to_have_js_property('paused', True)
+    expect(preview).to_have_js_property('paused', False)
+    message.evaluate('p => p.play()')
+    expect(preview).to_have_js_property('paused', True)
+    expect(message).to_have_js_property('paused', False)
+    message.evaluate('p => p.pause()')
+    sender.click('#voice-cancel')
     sender.remove_listener('request', observe)
     sender.context.clear_permissions()
     print('voice cancellation, microphone release, encrypted audio and manual playback OK', flush=True)
