@@ -2367,7 +2367,6 @@ async function init() {
   $('tab-register').addEventListener('click', () => setMode('register'));
   $('auth-form').addEventListener('submit', onAuthSubmit);
   $('show-pass').onclick = () => revealPassword($('f-password').type === 'password');
-  document.addEventListener('visibilitychange', () => { if (document.hidden) revealPassword(false); });
   $('import-backup').onclick = () => $('f-import').click();
   $('auth-submit').disabled = false;
   $('cancel-import').onclick = clearImport;
@@ -2506,6 +2505,7 @@ async function init() {
   $('image-zoom').onclick = () => setImageZoom(!$('image-view').classList.contains('actual'));
   $('image-close').onclick = $('image-dialog').oncancel = closeImage;
   function onBackground() {
+    revealPassword(false);
     pauseVoices();
     collapseReaders();
   }

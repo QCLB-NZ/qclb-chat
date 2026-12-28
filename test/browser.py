@@ -205,6 +205,31 @@ def test_invite_fallback(browser, url):
     page.close()
 
 
+def check_password_background(page):
+    field = page.locator('#f-password')
+    toggle = page.locator('#show-pass')
+    field.fill(password)
+    for event in ('qclb-background', 'pagehide'):
+        toggle.click()
+        expect(field).to_have_attribute('type', 'text')
+        # Neither Android nor a cached page transition needs to fire visibilitychange first.
+        assert page.evaluate('''event => {
+            window.dispatchEvent(event === 'pagehide'
+                ? new PageTransitionEvent(event, { persisted:true }) : new Event(event));
+            return !document.hidden && document.querySelector('#f-password').type === 'password';
+        }''', event)
+        expect(toggle).to_have_attribute('aria-pressed', 'false')
+        expect(toggle).to_have_attribute('aria-label', '显示口令')
+        expect(toggle).to_have_attribute('title', '显示口令')
+        page.evaluate('''() => {
+            window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted:true }));
+            document.dispatchEvent(new Event('visibilitychange'));
+        }''')
+        expect(field).to_have_attribute('type', 'password')
+        expect(field).to_have_value(password)
+    field.fill('')
+
+
 def run(browser, url, data):
     errors = []
 
@@ -212,6 +237,7 @@ def run(browser, url, data):
     entry = browser.new_page(viewport={'width':320, 'height':568})
     entry.goto(url)
     expect(entry.locator('#auth-submit')).to_be_enabled()
+    check_password_background(entry)
     entry.click('#show-pass')
     expect(entry.locator('#f-password')).to_have_attribute('type', 'text')
     entry.click('#tab-register')
@@ -220,6 +246,7 @@ def run(browser, url, data):
     expect(entry.locator('#f-password2')).to_be_enabled()
     expect(entry.locator('#f-invite')).to_be_hidden()
     assert entry.evaluate('document.body.scrollWidth <= innerWidth')
+    check_password_background(entry)
     entry.fill('#f-password2', 'short')
     entry.click('#tab-login')
     expect(entry.locator('#f-password2')).to_be_disabled()
