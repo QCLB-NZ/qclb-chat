@@ -55,6 +55,42 @@ test('backup copies all files, preserves old data and rehearses retention only i
   }
 });
 
+test('restore preserves pending invites even when dropping sessions, rehearsal expires both independently of message retention', async t => {
+  const { root, dest } = fixture(t);
+  const source = path.join(root, 'db.json');
+  const db = JSON.parse(fs.readFileSync(source));
+  db.users.carol = {};
+  db.groups = {};
+  db.invitations = {};
+  const now = Date.now();
+  for (const expiresAt of [now - 60000, now + 3600000]) {
+    const group = 'g:' + randomUUID();
+    db.groups[group] = { group, owner:'alice', members:['alice','bob'], version:1 };
+    db.invitations[group] = { group, id:randomUUID(), from:'alice', to:'carol', version:2,
+      expiresAt, note:{ ct:'synthetic' }, sealed:{ boxes:[] }, keys:{} };
+  }
+  const bytes = Buffer.from(JSON.stringify(db));
+  fs.writeFileSync(source, bytes);
+  const created = create(root, dest);
+  for (const drop of [false, true]) {
+    const target = dest + (drop ? '-drop' : '-keep');
+    restore(dest, target, created.sha256, drop ? '--drop-sessions' : undefined);
+    const restored = JSON.parse(fs.readFileSync(path.join(target, 'data/db.json')));
+    assert.deepEqual(restored, drop ? { ...db, sessions:{} } : db);
+  }
+  for (const days of [0, 1]) {
+    const { before, after } = await rehearse(dest, created.sha256, days);
+    assert.equal(before.invitations, 2);
+    assert.equal(before.sessions, 2);
+    assert.equal(after.invitations, 1);
+    assert.equal(after.sessions, 1);
+    assert.equal(after.groups, 2);
+    assert.equal(after.messages, days === 0 ? 2 : 1);
+  }
+  assert.deepEqual(fs.readFileSync(source), bytes);
+  assert.deepEqual(verify(dest, created.sha256), created);
+});
+
 test('verification rejects file changes, unexpected files, changed manifest and missing attachments', t => {
   const { root, dest, file, files } = fixture(t);
   const created = create(root, dest);

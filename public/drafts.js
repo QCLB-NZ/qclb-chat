@@ -5,7 +5,8 @@ const lifetime = 7 * 86400000;
 
 // Each conversation has its own encrypted text so sending or clearing can remove
 // it synchronously, without waiting for another draft to finish encrypting.
-export function localDrafts({ user, identity, binding, status, warn, storage = localStorage }) {
+export function localDrafts({ user, identity, binding, status, warn, storage = localStorage,
+  locks = globalThis.navigator?.locks }) {
   const key = draftKey(user), pending = new Map();
   let closed = false;
   function read() {
@@ -57,17 +58,22 @@ export function localDrafts({ user, identity, binding, status, warn, storage = l
     job.run = async () => {
       try {
         const box = await sealDraft(identity, user, peer, { text, stamp, at:Date.now() });
-        if (closed || pending.get(peer) !== job || stamp !== binding(peer)) return;
-        const data = read();
-        if (epoch !== data?.epoch) return status(peer, '');
-        // Another tab can save or remove this peer during debounce or encryption.
-        if (peerBox(data) !== previousBox)
-          return status(peer, '其他标签页已更改草稿，本页文字未保存，继续编辑可重新保存');
-        const rows = [{ peer, box }, ...data.rows.filter(row => row.peer !== peer)];
-        data.rows = rows.slice(0, 20);
-        storage.setItem(key, JSON.stringify(data));
-        for (const row of rows.slice(20)) status(row.peer, '草稿超过本机保存上限');
-        status(peer, '已加密保存文字草稿');
+        // All peers share one account record. Only serialize the final read/modify/write.
+        const commit = () => {
+          if (closed || pending.get(peer) !== job || stamp !== binding(peer)) return;
+          const data = read();
+          if (epoch !== data?.epoch) return status(peer, '');
+          // Another tab can save or remove this peer during debounce or encryption.
+          if (peerBox(data) !== previousBox)
+            return status(peer, '其他标签页已更改草稿，本页文字未保存，继续编辑可重新保存');
+          const rows = [{ peer, box }, ...data.rows.filter(row => row.peer !== peer)];
+          data.rows = rows.slice(0, 20);
+          storage.setItem(key, JSON.stringify(data));
+          for (const row of rows.slice(20)) status(row.peer, '草稿超过本机保存上限');
+          status(peer, '已加密保存文字草稿');
+        };
+        if (locks?.request) await locks.request(key, commit);
+        else commit();
       } catch {
         if (!closed && pending.get(peer) === job) status(peer, '草稿未保存，请检查本机空间');
       } finally {
