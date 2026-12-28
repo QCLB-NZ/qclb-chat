@@ -593,6 +593,7 @@ function refreshBanners() {
 
 const notices = browserNotices({
   registration:() => S.swReg,
+  historyBefore:() => S.historyBefore,
   visible:() => !document.hidden,
   open(name) {
     if (!S.me || !S.token || !(S.users.has(name) || S.groups.has(name))) return false;
@@ -600,11 +601,11 @@ const notices = browserNotices({
     return true;
   },
 });
-function notifyIncoming(from, id) {
+function notifyIncoming(from, item) {
   if (!('Notification' in window) || Notification.permission !== 'granted' ||
-      (S.reads[from]?.[S.me] || 0) >= id) return;
+      (S.reads[from]?.[S.me] || 0) >= item.id) return;
   const pref = S.preferences.get(from);
-  notices.show(from, id, notificationText(from, pref), pref?.private);
+  notices.show(from, item, notificationText(from, pref), pref?.private);
 }
 
 const saveKnown = () => localStorage.setItem(LS_KNOWN(S.me), JSON.stringify(S.known));
@@ -817,7 +818,7 @@ async function receive(m, initial, token, gen) {
   if (!current(token) || gen !== S.pollGen || S.seen.has(m.id)) return;
   remember(name, item);
   if (mine && m.clientId) clearPending(name, m.clientId);
-  if (!mine && !initial && !item.reaction && !item.bad) notifyIncoming(name, item.id);
+  if (!mine && !initial && !item.reaction && !item.bad) notifyIncoming(name, item);
 }
 
 const retryLimit = 3;
@@ -907,7 +908,7 @@ const searching = () => messageSearch.open();
 const timeline = initTimeline({ unread:() => unread(S.active), read:markRead, searching,
   locate:id => messageSearch.close({ id }) });
 const messageSearch = initMessageSearch({
-  timeline, group:() => isGroup(S.active), messages:() => S.msgs.get(S.active) || [], active:() => !!S.active, read:markRead,
+  timeline, collapseReaders, group:() => isGroup(S.active), messages:() => S.msgs.get(S.active) || [], active:() => !!S.active, read:markRead,
 });
 function markRead() {
   const name = S.active;
@@ -930,6 +931,16 @@ function markRead() {
   }).catch(() => { if (current(token)) S.reading.delete(name); });
 }
 const sentMessages = new WeakMap();
+function collapseReaders() {
+  const lists = $('messages').querySelectorAll('.readers');
+  if (!lists.length) return;
+  const saved = timeline.position();
+  for (const list of lists) {
+    list.closest('li').querySelector('[data-sent] button').setAttribute('aria-expanded', 'false');
+    list.remove();
+  }
+  timeline.restore(saved);
+}
 function updateReceipt(node, message) {
   const group = S.groups.get(S.active);
   const readers = Object.entries(S.reads[S.active] || {}).filter(([name, last]) => {
@@ -1281,6 +1292,7 @@ function hideSourcePreviews(name, removed) {
 function applyRetention(before) {
   if (!Number.isSafeInteger(before) || before <= S.historyBefore) return;
   S.historyBefore = before;
+  notices.expire();
   // Initial sync does not load the old offline snapshot into S.msgs.
   let updateCache = !S.revision && before > Date.now() - 7 * 86400000;
   for (const [name, list] of S.msgs) {
@@ -1288,7 +1300,6 @@ function applyRetention(before) {
     const kept = list.filter(m => {
       if (m.ts >= before) return true;
       removed.add(m.id);
-      notices.recall(name, m.id);
       return false;
     });
     if (!removed.size) continue;
@@ -1462,6 +1473,7 @@ function appendMessage(m, scroll) {
 const transfers = fileTransfers({ token:() => S.token, expired:() => logout(true), toast, documents });
 const maxFileSize = () => attachmentLimit(S.config);
 const urls = new Map();
+const attachmentDownloads = new Map();
 let viewingImage;
 function setImageZoom(actual) {
   const view = $('image-view');
@@ -1480,6 +1492,9 @@ function closeImage() {
 function releaseMedia(root, id) {
   if (id === undefined || id === viewingImage) closeImage();
   transfers.clear(id);
+  if (id === undefined) {
+    for (const controller of attachmentDownloads.values()) controller.abort();
+  } else attachmentDownloads.get(id)?.abort();
   for (const player of root.querySelectorAll('audio')) {
     player.pause(); player.removeAttribute('src'); player.load();
   }
@@ -1534,16 +1549,30 @@ function addAttachment(b, m) {
   if (a.v === 2) return transfers.add(b, m);
   const kind = attachmentKind(a.type);
   const preview = kind === 'image', audio = kind === 'voice';
-  const btn = button((preview ? '查看图片 · ' : audio ? '解密收听 · ' : '下载 · ') + a.name, async () => {
+  const label = (preview ? '查看图片 · ' : audio ? '解密收听 · ' : '下载 · ') + a.name;
+  const btn = button(label, async () => {
+    const pending = attachmentDownloads.get(m.id);
+    if (pending) return pending.abort();
     const token = S.token;
-    btn.disabled = true;
+    const controller = new AbortController();
+    const { signal } = controller;
+    attachmentDownloads.set(m.id, controller);
+    btn.textContent = '取消下载 · ' + a.name;
+    // Restore synchronously so a retry needn't wait for decryption to settle.
+    function reset() {
+      attachmentDownloads.delete(m.id);
+      btn.textContent = label;
+    }
+    signal.addEventListener('abort', reset, { once:true });
     try {
       const r = await fetch('/api/files?message=' + m.id, {
-        headers: { Authorization: 'Bearer ' + token }, cache:'no-store',
+        headers: { Authorization: 'Bearer ' + token }, cache:'no-store', signal,
       });
       if (!r.ok) throw new Error();
-      const data = await Q.openBytes(a, await r.arrayBuffer(), fileContext(m.from,m.clientId));
-      if (!current(token) || !b.isConnected) return;
+      const bytes = await r.arrayBuffer();
+      if (signal.aborted) return;
+      const data = await Q.openBytes(a, bytes, fileContext(m.from,m.clientId));
+      if (signal.aborted || !current(token) || !b.isConnected) return;
       const blob = new Blob([data], { type: preview || audio ? a.type : 'application/octet-stream' });
       const url = URL.createObjectURL(blob);
       urls.set(m.id, url);
@@ -1578,10 +1607,14 @@ function addAttachment(b, m) {
         const link = document.createElement('a');
         link.download = a.name; link.href = url; link.click();
       };
+      attachmentDownloads.delete(m.id);
       btn.onclick = save; btn.textContent = '保存 · ' + a.name;
       if (!preview && !audio) save();
-    } catch { if (current(token)) toast('附件不可用或未通过解密校验'); }
-    finally { btn.disabled = false; }
+    } catch {
+      if (signal.aborted) return;
+      reset();
+      if (current(token) && b.isConnected) toast('附件不可用或未通过解密校验');
+    }
   });
   b.append(btn);
 }
@@ -2124,15 +2157,17 @@ async function inviteMember(name) {
 function updateMemberList() {
   const query = $('member-search').value.trim();
   const selectedOnly = $('selected-only').getAttribute('aria-pressed') === 'true';
+  const leadersOnly = $('leaders-only').getAttribute('aria-pressed') === 'true';
   const mutedOnly = $('muted-only').getAttribute('aria-pressed') === 'true';
-  const { visible, checked, added, removed } = memberControls.filter(query, selectedOnly, mutedOnly);
+  const { visible, checked, added, removed } = memberControls.filter(query, selectedOnly, mutedOnly, leadersOnly);
   const summary = [$('selected-only').hidden ? `共 ${checked} 人` : `已选 ${checked}/24 人`];
   if (added) summary.push(`待添加 ${added} 人`);
   if (removed) summary.push(`待移除 ${removed} 人`);
   $('member-count').textContent = summary.join(' · ');
-  const empty = mutedOnly ? (query || selectedOnly ? '没有符合条件的已禁言成员' : '暂无已禁言成员') :
+  const empty = leadersOnly ? '没有符合条件的群主或管理员' :
+    mutedOnly ? (query || selectedOnly ? '没有符合条件的已禁言成员' : '暂无已禁言成员') :
     selectedOnly ? '已选成员中没有匹配的账号' : '未找到匹配的账号';
-  $('member-results').textContent = !query && !mutedOnly ? '' : visible ? `找到 ${visible} 个账号` : empty;
+  $('member-results').textContent = !query && !mutedOnly && !leadersOnly ? '' : visible ? `找到 ${visible} 个账号` : empty;
 }
 function groupDialog(g) {
   editing = g;
@@ -2147,6 +2182,8 @@ function groupDialog(g) {
   $('group-save').hidden = !editable;
   $('group-leave').hidden = editable || !S.config.groupLeave;
   const enabled = !!S.config.groupModeration;
+  $('leaders-only').hidden = !enabled || !!g?.invalid;
+  $('leaders-only').setAttribute('aria-pressed', 'false');
   $('muted-only').hidden = !enabled || !g || g.invalid || !(editable || g.admins?.includes(S.me));
   $('muted-only').setAttribute('aria-pressed', 'false');
   $('group-policy').textContent = enabled && editable ?
@@ -2352,7 +2389,6 @@ async function init() {
   $('tab-register').addEventListener('click', () => setMode('register'));
   $('auth-form').addEventListener('submit', onAuthSubmit);
   $('show-pass').onclick = () => revealPassword($('f-password').type === 'password');
-  document.addEventListener('visibilitychange', () => { if (document.hidden) revealPassword(false); });
   $('import-backup').onclick = () => $('f-import').click();
   $('auth-submit').disabled = false;
   $('cancel-import').onclick = clearImport;
@@ -2441,7 +2477,7 @@ async function init() {
   });
   // 从后台切回：安卓会冻结后台页面导致长轮询挂死，立即重建
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) return pauseVoices();
+    if (document.hidden) return onBackground();
     if (!S.me) return;
     expireOnWake();
     if (uploadStore?.enabled()) S.checkSavedUploads = true;
@@ -2459,7 +2495,7 @@ async function init() {
     updateMemberList();
     $('members').scrollTop = 0;
   };
-  $('muted-only').onclick = $('selected-only').onclick = event => {
+  $('leaders-only').onclick = $('muted-only').onclick = $('selected-only').onclick = event => {
     const button = event.currentTarget;
     button.setAttribute('aria-pressed', String(button.getAttribute('aria-pressed') !== 'true'));
     updateMemberList();
@@ -2490,8 +2526,13 @@ async function init() {
   });
   $('image-zoom').onclick = () => setImageZoom(!$('image-view').classList.contains('actual'));
   $('image-close').onclick = $('image-dialog').oncancel = closeImage;
-  window.addEventListener('qclb-background', () => pauseVoices());
-  window.addEventListener('pagehide', () => { pauseVoices(); closeImage(); transfers.clear(); notices.clear(); });
+  function onBackground() {
+    revealPassword(false);
+    pauseVoices();
+    collapseReaders();
+  }
+  window.addEventListener('qclb-background', onBackground);
+  window.addEventListener('pagehide', () => { onBackground(); closeImage(); transfers.clear(); notices.clear(); });
   window.addEventListener('offline', () => {
     if (!S.me) return;
     deferRetries();
