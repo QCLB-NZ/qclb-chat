@@ -200,7 +200,23 @@ async function exercise(tmp, version, commit, checkpoints) {
     assert.equal((await api('POST', 'messages', alice.token, message)).id, 4);
     completedFile = id;
   });
-  await serve(root, upgraded, api => checkHistory(api, legacy, state, completedFile));
+  await serve(root, upgraded, async api => {
+    await checkHistory(api, legacy, state, completedFile);
+    const event = await api('POST', 'messages/recall', alice.token, { id:4, clientId:request.clientId });
+    assert.equal(event.recalledId, 4);
+    await api('GET', 'files?message=4', bob.token, undefined, 404);
+  });
+  await serve(root, upgraded, async api => {
+    // Clients without recall support may still have the original message ID cached.
+    assert.deepEqual((await sync(api, bob.token)).messages.map(m => m.id), [1,2,3]);
+    await api('GET', 'files?message=4', bob.token, undefined, 404);
+    assert.ok(!fs.existsSync(path.join(upgraded, 'attachments', completedFile)));
+    const { messages } = await api('GET', 'messages?revision=&recalls=1&since=4', bob.token);
+    assert.equal(messages.length, 1);
+    assert.equal(messages[0].recalledId, 4);
+    assert.equal(messages[0].clientId, request.clientId);
+    assert.equal(messages[0].file, undefined);
+  });
   await serve(root, copy('fresh', '--drop-sessions'), async api => {
     const fresh = { ...state };
     for (const name of members) {
@@ -208,6 +224,10 @@ async function exercise(tmp, version, commit, checkpoints) {
       fresh[name] = { ...state[name], token:await login(api, current, name, state[name]) };
     }
     await checkHistory(api, current, fresh);
+    // The isolated restore still has the pre-upgrade upload state.
+    const { id, offset } = await api('POST', upload, fresh.alice.token, request);
+    assert.equal(id === state.id, checkpoints);
+    assert.equal(offset, trial.uploads.confirmedBytes);
   });
   // Roll back to a separate, pre-upgrade copy. Never run old code on new writes.
   await serve(old, copy('rollback'), api => checkHistory(api, legacy, state));

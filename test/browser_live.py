@@ -1,4 +1,5 @@
 """Two isolated clients on a disposable, opt-in MLS server. Never contact production."""
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import re
@@ -19,6 +20,8 @@ def run(browser, base, folder):
         page.set_default_timeout(12000)
         page.on('pageerror', lambda err: errors.append(err.name))
         page.on('request', lambda req: requests.append(req.post_data) if req.post_data else None)
+        if name == 'second':
+            page.clock.install()
         page.goto(base)
         page.click('#tab-register')
         page.fill('#f-username', name)
@@ -109,6 +112,37 @@ def run(browser, base, folder):
     b.evaluate("window.dispatchEvent(new PageTransitionEvent('pagehide'))")
     expect(b.locator('#live-dialog')).to_be_hidden()
     expect(a.locator('#live-dialog')).to_be_hidden()
+    # Simulate clicking before a delayed background timer gets a turn.
+    offer()
+    b.check('#live-verified')
+    assert b.evaluate("""() => {
+        const now = Date.now;
+        try {
+            Date.now = () => now() + 121000;
+            document.getElementById('live-confirm').click();
+            return !document.getElementById('live-dialog').open &&
+                   document.getElementById('live-notice').hidden;
+        } finally { Date.now = now; }
+    }""")
+    a.click('#live-close')
+    # Leave the invitation pending without another server update.
+    offer()
+    b.click('#live-close')
+    b.context.set_offline(True)
+    try:
+        b.click('#conversation-settings')
+        b.clock.fast_forward(60000)
+        expect(b.locator('#live-start')).to_have_text('查看临时邀请')
+        b.clock.fast_forward(61000)
+        expect(b.locator('#live-start')).to_have_text('临时单聊 · 实验')
+        for button in ['#live-notice', '#live-inbox']:
+            expect(b.locator(button)).to_be_hidden()
+            expect(b.locator(button)).to_be_empty()
+        b.click('#conversation-close')
+        a.click('#live-close')
+    finally:
+        b.clock.set_system_time(datetime.now(timezone.utc))
+        b.context.set_offline(False)
     offer()
     accept()
     a.fill('#live-input', 'temporary unsent text')
@@ -131,7 +165,7 @@ def run(browser, base, folder):
     a.click('#conversation-settings')
     expect(a.locator('#live-start')).to_be_disabled()
     assert not errors, errors
-    print('two-device MLS, explicit consent, lost ACK, isolation, fresh setup and key reset OK', flush=True)
+    print('two-device MLS, explicit consent, lost ACK, isolation, offline invitation expiry, fresh setup and key reset OK', flush=True)
 
 
 def main():
