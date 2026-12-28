@@ -198,6 +198,41 @@ def test_recovery(browser, url, password):
     original.click('#recovery-cancel')
     expect(original.locator('#auth-msg')).to_contain_text('未更改')
     expect(new.locator('#chat-view')).to_be_visible()
+
+    # Registration was acknowledged but the final local write ran out of space.
+    # Enter should promote the pending copy via login, never register again.
+    retry = profile()
+    attempts = []
+    retry.on('request', lambda req: attempts.append(req.url.rsplit('/', 1)[-1])
+             if req.url.endswith(('/api/register', '/api/login', '/api/keys')) else None)
+    retry.evaluate('''() => {
+        const save = Storage.prototype.setItem;
+        Storage.prototype.setItem = function(key, value) {
+            if (key === 'qclb.identity.local.retry') {
+                Storage.prototype.setItem = save;
+                window.matchesStaged = () => localStorage.getItem(key) === value;
+                throw new DOMException('Storage full', 'QuotaExceededError');
+            }
+            return save.call(this, key, value);
+        };
+    }''')
+    retry.click('#tab-register')
+    retry.fill('#f-username', 'local.retry')
+    retry.fill('#f-password', password)
+    retry.fill('#f-password2', password)
+    retry.click('#auth-submit')
+    expect(retry.locator('#auth-msg')).to_contain_text('保存密钥失败')
+    assert pending(retry) == 1 and not retry.evaluate('window.matchesStaged()')
+    expect(retry.locator('#tab-login')).to_have_attribute('aria-pressed', 'true')
+    expect(retry.locator('#auth-msg')).to_contain_text('注册成功')
+    expect(retry.locator('#f-password2')).to_have_value('')
+    expect(retry.locator('#auth-submit')).to_be_focused()
+    retry.keyboard.press('Enter')
+    expect(retry.locator('#connection')).to_contain_text('已连接')
+    assert attempts == ['register', 'login']
+    assert pending(retry) == 0 and retry.evaluate('window.matchesStaged()')
+    retry.close()
+
     assert not errors, errors
     new.close()
     original.close()
