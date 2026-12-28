@@ -51,8 +51,48 @@ def run(browser, base, data, tick):
     a.check('#members input[value=bob]')
     a.click('#group-save')
     expect(a.locator('#peer-name')).to_have_text('Archive')
-    send('expired group')
     group = b.locator('[data-thread^="g:"]')
+    group.click()
+    half_day = 43200000
+    # Bob's only message will expire while Alice's matching image stays available.
+    b.set_input_files('#file', {'name':'bob.png', 'mimeType':'image/png', 'buffer':png})
+    b.fill('#send-text', 'shared caption')
+    b.click('#send-btn')
+    expect(a.locator('.bubble')).to_contain_text('shared caption')
+    tick('advance', half_day)
+    send('shared caption', 'alice.png')
+    downloads = []
+
+    def track_download(request):
+        if '/api/files?message=' in request.url:
+            downloads.append(request.url)
+
+    a.on('request', track_download)
+    a.click('#find')
+    a.click('#search-files')
+    kind = a.locator('#search-kind')
+    sender = a.locator('#search-sender')
+    kind.select_option('image')
+    expect(a.locator('#search-hits button span')).to_have_text(['alice.png', 'bob.png'])
+    sender.select_option('bob')
+    expect(a.locator('#search-hits [aria-current] span')).to_have_text('bob.png')
+    a.fill('#query', 'shared')
+    expect(a.locator('#search-hits [aria-current] mark')).to_have_text('shared')
+    tick('sweep', half_day + 1)
+    expect(a.locator('#search-count')).to_have_text('0')
+    expect(a.locator('#search-hits')).to_have_text('没有匹配的附件')
+    expect(a.locator('#search-hits button')).to_have_count(0)
+    expect(sender).to_have_value('bob')
+    expect(kind).to_have_value('image')
+    expect(a.locator('#query')).to_have_value('shared')
+    sender.select_option('')
+    expect(a.locator('#search-hits button small')).to_contain_text('alice')
+    a.click('#search-close')
+    a.remove_listener('request', track_download)
+    assert not downloads, downloads
+    tick('sweep', half_day)
+    expect(a.locator('.bubble')).to_have_count(0)
+    send('expired group')
     expect(group).to_contain_text('expired group')
     a.click('[data-thread=bob]')
     b.click('[data-thread=alice]')
@@ -71,7 +111,6 @@ def run(browser, base, data, tick):
         })''', url)
 
     assert can_preview(old_url)
-    half_day = 43200000
     tick('advance', half_day)
     a.locator('.meta').first.get_by_text('回复').click()
     send('surviving image', 'new.png')
