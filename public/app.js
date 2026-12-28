@@ -9,7 +9,7 @@ import { initLiveChat } from './live-chat.js';
 import { initMessageSearch } from './message-search.js';
 import { initTimeline } from './timeline.js';
 import { initContacts } from './contacts.js';
-import { initEmojiPanel, messageAction, portrait } from './chat-ui.js';
+import { attachmentKind, initEmojiPanel, messageAction, portrait } from './chat-ui.js';
 import { initDevices } from './devices.js';
 import { androidAlerts } from './android-alerts.js';
 import { androidDocuments } from './android-documents.js';
@@ -593,6 +593,7 @@ function refreshBanners() {
 
 const notices = browserNotices({
   registration:() => S.swReg,
+  historyBefore:() => S.historyBefore,
   visible:() => !document.hidden,
   open(name) {
     if (!S.me || !S.token || !(S.users.has(name) || S.groups.has(name))) return false;
@@ -600,11 +601,11 @@ const notices = browserNotices({
     return true;
   },
 });
-function notifyIncoming(from, id) {
+function notifyIncoming(from, item) {
   if (!('Notification' in window) || Notification.permission !== 'granted' ||
-      (S.reads[from]?.[S.me] || 0) >= id) return;
+      (S.reads[from]?.[S.me] || 0) >= item.id) return;
   const pref = S.preferences.get(from);
-  notices.show(from, id, notificationText(from, pref), pref?.private);
+  notices.show(from, item, notificationText(from, pref), pref?.private);
 }
 
 const saveKnown = () => localStorage.setItem(LS_KNOWN(S.me), JSON.stringify(S.known));
@@ -817,7 +818,7 @@ async function receive(m, initial, token, gen) {
   if (!current(token) || gen !== S.pollGen || S.seen.has(m.id)) return;
   remember(name, item);
   if (mine && m.clientId) clearPending(name, m.clientId);
-  if (!mine && !initial && !item.reaction && !item.bad) notifyIncoming(name, item.id);
+  if (!mine && !initial && !item.reaction && !item.bad) notifyIncoming(name, item);
 }
 
 const retryLimit = 3;
@@ -907,7 +908,7 @@ const searching = () => messageSearch.open();
 const timeline = initTimeline({ unread:() => unread(S.active), read:markRead, searching,
   locate:id => messageSearch.close({ id }) });
 const messageSearch = initMessageSearch({
-  timeline, group:() => isGroup(S.active), messages:() => S.msgs.get(S.active) || [], active:() => !!S.active, read:markRead,
+  timeline, collapseReaders, group:() => isGroup(S.active), messages:() => S.msgs.get(S.active) || [], active:() => !!S.active, read:markRead,
 });
 function markRead() {
   const name = S.active;
@@ -930,6 +931,16 @@ function markRead() {
   }).catch(() => { if (current(token)) S.reading.delete(name); });
 }
 const sentMessages = new WeakMap();
+function collapseReaders() {
+  const lists = $('messages').querySelectorAll('.readers');
+  if (!lists.length) return;
+  const saved = timeline.position();
+  for (const list of lists) {
+    list.closest('li').querySelector('[data-sent] button').setAttribute('aria-expanded', 'false');
+    list.remove();
+  }
+  timeline.restore(saved);
+}
 function updateReceipt(node, message) {
   const group = S.groups.get(S.active);
   const readers = Object.entries(S.reads[S.active] || {}).filter(([name, last]) => {
@@ -1035,11 +1046,23 @@ function openPaused(name) {
   row?.scrollIntoView({ block:'nearest' });
   row?.querySelector('button')?.focus({ preventScroll:true });
 }
+function copyExpiry(until, earliest = false) {
+  const expiry = document.createElement('time'), date = new Date(until);
+  expiry.dateTime = date.toISOString();
+  expiry.textContent = (earliest ? '本机副本最早 ' : '本机副本 ') + date.toTimeString().slice(0, 8) + ' 到期';
+  return expiry;
+}
 function pausedThreads() {
   const threads = [];
   for (const [name, jobs] of S.queue) {
-    const count = jobs.filter(job => job.paused).length;
-    if (count) threads.push({ name, count });
+    let count = 0, earliest = null;
+    for (const job of jobs) {
+      if (!job.paused) continue;
+      count++;
+      const until = job.saved && uploadStore?.expiresAt(job.id);
+      if (until && (!earliest || until < earliest)) earliest = until;
+    }
+    if (count) threads.push({ name, count, earliest });
   }
   return threads;
 }
@@ -1047,7 +1070,7 @@ function drawResumePicker(threads) {
   const list = $('resume-list');
   // Keep keyboard focus and tap targets stable while other chats sync.
   const existing = new Map([...list.children].map(b => [b.dataset.threadKey, b]));
-  for (const { name, count } of threads) {
+  for (const { name, count, earliest } of threads) {
     let item = existing.get(name);
     if (!item) {
       item = button('', () => openPaused(name));
@@ -1057,13 +1080,16 @@ function drawResumePicker(threads) {
     }
     existing.delete(name);
     item.firstChild.textContent = title(name);
-    item.lastChild.textContent = (isGroup(name) ? '群聊' : '单聊') + ' · ' + count + ' 件';
+    item.querySelector('small').textContent = (isGroup(name) ? '群聊' : '单聊') + ' · ' + count + ' 件';
+    item.querySelector('time')?.remove();
+    if (earliest) item.append(copyExpiry(earliest, true));
   }
   for (const stale of existing.values()) stale.remove();
 }
 $('resume-close').onclick = closeResumePicker;
 $('resume-dialog').oncancel = closeResumePicker;
 $('resume-inbox').onclick = () => {
+  uploadStore?.expireDue();
   const threads = pausedThreads();
   if (threads.length === 1) return openPaused(threads[0].name);
   if (!threads.length) return;
@@ -1266,6 +1292,7 @@ function hideSourcePreviews(name, removed) {
 function applyRetention(before) {
   if (!Number.isSafeInteger(before) || before <= S.historyBefore) return;
   S.historyBefore = before;
+  notices.expire();
   // Initial sync does not load the old offline snapshot into S.msgs.
   let updateCache = !S.revision && before > Date.now() - 7 * 86400000;
   for (const [name, list] of S.msgs) {
@@ -1273,7 +1300,6 @@ function applyRetention(before) {
     const kept = list.filter(m => {
       if (m.ts >= before) return true;
       removed.add(m.id);
-      notices.recall(name, m.id);
       return false;
     });
     if (!removed.size) continue;
@@ -1447,6 +1473,7 @@ function appendMessage(m, scroll) {
 const transfers = fileTransfers({ token:() => S.token, expired:() => logout(true), toast, documents });
 const maxFileSize = () => attachmentLimit(S.config);
 const urls = new Map();
+const attachmentDownloads = new Map();
 let viewingImage;
 function setImageZoom(actual) {
   const view = $('image-view');
@@ -1465,6 +1492,9 @@ function closeImage() {
 function releaseMedia(root, id) {
   if (id === undefined || id === viewingImage) closeImage();
   transfers.clear(id);
+  if (id === undefined) {
+    for (const controller of attachmentDownloads.values()) controller.abort();
+  } else attachmentDownloads.get(id)?.abort();
   for (const player of root.querySelectorAll('audio')) {
     player.pause(); player.removeAttribute('src'); player.load();
   }
@@ -1479,9 +1509,12 @@ function clearUrls() {
   urls.clear();
 }
 function pauseVoices(except) {
-  for (const player of $('messages').querySelectorAll('audio')) {
+  for (const player of document.querySelectorAll('#messages audio, #voice-preview')) {
     if (player !== except && !player.paused) player.pause();
   }
+}
+function onVoicePlay({ currentTarget:player }) {
+  if (!player.paused && player.isConnected) pauseVoices(player);
 }
 function playbackSpeeds(player) {
   const speeds = document.createElement('div');
@@ -1514,18 +1547,32 @@ function playbackSpeeds(player) {
 function addAttachment(b, m) {
   const a = m.attachment;
   if (a.v === 2) return transfers.add(b, m);
-  const preview = /^image\/(png|jpeg|gif|webp)$/.test(a.type);
-  const audio = /^audio\/(webm|mp4|ogg|mpeg|wav)$/.test(a.type);
-  const btn = button((preview ? '查看图片 · ' : audio ? '解密收听 · ' : '下载 · ') + a.name, async () => {
+  const kind = attachmentKind(a.type);
+  const preview = kind === 'image', audio = kind === 'voice';
+  const label = (preview ? '查看图片 · ' : audio ? '解密收听 · ' : '下载 · ') + a.name;
+  const btn = button(label, async () => {
+    const pending = attachmentDownloads.get(m.id);
+    if (pending) return pending.abort();
     const token = S.token;
-    btn.disabled = true;
+    const controller = new AbortController();
+    const { signal } = controller;
+    attachmentDownloads.set(m.id, controller);
+    btn.textContent = '取消下载 · ' + a.name;
+    // Restore synchronously so a retry needn't wait for decryption to settle.
+    function reset() {
+      attachmentDownloads.delete(m.id);
+      btn.textContent = label;
+    }
+    signal.addEventListener('abort', reset, { once:true });
     try {
       const r = await fetch('/api/files?message=' + m.id, {
-        headers: { Authorization: 'Bearer ' + token }, cache:'no-store',
+        headers: { Authorization: 'Bearer ' + token }, cache:'no-store', signal,
       });
       if (!r.ok) throw new Error();
-      const data = await Q.openBytes(a, await r.arrayBuffer(), fileContext(m.from,m.clientId));
-      if (!current(token) || !b.isConnected) return;
+      const bytes = await r.arrayBuffer();
+      if (signal.aborted) return;
+      const data = await Q.openBytes(a, bytes, fileContext(m.from,m.clientId));
+      if (signal.aborted || !current(token) || !b.isConnected) return;
       const blob = new Blob([data], { type: preview || audio ? a.type : 'application/octet-stream' });
       const url = URL.createObjectURL(blob);
       urls.set(m.id, url);
@@ -1552,10 +1599,7 @@ function addAttachment(b, m) {
         player.controls = true;
         player.src = url;
         player.onerror = () => { if (player.isConnected) toast('当前浏览器无法播放，请保存后收听'); };
-        player.onplay = () => {
-          if (player.paused || !player.isConnected) return;
-          pauseVoices(player);
-        };
+        player.onplay = onVoicePlay;
         btn.before(player, playbackSpeeds(player));
       }
       const save = () => {
@@ -1563,10 +1607,14 @@ function addAttachment(b, m) {
         const link = document.createElement('a');
         link.download = a.name; link.href = url; link.click();
       };
+      attachmentDownloads.delete(m.id);
       btn.onclick = save; btn.textContent = '保存 · ' + a.name;
       if (!preview && !audio) save();
-    } catch { if (current(token)) toast('附件不可用或未通过解密校验'); }
-    finally { btn.disabled = false; }
+    } catch {
+      if (signal.aborted) return;
+      reset();
+      if (current(token) && b.isConnected) toast('附件不可用或未通过解密校验');
+    }
   });
   b.append(btn);
 }
@@ -1624,6 +1672,9 @@ function renderDraft() {
   if ($('send-text').value !== (d.text || '')) $('send-text').value = d.text || '';
   autoGrow();
   $('draft').classList.toggle('hidden', !d.quote && !d.file);
+  const combined = !!(d.quote && d.file);
+  $('remove-quote').hidden = $('remove-file').hidden = !combined;
+  $('clear-draft').textContent = combined ? '全部取消' : '取消';
   const largeSize = d.file?.size > regularLimit ? fileSize(d.file.size) : '';
   $('draft-size').textContent = d.file && !largeSize ? fileSize(d.file.size) : '';
   $('draft-summary').textContent = [d.quote, largeSize, d.file?.name].filter(Boolean).join(' · ');
@@ -1642,7 +1693,10 @@ function startUploads() {
         if (job.paused === 'restored') {
           abandon(job);
           toast('本机续传任务已过期，请重新选择附件');
-        } else if (S.active === job.name) renderQueue();
+        } else {
+          if (S.active === job.name) renderQueue();
+          if (job.paused && $('resume-dialog').open) drawResumePicker(pausedThreads());
+        }
       }
     },
   });
@@ -1658,6 +1712,7 @@ function resetUploadStore() {
     }
   }
   renderQueue();
+  if ($('resume-dialog').open) drawResumePicker(pausedThreads());
 }
 
 async function toggleUploads() {
@@ -1845,10 +1900,7 @@ function renderQueue() {
         '待确认续传 · ' + fileSize(job.file.size));
       const until = job.saved && uploadStore.expiresAt(job.id);
       if (until) {
-        const expiry = document.createElement('time'), date = new Date(until);
-        expiry.dateTime = date.toISOString();
-        const clock = date.toTimeString().slice(0, 8);
-        expiry.textContent = '本机副本 ' + clock + ' 到期';
+        const expiry = copyExpiry(until);
         info.title += ' · ' + expiry.textContent;
         info.append(expiry);
       }
@@ -2105,15 +2157,17 @@ async function inviteMember(name) {
 function updateMemberList() {
   const query = $('member-search').value.trim();
   const selectedOnly = $('selected-only').getAttribute('aria-pressed') === 'true';
+  const leadersOnly = $('leaders-only').getAttribute('aria-pressed') === 'true';
   const mutedOnly = $('muted-only').getAttribute('aria-pressed') === 'true';
-  const { visible, checked, added, removed } = memberControls.filter(query, selectedOnly, mutedOnly);
+  const { visible, checked, added, removed } = memberControls.filter(query, selectedOnly, mutedOnly, leadersOnly);
   const summary = [$('selected-only').hidden ? `共 ${checked} 人` : `已选 ${checked}/24 人`];
   if (added) summary.push(`待添加 ${added} 人`);
   if (removed) summary.push(`待移除 ${removed} 人`);
   $('member-count').textContent = summary.join(' · ');
-  const empty = mutedOnly ? (query || selectedOnly ? '没有符合条件的已禁言成员' : '暂无已禁言成员') :
+  const empty = leadersOnly ? '没有符合条件的群主或管理员' :
+    mutedOnly ? (query || selectedOnly ? '没有符合条件的已禁言成员' : '暂无已禁言成员') :
     selectedOnly ? '已选成员中没有匹配的账号' : '未找到匹配的账号';
-  $('member-results').textContent = !query && !mutedOnly ? '' : visible ? `找到 ${visible} 个账号` : empty;
+  $('member-results').textContent = !query && !mutedOnly && !leadersOnly ? '' : visible ? `找到 ${visible} 个账号` : empty;
 }
 function groupDialog(g) {
   editing = g;
@@ -2128,6 +2182,8 @@ function groupDialog(g) {
   $('group-save').hidden = !editable;
   $('group-leave').hidden = editable || !S.config.groupLeave;
   const enabled = !!S.config.groupModeration;
+  $('leaders-only').hidden = !enabled || !!g?.invalid;
+  $('leaders-only').setAttribute('aria-pressed', 'false');
   $('muted-only').hidden = !enabled || !g || g.invalid || !(editable || g.admins?.includes(S.me));
   $('muted-only').setAttribute('aria-pressed', 'false');
   $('group-policy').textContent = enabled && editable ?
@@ -2164,6 +2220,22 @@ async function leaveGroup() {
     }
   } finally { $('group-leave').disabled = false; }
 }
+function confirmGroupChanges(group, members, admins) {
+  const removed = group ? group.members.filter(account => !members.includes(account)) : [];
+  const previous = group?.invalid ? [] : group?.admins || [];
+  const granted = admins?.filter(account => !previous.includes(account)) || [];
+  const revoked = admins ? previous.filter(account => !admins.includes(account)) : [];
+  if (!removed.length && !granted.length && !revoked.length) return true;
+
+  const changes = [];
+  if (removed.length) changes.push(`将移除 ${removed.length} 人：${removed.join('、')}`);
+  const added = group ? members.filter(account => !group.members.includes(account)) : [];
+  if (added.length) changes.push(`将添加 ${added.length} 人：${added.join('、')}`);
+  if (granted.length) changes.push(`将授予管理员权限：${granted.join('、')}`);
+  if (revoked.length) changes.push(`将撤销管理员权限：${revoked.join('、')}`);
+  if (removed.length) changes.push('移除后成员不能再从服务器读取群消息和附件，已保存的副本仍会保留。');
+  return confirm(changes.join('\n') + '\n确认保存？');
+}
 async function saveGroup(event) {
   event.preventDefault();
   if (editing && editing.from !== S.me) return;
@@ -2177,14 +2249,7 @@ async function saveGroup(event) {
   try {
     if (!name || members.length < 2 || members.length > 24) throw new Error('请输入群名并选择 2–24 位成员');
     const keys = checkedKeys(members);
-    const removed = editing?.members.filter(account => !members.includes(account));
-    if (removed?.length) {
-      const added = members.filter(account => !editing.members.includes(account));
-      const changes = [`将移除 ${removed.length} 人：${removed.join('、')}`];
-      if (added.length) changes.push(`将添加 ${added.length} 人：${added.join('、')}`);
-      changes.push('移除后成员不能再从服务器读取群消息和附件，已保存的副本仍会保留。确认保存？');
-      if (!confirm(changes.join('\n'))) return;
-    }
+    if (!confirmGroupChanges(editing, members, admins)) return;
     const sealed = await Q.sealGroup(meta,members,getBase,{ title:name, admins });
     check(token);
     await api('PUT','/api/groups',{ ...meta, ...sealed, keys, admins }, AbortSignal.timeout(15000));
@@ -2324,7 +2389,6 @@ async function init() {
   $('tab-register').addEventListener('click', () => setMode('register'));
   $('auth-form').addEventListener('submit', onAuthSubmit);
   $('show-pass').onclick = () => revealPassword($('f-password').type === 'password');
-  document.addEventListener('visibilitychange', () => { if (document.hidden) revealPassword(false); });
   $('import-backup').onclick = () => $('f-import').click();
   $('auth-submit').disabled = false;
   $('cancel-import').onclick = clearImport;
@@ -2403,16 +2467,19 @@ async function init() {
   window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); S.installPrompt = e; refreshBanners(); });
   window.addEventListener('appinstalled', () => { S.installPrompt = null; refreshBanners(); });
   // Focus and back/forward cache restores can occur without a visibility change.
-  window.addEventListener('focus', () => uploadStore?.expireDue());
+  function expireOnWake() {
+    inbox.expireDue();
+    uploadStore?.expireDue();
+  }
+  window.addEventListener('focus', expireOnWake);
   window.addEventListener('pageshow', event => {
-    if (event.persisted) uploadStore?.expireDue();
+    if (event.persisted) expireOnWake();
   });
   // 从后台切回：安卓会冻结后台页面导致长轮询挂死，立即重建
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) return pauseVoices();
+    if (document.hidden) return onBackground();
     if (!S.me) return;
-    inbox.expireDue();
-    uploadStore?.expireDue();
+    expireOnWake();
     if (uploadStore?.enabled()) S.checkSavedUploads = true;
     pollLoop();
     markRead();
@@ -2428,7 +2495,7 @@ async function init() {
     updateMemberList();
     $('members').scrollTop = 0;
   };
-  $('muted-only').onclick = $('selected-only').onclick = event => {
+  $('leaders-only').onclick = $('muted-only').onclick = $('selected-only').onclick = event => {
     const button = event.currentTarget;
     button.setAttribute('aria-pressed', String(button.getAttribute('aria-pressed') !== 'true'));
     updateMemberList();
@@ -2437,6 +2504,7 @@ async function init() {
   $('group-cancel').onclick = () => $('group-dialog').close();
   $('group-leave').onclick = leaveGroup;
   $('group-form').onsubmit = saveGroup;
+  $('voice-preview').onplay = onVoicePlay;
   cancelVoice = initVoice({ attach:file => updateDraft({ file }), toast });
   $('reaction-close').onclick = $('reaction-dialog').oncancel = closeReactions;
   $('attach').onclick = () => $('file').click();
@@ -2447,6 +2515,8 @@ async function init() {
   document.addEventListener('dragover', dragFile);
   document.addEventListener('drop', dragFile);
   $('send-text').onpaste = pasteImage;
+  $('remove-quote').onclick = () => updateDraft({ quote:'', quoteId:null });
+  $('remove-file').onclick = () => updateDraft({ file:null });
   $('clear-draft').onclick = () => updateDraft({ file:null, quote:'', quoteId:null });
   window.addEventListener('online', () => {
     if (!S.me) return;
@@ -2456,8 +2526,13 @@ async function init() {
   });
   $('image-zoom').onclick = () => setImageZoom(!$('image-view').classList.contains('actual'));
   $('image-close').onclick = $('image-dialog').oncancel = closeImage;
-  window.addEventListener('qclb-background', () => pauseVoices());
-  window.addEventListener('pagehide', () => { pauseVoices(); closeImage(); transfers.clear(); notices.clear(); });
+  function onBackground() {
+    revealPassword(false);
+    pauseVoices();
+    collapseReaders();
+  }
+  window.addEventListener('qclb-background', onBackground);
+  window.addEventListener('pagehide', () => { onBackground(); closeImage(); transfers.clear(); notices.clear(); });
   window.addEventListener('offline', () => {
     if (!S.me) return;
     deferRetries();

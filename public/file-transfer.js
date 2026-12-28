@@ -54,11 +54,15 @@ export function fileTransfers({ token, expired, toast, documents }) {
       const ctrl = new AbortController();
       const task = current = { id:m.id, busy:true, reset };
       const valid = () => current === task && token() === session && bubble.isConnected;
-      let url, timer, deadline, pauseUntil;
+      let url, timer, deadline, pauseUntil, wake;
       function releaseTimer() {
         clearTimeout(timer);
         deadline = null;
-        document.removeEventListener('visibilitychange', checkDeadline);
+        if (!wake) return;
+        document.removeEventListener('visibilitychange', wake);
+        window.removeEventListener('pageshow', wake);
+        window.removeEventListener('focus', wake);
+        wake = null;
       }
       // Background tabs can suspend timers. Recheck both on wake and before
       // acting on previously verified bytes, even if the timer has not fired.
@@ -67,10 +71,13 @@ export function fileTransfers({ token, expired, toast, documents }) {
         reset();
         return false;
       }
-      function hold(until = Date.now() + holdMs) {
+      function hold(until = Date.now() + holdMs, onWake = checkDeadline) {
         deadline = until;
         timer = setTimeout(reset, Math.max(0, until - Date.now()));
-        document.addEventListener('visibilitychange', checkDeadline);
+        wake = onWake;
+        document.addEventListener('visibilitychange', wake);
+        window.addEventListener('pageshow', wake);
+        window.addEventListener('focus', wake);
       }
       const toggle = document.createElement('button');
       toggle.type = 'button';
@@ -104,7 +111,6 @@ export function fileTransfers({ token, expired, toast, documents }) {
         pauseUntil ??= now + holdMs;
         if (now >= pauseUntil) return reset();
         toggle.textContent = '继续下载';
-        hold(pauseUntil);
         return new Promise(resolve => {
           // Keep the original expiry timer independent of display updates.
           let tick;
@@ -118,13 +124,12 @@ export function fileTransfers({ token, expired, toast, documents }) {
           }
           function finish() {
             clearTimeout(tick);
-            document.removeEventListener('visibilitychange', countdown);
             releaseTimer();
             ctrl.signal.removeEventListener('abort', finish);
             resolve();
           }
           ctrl.signal.addEventListener('abort', finish);
-          document.addEventListener('visibilitychange', countdown);
+          hold(pauseUntil, countdown);
           toggle.onclick = () => {
             if (!checkDeadline()) return;
             if (!valid()) return reset();
