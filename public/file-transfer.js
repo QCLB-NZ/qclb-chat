@@ -54,11 +54,15 @@ export function fileTransfers({ token, expired, toast, documents }) {
       const ctrl = new AbortController();
       const task = current = { id:m.id, busy:true, reset };
       const valid = () => current === task && token() === session && bubble.isConnected;
-      let url, timer, deadline, pauseUntil;
+      let url, timer, deadline, pauseUntil, wake;
       function releaseTimer() {
         clearTimeout(timer);
         deadline = null;
-        document.removeEventListener('visibilitychange', checkDeadline);
+        if (!wake) return;
+        document.removeEventListener('visibilitychange', wake);
+        window.removeEventListener('pageshow', wake);
+        window.removeEventListener('focus', wake);
+        wake = null;
       }
       // Background tabs can suspend timers. Recheck both on wake and before
       // acting on previously verified bytes, even if the timer has not fired.
@@ -67,10 +71,13 @@ export function fileTransfers({ token, expired, toast, documents }) {
         reset();
         return false;
       }
-      function hold(until = Date.now() + holdMs) {
+      function hold(until = Date.now() + holdMs, onWake = checkDeadline) {
         deadline = until;
         timer = setTimeout(reset, Math.max(0, until - Date.now()));
-        document.addEventListener('visibilitychange', checkDeadline);
+        wake = onWake;
+        document.addEventListener('visibilitychange', wake);
+        window.addEventListener('pageshow', wake);
+        window.addEventListener('focus', wake);
       }
       const toggle = document.createElement('button');
       toggle.type = 'button';
@@ -103,17 +110,26 @@ export function fileTransfers({ token, expired, toast, documents }) {
         const now = Date.now();
         pauseUntil ??= now + holdMs;
         if (now >= pauseUntil) return reset();
-        const seconds = Math.ceil((pauseUntil - now) / 1000);
-        describe((manual ? '已暂停' : '网络中断') + '，本页进度最多再保留 ' + seconds + ' 秒');
         toggle.textContent = '继续下载';
-        hold(pauseUntil);
         return new Promise(resolve => {
+          // Keep the original expiry timer independent of display updates.
+          let tick;
+          function countdown() {
+            clearTimeout(tick);
+            const remaining = pauseUntil - Date.now();
+            if (remaining <= 0) return reset();
+            const seconds = Math.ceil(remaining / 1000);
+            describe((manual ? '已暂停' : '网络中断') + '，本页进度最多再保留 ' + seconds + ' 秒');
+            if (!document.hidden) tick = setTimeout(countdown, remaining - (seconds - 1) * 1000);
+          }
           function finish() {
+            clearTimeout(tick);
             releaseTimer();
             ctrl.signal.removeEventListener('abort', finish);
             resolve();
           }
           ctrl.signal.addEventListener('abort', finish);
+          hold(pauseUntil, countdown);
           toggle.onclick = () => {
             if (!checkDeadline()) return;
             if (!valid()) return reset();
@@ -121,6 +137,7 @@ export function fileTransfers({ token, expired, toast, documents }) {
             progress(meter.value, a.size);
             finish();
           };
+          countdown();
         });
       }
       progress(0, a.size);

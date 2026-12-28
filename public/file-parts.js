@@ -226,7 +226,7 @@ export async function downloadParts({ attachment:a, from, clientId, request, sig
           if (data.length !== length) throw new Error('解密长度不匹配');
           blobs.push(new Blob([data]));
         } finally { data.fill(0); }
-        progress(i * segment + length, a.size);
+        await progress(i * segment + length, a.size);
         transport.signal.throwIfAborted();
       }
     } catch (error) {
