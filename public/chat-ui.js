@@ -1,6 +1,12 @@
 // Presentation helpers. This module has no account state, transport or persistence.
 const svgNS = 'http://www.w3.org/2000/svg';
 
+export function attachmentKind(type) {
+  if (/^image\/(png|jpeg|gif|webp)$/.test(type)) return 'image';
+  if (/^audio\/(webm|mp4|ogg|mpeg|wav)$/.test(type)) return 'voice';
+  return 'file';
+}
+
 export function portrait(element, name, label, group = false) {
   element.dataset.initial = Array.from(label.trim())[0]?.toUpperCase() || '?';
   let color = 0;
