@@ -94,3 +94,79 @@ test('Android streams large verified documents on request and cancels only the m
   assert.equal(await bridge.save(file, 'cancelled', () => true, { signal:first.signal }), false);
   assert.deepEqual(ranges, [0, 49152]);
 });
+
+test('Android ignores late system replies when WebView timers were suspended', async t => {
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  const { bridge, messages, link, ack } = client();
+  link(null);
+  const save = () => bridge.save(new Blob(['test']), 'a.txt', () => true);
+  const first = save();
+  now += 300000;
+  await ack('next');
+  await ack('saved');
+  await assert.rejects(first, /文件未保存/);
+  assert.deepEqual(messages.map(m => m.op), ['open', 'cancel']);
+
+  const second = save();
+  now += 299999;
+  await ack('next', 0, 2);
+  now += 300000;
+  await ack('saved', 0, 2);
+  await assert.rejects(second, /文件未保存/);
+  assert.deepEqual(messages.slice(2).map(m => m.op), ['open', 'chunk', 'cancel']);
+});
+
+function delayedRead(bridge, ack) {
+  let release;
+  const read = new Promise(resolve => { release = resolve; });
+  const file = { size:1, slice:() => ({ arrayBuffer:() => read }) };
+  const task = bridge.save(file, 'old.bin', () => true);
+  const sending = ack('next');
+  return { task, async complete() {
+    const bytes = Uint8Array.of(42);
+    release(bytes.buffer);
+    await sending;
+    assert.equal(bytes[0], 0);
+  } };
+}
+
+test('Android discards a read that completes after the deadline', async t => {
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  const { bridge, messages, link, ack } = client();
+  link(null);
+  const read = delayedRead(bridge, ack);
+  now += 300000;
+  await read.complete();
+  await ack('saved');
+  await assert.rejects(read.task, /文件未保存/);
+  assert.deepEqual(messages.map(m => m.op), ['open', 'cancel']);
+});
+
+test('Android does not send a cancelled read or disturb the next save', async () => {
+  const { bridge, messages, link, ack } = client();
+  link(null);
+  const read = delayedRead(bridge, ack);
+  bridge.cancel();
+  assert.equal(await read.task, false);
+  const replacement = bridge.save(new Blob(['new']), 'new.txt', () => true);
+  await read.complete();
+  await ack('saved');
+  await ack('next', 0, 2);
+  await ack('saved', 0, 2);
+  assert.equal(await replacement, true);
+  assert.deepEqual(messages.filter(m => m.op === 'chunk').map(m => m.id), [2]);
+});
+
+test('Android stops before reading if progress triggers cancellation', async () => {
+  const { bridge, messages, link, ack } = client();
+  link(null);
+  let reads = 0;
+  const file = { size:1, slice() { reads++; return new Blob(['x']); } };
+  const task = bridge.save(file, 'a.txt', () => true, { progress:() => bridge.cancel() });
+  await ack('next');
+  assert.equal(await task, false);
+  assert.equal(reads, 0);
+  assert.deepEqual(messages.map(m => m.op), ['open', 'cancel']);
+});

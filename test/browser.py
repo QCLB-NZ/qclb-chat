@@ -59,6 +59,90 @@ def drop_file(page, kind='single', target='#send-text'):
     }""", kind)
 
 
+def hold_download(page, button):
+    page.evaluate("""() => {
+        const original = window.fetch;
+        window.fetch = (url, options) => {
+            if (!String(url).startsWith('/api/files?message=')) return original(url, options);
+            window.fetch = original;
+            window.heldSignal = options.signal;
+            return new Promise((_, reject) => options.signal.addEventListener('abort',
+                () => reject(options.signal.reason)));
+        };
+    }""")
+    button.click()
+    assert page.evaluate('!heldSignal.aborted')
+
+
+def capture_download_timer(page):
+    # Drive just the download deadline, without advancing polls or retention.
+    page.evaluate("""() => {
+        delete window.expireDownload;
+        const original = window.setTimeout;
+        window.setTimeout = (fn, ms, ...args) => {
+            if (ms === 120000) {
+                window.setTimeout = original;
+                window.expireDownload = fn;
+            }
+            return original(fn, ms, ...args);
+        };
+    }""")
+
+
+def test_download_timeout(page):
+    start = page.get_by_text('下载 · secret-doc.txt', exact=True)
+    capture_download_timer(page)
+    hold_download(page, start)
+    assert page.evaluate("typeof expireDownload === 'function'")
+    page.evaluate('expireDownload()')
+    assert page.evaluate('heldSignal.aborted')
+    expect(start).to_be_visible()
+    expect(page.locator('#toast')).to_have_text('附件下载超时，请重试')
+
+
+def test_cancel_download(page, timeout=False):
+    # Deliver the old body after retrying. It must not overwrite the retry or save.
+    page.evaluate("""() => {
+        const original = window.fetch;
+        window.fetch = async (url, options) => {
+            if (!String(url).startsWith('/api/files?message=')) return original(url, options);
+            window.fetch = original;
+            window.firstSignal = options.signal;
+            let ready;
+            window.bodyReady = new Promise(resolve => { ready = resolve; });
+            const body = await (await original(url, options)).arrayBuffer();
+            return {ok:true, arrayBuffer:() => new Promise(resolve => {
+                window.finishBody = () => resolve(body);
+                ready();
+            })};
+        };
+    }""")
+    start = page.get_by_text('下载 · secret-doc.txt', exact=True)
+    cancel = page.get_by_text('取消下载 · secret-doc.txt', exact=True)
+    if timeout:
+        capture_download_timer(page)
+    start.click()
+    page.evaluate('window.bodyReady')
+    if timeout:
+        page.evaluate('expireDownload()')
+        expect(page.locator('#toast')).to_have_text('附件下载超时，请重试')
+    else:
+        cancel.click()
+    assert page.evaluate('firstSignal.aborted')
+    hold_download(page, start)
+    page.evaluate('finishBody()')
+    expect(cancel).to_be_visible()
+    contact(page, 'bob')
+    assert page.evaluate('heldSignal.aborted')
+    expect(page.locator('#toast')).not_to_contain_text('附件不可用')
+    contact(page, 'Secret team')
+    if timeout:
+        return
+    with page.expect_download() as download:
+        start.click()
+    assert download.value.path().read_bytes() == b'file content test'*16000
+
+
 def test_attachment_draft(page):
     uploads = []
 
@@ -205,6 +289,31 @@ def test_invite_fallback(browser, url):
     page.close()
 
 
+def check_password_background(page):
+    field = page.locator('#f-password')
+    toggle = page.locator('#show-pass')
+    field.fill(password)
+    for event in ('qclb-background', 'pagehide'):
+        toggle.click()
+        expect(field).to_have_attribute('type', 'text')
+        # Neither Android nor a cached page transition needs to fire visibilitychange first.
+        assert page.evaluate('''event => {
+            window.dispatchEvent(event === 'pagehide'
+                ? new PageTransitionEvent(event, { persisted:true }) : new Event(event));
+            return !document.hidden && document.querySelector('#f-password').type === 'password';
+        }''', event)
+        expect(toggle).to_have_attribute('aria-pressed', 'false')
+        expect(toggle).to_have_attribute('aria-label', '显示口令')
+        expect(toggle).to_have_attribute('title', '显示口令')
+        page.evaluate('''() => {
+            window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted:true }));
+            document.dispatchEvent(new Event('visibilitychange'));
+        }''')
+        expect(field).to_have_attribute('type', 'password')
+        expect(field).to_have_value(password)
+    field.fill('')
+
+
 def run(browser, url, data):
     errors = []
 
@@ -212,6 +321,7 @@ def run(browser, url, data):
     entry = browser.new_page(viewport={'width':320, 'height':568})
     entry.goto(url)
     expect(entry.locator('#auth-submit')).to_be_enabled()
+    check_password_background(entry)
     entry.click('#show-pass')
     expect(entry.locator('#f-password')).to_have_attribute('type', 'text')
     entry.click('#tab-register')
@@ -220,6 +330,7 @@ def run(browser, url, data):
     expect(entry.locator('#f-password2')).to_be_enabled()
     expect(entry.locator('#f-invite')).to_be_hidden()
     assert entry.evaluate('document.body.scrollWidth <= innerWidth')
+    check_password_background(entry)
     entry.fill('#f-password2', 'short')
     entry.click('#tab-login')
     expect(entry.locator('#f-password2')).to_be_disabled()
@@ -413,6 +524,21 @@ def run(browser, url, data):
     expect(b.locator('#draft-size')).to_be_in_viewport(ratio=1)
     expect(b.locator('#clear-draft')).to_be_in_viewport(ratio=1)
     assert b.locator('#draft').evaluate('e => e.scrollWidth <= e.clientWidth')
+    for selector in ('#remove-quote', '#remove-file'):
+        expect(b.locator(selector)).to_be_in_viewport(ratio=1)
+    b.click('#remove-quote')
+    expect(b.locator('#draft-summary')).to_have_text(filename)
+    expect(b.locator('#draft-size')).to_have_text('1.5 KiB')
+    expect(b.locator('#send-text')).to_have_value('caption')
+    expect(b.locator('#remove-file')).to_be_hidden()
+    b.locator('.meta').last.get_by_text('回复').click()
+    b.click('#remove-file')
+    expect(b.locator('#draft-summary')).to_contain_text('temporary message')
+    expect(b.locator('#draft-summary')).not_to_contain_text(filename)
+    expect(b.locator('#draft-size')).to_be_hidden()
+    expect(b.locator('#send-text')).to_have_value('caption')
+    expect(b.locator('#remove-quote')).to_be_hidden()
+    expect(b.locator('#clear-draft')).to_have_text('取消')
     b.set_input_files('#file', {'name':'tiny.txt', 'mimeType':'text/plain', 'buffer':b'abc'})
     expect(b.locator('#draft-size')).to_have_text('3 字节')
     b.click('#clear-draft')
@@ -531,6 +657,7 @@ def run(browser, url, data):
     b.click('[data-filter=groups]')
     expect(b.locator('#contacts-empty')).to_have_text('还没有群聊')
     a.click('#create-group')
+    expect(a.locator('#muted-only')).to_be_hidden()
     a.fill('#group-title','Secret team')
     expect(a.locator('#member-count')).to_have_text('已选 1/24 人')
     a.click('#selected-only')
@@ -632,7 +759,39 @@ def run(browser, url, data):
     expect(first_receipt).to_have_attribute('aria-expanded', 'false')
     expect(a.locator('.readers')).to_have_count(0)
     group_row = a.locator('#messages [data-message]').filter(has_text='new group message').first
-    group_row.locator('[data-sent] button').click()
+    last_receipt = group_row.locator('[data-sent] button')
+    messages = a.locator('#messages')
+    messages.evaluate("list => list.style.maxHeight = '95px'")
+    for action in ('hidden', 'android', 'search'):
+        first_receipt.click()
+        last_receipt.click()
+        expect(a.locator('.readers')).to_have_text(['bob', 'bob、carol'])
+        messages.evaluate('list => list.scrollTop = 12')
+        if action == 'hidden':
+            a.evaluate("""() => {
+                Object.defineProperty(document, 'hidden', { configurable:true, value:true });
+                document.dispatchEvent(new Event('visibilitychange'));
+            }""")
+        elif action == 'android':
+            a.evaluate("window.dispatchEvent(new Event('qclb-background'))")
+        else:
+            a.click('#find')
+            expect(a.locator('#query')).to_be_visible()
+        expect(a.locator('.readers')).to_have_count(0)
+        if action == 'search':
+            a.click('#search-close')
+        else:
+            a.evaluate("""() => {
+                delete document.hidden;
+                document.dispatchEvent(new Event('visibilitychange'));
+            }""")
+        expect(messages).to_have_js_property('scrollTop', 12)
+        expect(a.locator('.readers')).to_have_count(0)
+        for control, count in ((first_receipt, 1), (last_receipt, 2)):
+            expect(control).to_have_attribute('aria-expanded', 'false')
+            expect(control).to_have_text(f'{count} 人已读')
+    messages.evaluate("list => list.style.removeProperty('max-height')")
+    last_receipt.click()
     expect(group_row.locator('.readers')).to_have_text('bob、carol')
     assert b.evaluate('document.body.scrollWidth <= innerWidth')
     c.locator('.meta').last.get_by_text('回复').click()
@@ -667,6 +826,9 @@ def run(browser, url, data):
     b.route('**/api/files', lambda route: route.fulfill(status=503), times=1)
     b.set_input_files('#file', {'name':'secret-doc.txt','mimeType':'text/plain','buffer':b'file content test'*16000})
     b.click('#send-btn')
+    test_download_timeout(a)
+    test_cancel_download(a, timeout=True)
+    test_cancel_download(a)
     with c.expect_download() as download:
         c.get_by_text('下载 · secret-doc.txt').click()
     assert download.value.path().read_bytes() == b'file content test'*16000
@@ -674,6 +836,8 @@ def run(browser, url, data):
     c.set_viewport_size({'width':320, 'height':568})
     c.click('#find')
     sender = c.locator('#search-sender')
+    kind = c.locator('#search-kind')
+    expect(kind).to_be_hidden()
     expect(sender).to_be_visible()
     sender.select_option('carol')
     expect(c.locator('#search-hits button span')).to_have_text('reply to group')
@@ -681,9 +845,14 @@ def run(browser, url, data):
     expect(c.locator('#search-hits mark')).to_have_text('new group')
     c.click('#search-files')
     expect(c.locator('#search-count')).to_have_text('0')
+    kind.select_option('file')
     sender.select_option('alice')
+    expect(c.locator('#search-count')).to_have_text('0')
+    kind.select_option('image')
     expect(c.locator('#search-hits mark')).to_have_text('new group')
     sender.select_option('')
+    expect(c.locator('#search-hits mark')).to_have_text('new group')
+    kind.select_option('')
     c.fill('#query', '')
     expect(c.locator('#search-hits button span')).to_have_text(['secret-doc.txt', 'secret-photo.png'])
     expect(c.locator('#search-hits mark')).to_have_count(0)
@@ -692,11 +861,17 @@ def run(browser, url, data):
     expect(c.locator('#search-count')).to_have_text('2 / 2')
     c.fill('#query', 'new group')
     expect(c.locator('#search-hits mark')).to_have_text('new group')
+    kind.select_option('image')
     c.click('#search-files')
+    expect(kind).to_be_hidden()
+    expect(kind).to_have_value('')
     expect(c.locator('#search-hits mark')).to_have_count(2)  # includes quoted caption
     c.click('#search-files')
     c.fill('#query', 'reply to group')
     expect(c.locator('#search-hits')).to_have_text('没有匹配的附件')
+    kind.select_option('file')
+    c.fill('#query', '')
+    expect(c.locator('#search-hits button span')).to_have_text('secret-doc.txt')
     sender.select_option('bob')
     c.fill('#query', 'DOC.TXT')
     expect(c.locator('#search-hits mark')).to_have_text('doc.txt')
@@ -710,15 +885,27 @@ def run(browser, url, data):
     expect(sender).to_have_value('')
     expect(c.locator('#search-files')).to_have_attribute('aria-pressed', 'false')
     c.click('#search-files')
+    expect(kind).to_have_value('')
     downloads.clear()
     c.on('request', track_photo)
+    kind.select_option('image')
+    expect(c.locator('#search-hits button span')).to_have_text('secret-photo.png')
+    kind.select_option('voice')
+    expect(c.locator('#search-count')).to_have_text('0')
     test_voice(a, b, url)
+    expect(c.locator('#search-hits button')).to_have_count(2)
+    kind.select_option('')
     expect(c.locator('#search-hits button')).to_have_count(4)  # photo, document, two recordings
     expect(a.locator('[data-sent]').last).to_have_text('1 人已读')
+    voice = a.locator('#messages li').filter(has_text='voice caption')
+    c.click('#search-close')
+    hold_download(c, c.get_by_text('解密收听 · 语音', exact=False))
+    c.click('#find')
+    c.click('#search-files')
     sender.select_option('alice')
+    kind.select_option('voice')
     c.fill('#query', 'VOICE CAPTION')
     expect(c.locator('#search-hits mark')).to_have_text('voice caption')
-    voice = a.locator('#messages li').filter(has_text='voice caption')
     voice.locator('[data-sent] button').click()
     expect(voice.locator('.readers')).to_be_visible()
     a.once('dialog', lambda dialog: dialog.accept())
@@ -730,6 +917,7 @@ def run(browser, url, data):
         expect(page.locator('.voice-speeds')).to_have_count(0)
     expect(c.locator('#search-count')).to_have_text('0')
     expect(sender).to_have_value('alice')
+    assert c.evaluate('heldSignal.aborted')
     expect(a.locator('.recalled .readers')).to_have_count(0)
     c.remove_listener('request', track_photo)
     assert not downloads
@@ -762,7 +950,8 @@ def run(browser, url, data):
 
     a.once('dialog', review_changes)
     a.click('#group-save')
-    assert prompts[0][:-1] == ['将移除 1 人：bob']
+    assert prompts[0][:-2] == ['将移除 1 人：bob', '将授予管理员权限：carol', '将撤销管理员权限：bob']
+    assert '不能再从服务器读取' in prompts[0][-2]
     expect(a.locator('#group-dialog')).to_be_visible()
     expect(a.locator('#group-save')).to_be_enabled()
     expect(a.locator('#member-search')).to_have_value('alice')
@@ -788,7 +977,7 @@ def run(browser, url, data):
     a.fill('#member-search', 'alice')
     a.once('dialog', review_changes)
     a.click('#group-save')
-    assert prompts[1][:-1] == ['将移除 1 人：carol', '将添加 1 人：bob']
+    assert prompts[1][:-2] == ['将移除 1 人：carol', '将添加 1 人：bob']
     a.fill('#member-search', '')
     a.check('#members input[value=carol]')
     a.fill('#member-search', 'alice')
@@ -859,6 +1048,32 @@ def run(browser, url, data):
     expect(a.locator('#draft')).to_be_hidden()
     a.fill('#send-text', '')
     assert a.evaluate("JSON.parse(localStorage['qclb.drafts.v1.alice']).rows.length") == 0
+    # Another tab can disable and re-enable saving while this dialog stays open.
+    a.fill('#send-text', 'keep this text in memory')
+    expect(a.locator('#draft-state')).to_contain_text('已加密保存')
+    a.click('#account-open')
+    a.click('#storage-open')
+    other = a.context.new_page()
+    other.goto(url)
+    other.evaluate("""() => {
+        localStorage.setItem('qclb.drafts.v1.carol', '{"epoch":"test","rows":[]}');
+        localStorage.removeItem('qclb.drafts.v1.carol');
+    }""")
+    expect(a.locator('#draft-state')).to_contain_text('已加密保存')
+    other.evaluate("localStorage.removeItem('qclb.drafts.v1.alice')")
+    expect(a.locator('#draft-toggle')).to_have_text('开启草稿')
+    expect(a.locator('#draft-state')).to_be_empty()
+    expect(a.locator('#send-text')).to_have_value('keep this text in memory')
+    other.evaluate("""localStorage.setItem('qclb.drafts.v1.alice', '{"epoch":"new","rows":[]}')""")
+    expect(a.locator('#draft-toggle')).to_have_text('清除并停用草稿')
+    other.close()
+    a.click('#storage-close')
+    contact(a, 'Secret team')
+    contact(a, 'carol')
+    expect(a.locator('#send-text')).to_have_value('keep this text in memory')
+    expect(a.locator('#draft-state')).to_be_empty()
+    assert a.evaluate("JSON.parse(localStorage['qclb.drafts.v1.alice']).rows.length") == 0
+    a.fill('#send-text', '')
     a.click('#account-open')
     a.click('#storage-open')
     a.once('dialog', lambda dialog: dialog.accept())
@@ -884,7 +1099,43 @@ def run(browser, url, data):
     scan(a, a)
     expect(a.locator('#verify-status')).to_contain_text('核验不通过')
     expect(a.locator('#verify-accept')).to_be_hidden()
+    for reopen in (False, True):
+        # Hold the real peer image and await the entire first scan after releasing it.
+        a.locator('#verify-file').evaluate('''input => {
+            const decode = window.createImageBitmap;
+            const scan = input.onchange;
+            input.onchange = event => {
+                input.onchange = scan;
+                window.firstScan = scan.call(input, event);
+            };
+            window.createImageBitmap = async file => {
+                window.createImageBitmap = decode;
+                const bitmap = await decode.call(window, file);
+                await new Promise(resolve => { window.releaseScan = resolve; });
+                return bitmap;
+            };
+        }''')
+        scan(a, b)
+        a.wait_for_function('() => !!window.releaseScan')
+        expect(a.locator('#verify-status')).to_have_text('正在本机识别…')
+        expect(a.locator('#verify-accept')).to_be_hidden()
+        if reopen:
+            a.click('#verify-close')
+            a.click('#verify')
+        scan(a, a)
+        expect(a.locator('#verify-status')).to_contain_text('核验不通过')
+        a.evaluate('''async () => {
+            window.releaseScan();
+            await window.firstScan;
+            delete window.releaseScan;
+            delete window.firstScan;
+        }''')
+        expect(a.locator('#verify-status')).to_contain_text('核验不通过')
+        expect(a.locator('#verify-accept')).to_be_hidden()
+        expect(a.locator('#send-btn')).to_be_disabled()
     scan(a, b)
+    expect(a.locator('#verify-accept')).to_be_visible()
+    expect(a.locator('#send-btn')).to_be_disabled()
     a.click('#verify-accept')
     b.click('#verify-close')
     expect(a.locator('#send-btn')).to_be_enabled()
@@ -908,8 +1159,10 @@ def run(browser, url, data):
             break
         a.wait_for_timeout(100)
     assert raw and 'private text' not in raw and 'after rejoin' not in raw
+    hold_download(a, a.get_by_text('下载 · secret-doc.txt', exact=True))
     a.click('#account-open')
     a.click('#btn-logout')
+    assert a.evaluate('heldSignal.aborted')
     a.context.set_offline(True)
     a.reload(wait_until='domcontentloaded')
     a.fill('#f-username', 'alice')
@@ -961,6 +1214,22 @@ def run(browser, url, data):
     a.click('#link-create')
     expect(a.locator('#link-status')).to_contain_text('解锁失败')
     expect(a.locator('#link-code')).to_be_hidden()
+    a.fill('#link-password', password)
+    a.click('#link-create')
+    expect(a.locator('#link-code')).to_be_visible()
+    # Advance wall time within one JS task so no interval can mask a missed resume.
+    assert a.evaluate('''() => {
+        const now = Date.now;
+        try {
+            Date.now = () => now() + 3600000;
+            document.dispatchEvent(new Event('visibilitychange'));
+            const code = document.getElementById('link-code');
+            return code.hidden && code.width === 0 &&
+                document.getElementById('link-status').textContent.includes('已过期');
+        } finally {
+            Date.now = now;
+        }
+    }''')
     a.fill('#link-password', password)
     a.click('#link-create')
     expect(a.locator('#link-code')).to_be_visible()
@@ -1061,6 +1330,9 @@ def test_registration_retry(browser, url):
     page.keyboard.press('Enter')
     expect(page.locator('#connection')).to_contain_text('已连接')
     assert attempts == ['register', 'login', 'login']
+    # The legacy config above omits groupModeration.
+    page.click('#create-group')
+    expect(page.locator('#leaders-only')).to_be_hidden()
     page.close()
 
 

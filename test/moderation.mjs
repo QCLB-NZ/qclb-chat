@@ -73,4 +73,29 @@ export async function testModeration({ api, check, alice, bob, carol, keys, dir,
     (await mute(bob, 'carol', false, 3, 3)).status === 403);
   check('成员被移出后清除禁言，重新入群没有旧权限', (await edit(await update(4, [], ['alice','bob']))).status === 200 &&
     (await edit(await update(5, []))).status === 200 && !(await get(carol)).muted.length);
+
+  check('群主重新任命管理员后可禁言普通成员', (await edit(await update(6, ['bob']))).status === 200 &&
+    (await mute(bob, 'carol', true, 3, 6)).status === 200);
+  const before = await get(bob);
+  check('群主撤销管理员身份', (await edit(await update(7, []))).status === 200);
+  const demoted = await get(carol);
+  check('原管理员仍在群内，成员可核验角色变更', demoted.members.includes('bob') &&
+    demoted.version === 7 && !(await open(demoted)).admins.length);
+  for (const version of [before.version, demoted.version]) {
+    check(`原管理员无法用群版本 ${version} 解除禁言`,
+      (await mute(bob, 'carol', false, before.moderationVersion, version)).status === 403);
+  }
+  const unchanged = await get(carol);
+  check('撤销角色和拒绝解禁均保留原禁言及版本', unchanged.version === demoted.version &&
+    unchanged.muted.join() === 'carol' && unchanged.moderationVersion === before.moderationVersion);
+  check('群主仍可解除原管理员设置的禁言',
+    (await mute(alice, 'carol', false, unchanged.moderationVersion, unchanged.version)).status === 200);
+  const released = await get(bob);
+  for (const version of [before.version, released.version]) {
+    check(`原管理员无法用群版本 ${version} 重新禁言`,
+      (await mute(bob, 'carol', true, released.moderationVersion, version)).status === 403);
+  }
+  const final = await get(carol);
+  check('只有群主解禁推进禁言版本', final.version === demoted.version &&
+    !final.muted.length && final.moderationVersion === before.moderationVersion + 1);
 }

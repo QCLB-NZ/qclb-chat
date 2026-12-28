@@ -43,6 +43,7 @@ export function groupMembers({ list, group, names, me, enabled, onMute, onInvite
       role.onclick = () => {
         role.setAttribute('aria-pressed', String(!selected()));
         refresh();
+        role.dispatchEvent(new Event('change', { bubbles:true }));
       };
       row.append(role);
     }
@@ -83,16 +84,18 @@ export function groupMembers({ list, group, names, me, enabled, onMute, onInvite
     controls.push({ name, row, box, selected, refresh });
   }
   return {
-    filter(value, selectedOnly) {
+    filter(value, selectedOnly, mutedOnly, leadersOnly) {
       const query = value.trim().toLowerCase();
       let visible = 0, checked = 0, added = 0, removed = 0;
-      for (const { name, row, box } of controls) {
+      for (const { name, row, box, selected } of controls) {
         if (box.checked) checked++;
         if (group && box.checked !== group.members.includes(name)) {
           if (box.checked) added++;
           else removed++;
         }
-        const matches = (!selectedOnly || box.checked) && name.toLowerCase().includes(query);
+        const matches = (!selectedOnly || box.checked) && (!mutedOnly || live.muted?.includes(name)) &&
+          (!leadersOnly || name === owner || (editor ? selected() : group.admins?.includes(name))) &&
+          name.toLowerCase().includes(query);
         row.classList.toggle('hidden', !matches);
         if (matches) visible++;
       }
