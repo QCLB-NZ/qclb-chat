@@ -2164,6 +2164,22 @@ async function leaveGroup() {
     }
   } finally { $('group-leave').disabled = false; }
 }
+function confirmGroupChanges(group, members, admins) {
+  const removed = group ? group.members.filter(account => !members.includes(account)) : [];
+  const previous = group?.invalid ? [] : group?.admins || [];
+  const granted = admins?.filter(account => !previous.includes(account)) || [];
+  const revoked = admins ? previous.filter(account => !admins.includes(account)) : [];
+  if (!removed.length && !granted.length && !revoked.length) return true;
+
+  const changes = [];
+  if (removed.length) changes.push(`将移除 ${removed.length} 人：${removed.join('、')}`);
+  const added = group ? members.filter(account => !group.members.includes(account)) : [];
+  if (added.length) changes.push(`将添加 ${added.length} 人：${added.join('、')}`);
+  if (granted.length) changes.push(`将授予管理员权限：${granted.join('、')}`);
+  if (revoked.length) changes.push(`将撤销管理员权限：${revoked.join('、')}`);
+  if (removed.length) changes.push('移除后成员不能再从服务器读取群消息和附件，已保存的副本仍会保留。');
+  return confirm(changes.join('\n') + '\n确认保存？');
+}
 async function saveGroup(event) {
   event.preventDefault();
   if (editing && editing.from !== S.me) return;
@@ -2177,14 +2193,7 @@ async function saveGroup(event) {
   try {
     if (!name || members.length < 2 || members.length > 24) throw new Error('请输入群名并选择 2–24 位成员');
     const keys = checkedKeys(members);
-    const removed = editing?.members.filter(account => !members.includes(account));
-    if (removed?.length) {
-      const added = members.filter(account => !editing.members.includes(account));
-      const changes = [`将移除 ${removed.length} 人：${removed.join('、')}`];
-      if (added.length) changes.push(`将添加 ${added.length} 人：${added.join('、')}`);
-      changes.push('移除后成员不能再从服务器读取群消息和附件，已保存的副本仍会保留。确认保存？');
-      if (!confirm(changes.join('\n'))) return;
-    }
+    if (!confirmGroupChanges(editing, members, admins)) return;
     const sealed = await Q.sealGroup(meta,members,getBase,{ title:name, admins });
     check(token);
     await api('PUT','/api/groups',{ ...meta, ...sealed, keys, admins }, AbortSignal.timeout(15000));

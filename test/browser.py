@@ -763,7 +763,8 @@ def run(browser, url, data):
 
     a.once('dialog', review_changes)
     a.click('#group-save')
-    assert prompts[0][:-1] == ['将移除 1 人：bob']
+    assert prompts[0][:-2] == ['将移除 1 人：bob', '将授予管理员权限：carol', '将撤销管理员权限：bob']
+    assert '不能再从服务器读取' in prompts[0][-2]
     expect(a.locator('#group-dialog')).to_be_visible()
     expect(a.locator('#group-save')).to_be_enabled()
     expect(a.locator('#member-search')).to_have_value('alice')
@@ -789,7 +790,7 @@ def run(browser, url, data):
     a.fill('#member-search', 'alice')
     a.once('dialog', review_changes)
     a.click('#group-save')
-    assert prompts[1][:-1] == ['将移除 1 人：carol', '将添加 1 人：bob']
+    assert prompts[1][:-2] == ['将移除 1 人：carol', '将添加 1 人：bob']
     a.fill('#member-search', '')
     a.check('#members input[value=carol]')
     a.fill('#member-search', 'alice')

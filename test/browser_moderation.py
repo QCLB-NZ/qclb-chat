@@ -11,6 +11,18 @@ def test_moderation(owner, admin, member, paste_image, drop_file):
     expect(owner.locator('[data-member=bob] .mute-action')).not_to_be_visible()
     owner.fill('#member-search', 'carol')
     expect(grant).not_to_be_visible()
+    prompts = []
+
+    def cancel_change(dialog):
+        prompts.append(dialog.message.splitlines())
+        dialog.dismiss()
+
+    owner.once('dialog', cancel_change)
+    owner.click('#group-save')
+    assert prompts == [['将授予管理员权限：bob', '确认保存？']]
+    expect(owner.locator('#member-search')).to_have_value('carol')
+    expect(grant).to_have_attribute('aria-pressed', 'true')
+    owner.once('dialog', lambda dialog: dialog.accept())
     owner.click('#group-save')
     expect(owner.locator('#group-dialog')).not_to_be_visible()
     # Wait for both other sessions to receive and verify the owner-authored role list.
@@ -76,6 +88,11 @@ def test_moderation(owner, admin, member, paste_image, drop_file):
     owner.click('#group-edit')
     expect(owner.locator('#muted-only')).to_have_attribute('aria-pressed', 'false')
     expect(owner.locator('#member-search')).to_have_value('')
+    grant.click()
+    owner.once('dialog', cancel_change)
+    owner.click('#group-save')
+    assert prompts[1] == ['将撤销管理员权限：bob', '确认保存？']
+    expect(grant).to_have_attribute('aria-pressed', 'false')
     owner.click('#group-cancel')
     expect(member.locator('#send-text')).to_be_enabled()
     expect(member.locator('#send-text')).to_have_value('preserved while muted')
