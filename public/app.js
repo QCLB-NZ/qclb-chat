@@ -1624,6 +1624,9 @@ function renderDraft() {
   if ($('send-text').value !== (d.text || '')) $('send-text').value = d.text || '';
   autoGrow();
   $('draft').classList.toggle('hidden', !d.quote && !d.file);
+  const combined = !!(d.quote && d.file);
+  $('remove-quote').hidden = $('remove-file').hidden = !combined;
+  $('clear-draft').textContent = combined ? '全部取消' : '取消';
   const largeSize = d.file?.size > regularLimit ? fileSize(d.file.size) : '';
   $('draft-size').textContent = d.file && !largeSize ? fileSize(d.file.size) : '';
   $('draft-summary').textContent = [d.quote, largeSize, d.file?.name].filter(Boolean).join(' · ');
@@ -2457,6 +2460,8 @@ async function init() {
   document.addEventListener('dragover', dragFile);
   document.addEventListener('drop', dragFile);
   $('send-text').onpaste = pasteImage;
+  $('remove-quote').onclick = () => updateDraft({ quote:'', quoteId:null });
+  $('remove-file').onclick = () => updateDraft({ file:null });
   $('clear-draft').onclick = () => updateDraft({ file:null, quote:'', quoteId:null });
   window.addEventListener('online', () => {
     if (!S.me) return;
