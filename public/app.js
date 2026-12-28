@@ -593,6 +593,7 @@ function refreshBanners() {
 
 const notices = browserNotices({
   registration:() => S.swReg,
+  historyBefore:() => S.historyBefore,
   visible:() => !document.hidden,
   open(name) {
     if (!S.me || !S.token || !(S.users.has(name) || S.groups.has(name))) return false;
@@ -600,11 +601,11 @@ const notices = browserNotices({
     return true;
   },
 });
-function notifyIncoming(from, id) {
+function notifyIncoming(from, item) {
   if (!('Notification' in window) || Notification.permission !== 'granted' ||
-      (S.reads[from]?.[S.me] || 0) >= id) return;
+      (S.reads[from]?.[S.me] || 0) >= item.id) return;
   const pref = S.preferences.get(from);
-  notices.show(from, id, notificationText(from, pref), pref?.private);
+  notices.show(from, item, notificationText(from, pref), pref?.private);
 }
 
 const saveKnown = () => localStorage.setItem(LS_KNOWN(S.me), JSON.stringify(S.known));
@@ -817,7 +818,7 @@ async function receive(m, initial, token, gen) {
   if (!current(token) || gen !== S.pollGen || S.seen.has(m.id)) return;
   remember(name, item);
   if (mine && m.clientId) clearPending(name, m.clientId);
-  if (!mine && !initial && !item.reaction && !item.bad) notifyIncoming(name, item.id);
+  if (!mine && !initial && !item.reaction && !item.bad) notifyIncoming(name, item);
 }
 
 const retryLimit = 3;
@@ -1291,6 +1292,7 @@ function hideSourcePreviews(name, removed) {
 function applyRetention(before) {
   if (!Number.isSafeInteger(before) || before <= S.historyBefore) return;
   S.historyBefore = before;
+  notices.expire();
   // Initial sync does not load the old offline snapshot into S.msgs.
   let updateCache = !S.revision && before > Date.now() - 7 * 86400000;
   for (const [name, list] of S.msgs) {
@@ -1298,7 +1300,6 @@ function applyRetention(before) {
     const kept = list.filter(m => {
       if (m.ts >= before) return true;
       removed.add(m.id);
-      notices.recall(name, m.id);
       return false;
     });
     if (!removed.size) continue;
