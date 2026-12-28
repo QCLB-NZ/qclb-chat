@@ -295,14 +295,15 @@ button.primary:hover { background:#1d50d2; }
 .pending button { flex:none; }
 .paused-upload { background:#eff6ff; color:#214672; }
 #resume-list { display:grid; gap:8px; grid-template-columns:minmax(0,1fr); }
-#resume-list button { display:flex; gap:12px; align-items:center; justify-content:space-between; min-height:48px; text-align:left; }
+#resume-list button { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:3px 12px; align-items:center; min-height:48px; text-align:left; }
 #resume-list bdi { overflow-wrap:anywhere; white-space:normal; }
-#resume-list small { color:var(--accent); flex:none; }
+#resume-list small { color:var(--accent); }
+#resume-list time { grid-column:1/-1; overflow-wrap:anywhere; }
 .pending .saved-file { display:grid; min-width:0; gap:3px; }
 .saved-file strong, .saved-file small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .saved-file strong { font-size:14px; font-weight:550; }
 .saved-file small { font-size:12px; }
-.saved-file time { color:#455f80; font-size:12px; font-variant-numeric:tabular-nums; white-space:normal; }
+#resume-list time, .saved-file time { color:#455f80; font-size:12px; font-variant-numeric:tabular-nums; white-space:normal; }
 .saved-file:not(.failed) small { color:#455f80; }
 .pending .saved-file progress { width:100%; height:6px; }
 .paused-upload button:first-of-type { background:#1f6feb; color:white; border-color:#1f6feb; }
@@ -376,8 +377,9 @@ dialog h2 { margin-top:0; font-size:19px; }
 #message-search button { width:34px; height:36px; border:0; padding:6px; color:#235fae; }
 #message-search #search-files { width:auto; flex:none; padding:0 9px; background:#eff4fa; border-radius:10px; }
 #message-search #search-files[aria-pressed=true] { background:var(--accent); color:white; }
-#search-sender { width:112px; min-width:0; height:36px; padding:0 6px; font:inherit; color:#235fae; background:#eff4fa; border:0; border-radius:10px; }
-@media (max-width:540px), (min-width:701px) and (max-width:880px) {
+#search-sender, #search-kind { width:112px; min-width:0; height:36px; padding:0 6px; font:inherit; color:#235fae; background:#eff4fa; border:0; border-radius:10px; }
+#search-kind { width:100px; }
+@media (max-width:650px), (min-width:701px) and (max-width:990px) {
   #message-search:not([hidden]) { flex-wrap:wrap; }
   #message-search input { flex-basis:calc(100% - 115px); }
   #search-count { margin-right:auto; }
