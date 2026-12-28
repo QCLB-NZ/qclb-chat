@@ -198,7 +198,9 @@ function clearStalePendingIdentities(user) {
     const stale = [];
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);
-      if (key && key.startsWith(prefix)) stale.push(key);
+      // Usernames may contain dots. Only the two base64url coordinates
+      // can follow this exact account's prefix.
+      if (key?.startsWith(prefix) && /^[\w-]+\.[\w-]+$/.test(key.slice(prefix.length))) stale.push(key);
     }
     for (const key of stale) localStorage.removeItem(key);
   } catch { /* best effort */ }

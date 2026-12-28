@@ -233,6 +233,33 @@ def test_recovery(browser, url, password):
     assert pending(retry) == 0 and retry.evaluate('window.matchesStaged()')
     retry.close()
 
+    # A dot is valid in an account name. Logging in as 'family' must not
+    # remove the only recovery copy from an interrupted 'family.mobile' signup.
+    shared = profile()
+    shared.route('**/api/register', lose_success_reply, times=1)
+    shared.click('#tab-register')
+    shared.fill('#f-username', 'family.mobile')
+    shared.fill('#f-password', password)
+    shared.fill('#f-password2', password)
+    shared.click('#auth-submit')
+    expect(shared.locator('#auth-msg')).to_contain_text('未确认')
+    assert pending(shared) == 1
+    shared.reload()
+    shared.click('#tab-register')
+    shared.fill('#f-username', 'family')
+    shared.fill('#f-password', password)
+    shared.fill('#f-password2', password)
+    shared.click('#auth-submit')
+    expect(shared.locator('#connection')).to_contain_text('已连接')
+    assert pending(shared) == 1
+    shared.reload()
+    shared.fill('#f-username', 'family.mobile')
+    shared.fill('#f-password', password)
+    shared.click('#auth-submit')
+    expect(shared.locator('#connection')).to_contain_text('已连接')
+    assert pending(shared) == 0
+    shared.close()
+
     assert not errors, errors
     new.close()
     original.close()
