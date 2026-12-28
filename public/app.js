@@ -1035,11 +1035,23 @@ function openPaused(name) {
   row?.scrollIntoView({ block:'nearest' });
   row?.querySelector('button')?.focus({ preventScroll:true });
 }
+function copyExpiry(until, earliest = false) {
+  const expiry = document.createElement('time'), date = new Date(until);
+  expiry.dateTime = date.toISOString();
+  expiry.textContent = (earliest ? '本机副本最早 ' : '本机副本 ') + date.toTimeString().slice(0, 8) + ' 到期';
+  return expiry;
+}
 function pausedThreads() {
   const threads = [];
   for (const [name, jobs] of S.queue) {
-    const count = jobs.filter(job => job.paused).length;
-    if (count) threads.push({ name, count });
+    let count = 0, earliest = null;
+    for (const job of jobs) {
+      if (!job.paused) continue;
+      count++;
+      const until = job.saved && uploadStore?.expiresAt(job.id);
+      if (until && (!earliest || until < earliest)) earliest = until;
+    }
+    if (count) threads.push({ name, count, earliest });
   }
   return threads;
 }
@@ -1047,7 +1059,7 @@ function drawResumePicker(threads) {
   const list = $('resume-list');
   // Keep keyboard focus and tap targets stable while other chats sync.
   const existing = new Map([...list.children].map(b => [b.dataset.threadKey, b]));
-  for (const { name, count } of threads) {
+  for (const { name, count, earliest } of threads) {
     let item = existing.get(name);
     if (!item) {
       item = button('', () => openPaused(name));
@@ -1057,13 +1069,16 @@ function drawResumePicker(threads) {
     }
     existing.delete(name);
     item.firstChild.textContent = title(name);
-    item.lastChild.textContent = (isGroup(name) ? '群聊' : '单聊') + ' · ' + count + ' 件';
+    item.querySelector('small').textContent = (isGroup(name) ? '群聊' : '单聊') + ' · ' + count + ' 件';
+    item.querySelector('time')?.remove();
+    if (earliest) item.append(copyExpiry(earliest, true));
   }
   for (const stale of existing.values()) stale.remove();
 }
 $('resume-close').onclick = closeResumePicker;
 $('resume-dialog').oncancel = closeResumePicker;
 $('resume-inbox').onclick = () => {
+  uploadStore?.expireDue();
   const threads = pausedThreads();
   if (threads.length === 1) return openPaused(threads[0].name);
   if (!threads.length) return;
@@ -1645,7 +1660,10 @@ function startUploads() {
         if (job.paused === 'restored') {
           abandon(job);
           toast('本机续传任务已过期，请重新选择附件');
-        } else if (S.active === job.name) renderQueue();
+        } else {
+          if (S.active === job.name) renderQueue();
+          if (job.paused && $('resume-dialog').open) drawResumePicker(pausedThreads());
+        }
       }
     },
   });
@@ -1661,6 +1679,7 @@ function resetUploadStore() {
     }
   }
   renderQueue();
+  if ($('resume-dialog').open) drawResumePicker(pausedThreads());
 }
 
 async function toggleUploads() {
@@ -1848,10 +1867,7 @@ function renderQueue() {
         '待确认续传 · ' + fileSize(job.file.size));
       const until = job.saved && uploadStore.expiresAt(job.id);
       if (until) {
-        const expiry = document.createElement('time'), date = new Date(until);
-        expiry.dateTime = date.toISOString();
-        const clock = date.toTimeString().slice(0, 8);
-        expiry.textContent = '本机副本 ' + clock + ' 到期';
+        const expiry = copyExpiry(until);
         info.title += ' · ' + expiry.textContent;
         info.append(expiry);
       }
