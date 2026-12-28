@@ -1,11 +1,18 @@
 // Search only local decrypted messages. Keep the original rows, downloaded files and draft intact.
+import { attachmentKind } from './chat-ui.js';
+
 const $ = id => document.getElementById(id);
 const pageSize = 40;
 const when = new Intl.DateTimeFormat('zh-CN', { month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit' });
 
-function match(message, pattern) {
+function match(message, pattern, filesOnly, kind) {
   if (message.recalled || message.bad) return;
-  for (const field of [message.text, message.attachment?.name, message.quote]) {
+  if (filesOnly && !message.attachment) return;
+  if (kind && attachmentKind(message.attachment.type) !== kind) return;
+  const name = message.attachment?.name;
+  if (!pattern) return { message, field:name || message.text || message.quote || '附件' };
+  const fields = filesOnly ? [name, message.text] : [message.text, name, message.quote];
+  for (const field of fields) {
     if (!field) continue;
     const hit = pattern.exec(field);
     if (hit) return { message, field, at:hit.index, length:hit[0].length };
@@ -19,19 +26,26 @@ function preview({ message, field, at, length }) {
   const info = document.createElement('small');
   info.textContent = message.from + ' · ' + when.format(message.ts);
   const text = document.createElement('span');
+  item.append(info, text);
+  if (!length) {
+    text.textContent = field;
+    return item;
+  }
   const highlight = document.createElement('mark');
   highlight.textContent = field.slice(at, at + length);
   const end = at + length;
   text.append((at > 30 ? '…' : '') + field.slice(Math.max(0, at - 30), at), highlight,
     field.slice(end, end + 60) + (field.length > end + 60 ? '…' : ''));
-  item.append(info, text);
   return item;
 }
 
-export function initMessageSearch({ timeline, messages, active, read }) {
+export function initMessageSearch({ timeline, messages, active, group, read, collapseReaders }) {
   const bar = $('message-search'), query = $('query'), hits = $('search-hits');
   const list = $('messages'), toggle = $('find'), count = $('search-count');
   const prev = $('search-prev'), next = $('search-next');
+  const files = $('search-files'), sender = $('search-sender');
+  const kind = $('search-kind');
+  const filesOnly = () => files.getAttribute('aria-pressed') === 'true';
   let results = [], selection = 0, saved = null, located, timer;
   const open = () => !bar.hidden;
 
@@ -40,9 +54,17 @@ export function initMessageSearch({ timeline, messages, active, read }) {
     located?.classList.remove('located');
     located = null;
   }
+  function setFilesOnly(enabled) {
+    files.setAttribute('aria-pressed', String(enabled));
+    kind.hidden = !enabled;
+    kind.value = '';
+  }
   function reset() {
     clearTarget();
     query.value = '';
+    sender.replaceChildren();
+    sender.hidden = true;
+    setFilesOnly(false);
     saved = null;
     results = [];
     selection = 0;
@@ -56,6 +78,7 @@ export function initMessageSearch({ timeline, messages, active, read }) {
     const position = saved;
     reset();
     if (target) {
+      timeline.clearReply();
       const row = list.querySelector('[data-message="' + target.id + '"]');
       if (row) {
         const margin = Math.max(12, (list.clientHeight - row.offsetHeight) / 2);
@@ -74,30 +97,45 @@ export function initMessageSearch({ timeline, messages, active, read }) {
   }
 
   function draw() {
-    const searching = !!query.value.trim();
+    const searching = !!sender.value || filesOnly() || !!query.value.trim();
     list.classList.toggle('hidden', searching);
     hits.hidden = !searching;
     hits.replaceChildren();
     prev.disabled = next.disabled = results.length < 2;
     count.textContent = !searching ? '' : results.length ? (selection + 1) + ' / ' + results.length : '0';
     if (!searching) { timeline.restore(saved); return; }
-    if (!results.length) { hits.textContent = '没有匹配的消息'; return; }
+    if (!results.length) { hits.textContent = filesOnly() ? '没有匹配的附件' : '没有匹配的消息'; return; }
     const start = Math.floor(selection / pageSize) * pageSize;
     for (const result of results.slice(start, start + pageSize)) hits.append(preview(result));
     const chosen = hits.children[selection - start];
     chosen.setAttribute('aria-current', 'true');
     chosen.scrollIntoView({ block:'nearest' });
   }
+  function updateSenders(all) {
+    // Keep an active filter even if its last message disappears during search.
+    const selected = sender.value;
+    const names = new Set();
+    if (selected) names.add(selected);
+    for (const m of all) {
+      if (!m.recalled && !m.bad) names.add(m.from);
+    }
+    sender.replaceChildren(new Option('全部发送人', ''), ...Array.from(names).sort().map(name => new Option(name, name)));
+    sender.value = selected;
+  }
   function refresh(preserve = true) {
     if (!open()) return;
     const value = query.value.trim();
     const previous = preserve && results[selection]?.message.id;
     results = [];
-    if (value) {
-      const pattern = new RegExp(value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'iu');
-      const all = messages();
+    const attachments = filesOnly(), filter = attachments && kind.value;
+    const all = messages();
+    if (preserve && !sender.hidden) updateSenders(all);
+    const from = sender.value;
+    if (value || attachments || from) {
+      const pattern = value && new RegExp(value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'iu');
       for (let i = all.length - 1; i >= 0; i--) {
-        const result = match(all[i], pattern);
+        if (from && all[i].from !== from) continue;
+        const result = match(all[i], pattern, attachments, filter);
         if (result) results.push(result);
       }
     }
@@ -107,7 +145,9 @@ export function initMessageSearch({ timeline, messages, active, read }) {
   function show() {
     if (!open()) {
       clearTarget();
+      collapseReaders();
       saved = timeline.position();
+      sender.hidden = !group();
       bar.hidden = false;
       toggle.setAttribute('aria-expanded', 'true');
       for (const player of list.querySelectorAll('audio')) player.pause();
@@ -123,6 +163,11 @@ export function initMessageSearch({ timeline, messages, active, read }) {
   }
   toggle.onclick = () => open() ? close() : show();
   $('search-close').onclick = () => close();
+  files.onclick = () => {
+    setFilesOnly(!filesOnly());
+    refresh(false);
+  };
+  kind.onchange = sender.onchange = () => refresh(false);
   query.oninput = () => refresh(false);
   prev.onclick = () => step(-1);
   next.onclick = () => step(1);

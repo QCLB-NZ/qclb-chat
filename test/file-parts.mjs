@@ -2,8 +2,18 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { attachmentLimit, regularLimit, uploadParts, validParts, downloadParts, prepareFile, verifyPreparedFile, fileContext } from '../public/file-parts.js';
+import { fileSize } from '../public/file-transfer.js';
 import { uploadChunks } from '../public/upload.js';
 import { openBytes } from '../public/qcrypto.js';
+
+test('attachment sizes use binary units and keep one decimal for MiB', () => {
+  assert.equal(fileSize(0), '0 字节');
+  assert.equal(fileSize(1023), '1023 字节');
+  assert.equal(fileSize(1024), '1.0 KiB');
+  assert.equal(fileSize(1536), '1.5 KiB');
+  assert.equal(fileSize(1048576), '1.0 MiB');
+  assert.equal(fileSize(regularLimit + 105), '8.0 MiB');
+});
 
 const chunk = 524288;
 const size = regularLimit + 105;
@@ -277,4 +287,36 @@ test('manual pause interrupts a request and backoff without losing verified bloc
   assert.equal(pauses, 3);
   assert.deepEqual(seen, [0, 1, 1, ...data.slice(1).map((_, i) => i + 1)]);
   assert.ok(Buffer.from(await blob.arrayBuffer()).equals(bytes));
+});
+
+test('cancellation queued by the final progress callback prevents delivery', async () => {
+  const { options, data, controller } = setup();
+  const attachment = await uploadParts(options);
+  const reason = new DOMException('cancelled at EOF', 'AbortError');
+  await assert.rejects(downloadParts({ ...sender, attachment, signal:controller.signal,
+    request:async i => response(data[i]),
+    progress(done, total) {
+      if (done === total) queueMicrotask(() => controller.abort(reason));
+    },
+  }), error => error === reason);
+});
+
+test('cancelling immediately after resuming at EOF discards all verified blocks', async () => {
+  const { options, data, controller } = setup();
+  const attachment = await uploadParts(options);
+  const reason = new DOMException('cancelled on resume', 'AbortError');
+  let pauseDownload, requests = 0;
+  await assert.rejects(downloadParts({ ...sender, attachment, signal:controller.signal,
+    request:async i => { requests++; return response(data[i]); },
+    onPauseReady:pause => { pauseDownload = pause; },
+    progress(done, total) { if (done === total) pauseDownload(); },
+    waitForRetry(manual) {
+      assert.equal(manual, true);
+      return new Promise(resolve => queueMicrotask(() => {
+        resolve();
+        controller.abort(reason);
+      }));
+    },
+  }), error => error === reason);
+  assert.equal(requests, data.length);
 });

@@ -1,6 +1,7 @@
 // The APK transfers a private WebMessagePort to its bundled main document.
 // No filesystem paths, account credentials or reusable native handles cross it.
 const CHUNK = 48 * 1024;
+const TIMEOUT = 300000;
 const LIMIT = 64 * 1024 * 1024;
 
 export function androidDocuments(page) {
@@ -22,7 +23,8 @@ export function androidDocuments(page) {
   }
   function arm(task) {
     clearTimeout(task.timer);
-    task.timer = setTimeout(() => { if (task === pending) cancel(true); }, 300000);
+    task.deadline = Date.now() + TIMEOUT;
+    task.timer = setTimeout(() => { if (task === pending) cancel(true); }, TIMEOUT);
   }
   async function receive(event) {
     const task = pending;
@@ -30,18 +32,22 @@ export function androidDocuments(page) {
     try {
       const { id, op, offset } = JSON.parse(event.data);
       if (id !== task.id) return;
-      if (op === 'saved' && task.started && !task.busy && task.sent === task.blob.size) return finish(task.valid());
       if (op === 'cancel') return finish(false);
+      // A resumed WebView can dispatch a reply before the overdue timer.
+      if (Date.now() >= task.deadline) return cancel(true);
+      if (op === 'saved' && task.started && !task.busy && task.sent === task.blob.size) return finish(task.valid());
       if (op !== 'next' || offset !== task.sent || task.busy ||
           (task.started && task.sent === task.blob.size)) return cancel(true);
       if (!task.valid()) return cancel();
       task.busy = task.started = true;
       arm(task);
       task.progress?.(offset, task.blob.size);
+      if (pending !== task) return;
       const bytes = new Uint8Array(await task.blob.slice(offset, offset + CHUNK).arrayBuffer());
       let binary = '';
       try {
         if (pending !== task) return;
+        if (Date.now() >= task.deadline) return cancel(true);
         if (!task.valid()) return cancel();
         for (let i = 0; i < bytes.length; i += 4096) {
           binary += String.fromCharCode(...bytes.subarray(i, i + 4096));

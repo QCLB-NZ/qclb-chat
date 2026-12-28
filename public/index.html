@@ -155,6 +155,7 @@
         <button type="button" data-filter="all" aria-pressed="true">全部</button>
         <button type="button" data-filter="unread" aria-pressed="false">未读<span id="unread-total"></span></button>
         <button type="button" data-filter="groups" aria-pressed="false">群聊</button>
+        <button type="button" data-filter="drafts" aria-pressed="false">草稿</button>
       </div>
       <div id="contacts-empty" role="status"></div>
       <ul id="contacts" class="contacts" aria-label="会话"></ul>
@@ -202,6 +203,14 @@
         </div>
         <div id="message-search" role="search" hidden>
           <input type="search" id="query" placeholder="搜索本会话" aria-label="在本机搜索消息、引用或文件名" maxlength="128" autocomplete="off" spellcheck="false" enterkeyhint="go">
+          <select id="search-sender" aria-label="按发送人筛选" aria-controls="search-hits" hidden></select>
+          <button type="button" id="search-files" aria-pressed="false" aria-controls="search-hits" title="按文件名或说明筛选，留空查看全部附件">只看附件</button>
+          <select id="search-kind" aria-label="按附件类型筛选" aria-controls="search-hits" hidden>
+            <option value="">全部类型</option>
+            <option value="image">图片</option>
+            <option value="voice">语音</option>
+            <option value="file">普通文件</option>
+          </select>
           <span id="search-count" role="status" aria-label="搜索结果"></span>
           <button type="button" id="search-prev" aria-label="上一条结果" title="上一条结果（↑）"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m4 13 6-6 6 6"/></svg></button>
           <button type="button" id="search-next" aria-label="下一条结果" title="下一条结果（↓）"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m4 7 6 6 6-6"/></svg></button>
@@ -210,6 +219,7 @@
         <div class="timeline">
           <ol id="messages" class="messages" aria-label="聊天记录" tabindex="0"></ol>
           <div id="search-hits" role="region" aria-label="本机搜索结果" hidden></div>
+          <button id="jump-reply" type="button" aria-keyshortcuts="Escape" title="返回回复（在聊天记录中按 Esc）" hidden>返回回复</button>
           <button id="jump-latest" type="button" title="回到最新消息" hidden>
             <span>回到最新</span>
             <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v14m-6-6 6 6 6-6"/></svg>
@@ -217,7 +227,14 @@
         </div>
         <div id="queue"></div>
         <div id="draft-state" role="status"></div>
-        <div id="draft" class="hidden"><span id="draft-summary"></span><button id="clear-draft">取消</button></div>
+        <div id="draft" class="hidden">
+          <span id="draft-summary"></span><small id="draft-size"></small>
+          <div class="draft-actions">
+            <button type="button" id="remove-quote" hidden>移除引用</button>
+            <button type="button" id="remove-file" hidden>移除附件</button>
+            <button type="button" id="clear-draft">取消</button>
+          </div>
+        </div>
         <div class="composer">
           <div id="emoji-panel" role="group" aria-label="选择表情" hidden></div>
           <form id="send-form" class="send">
@@ -470,9 +487,12 @@
   <dialog id="image-dialog" aria-label="查看大图">
     <div class="dialog-head">
       <strong id="image-name" dir="auto"></strong>
+      <button type="button" id="image-zoom" aria-controls="image-view">实际像素</button>
       <button type="button" id="image-close" autofocus>关闭</button>
     </div>
-    <img id="image-full" alt="">
+    <div id="image-view" role="region" aria-label="图片浏览区" tabindex="-1">
+      <img id="image-full" alt="">
+    </div>
   </dialog>
   <dialog id="group-dialog">
     <form id="group-form">
@@ -485,6 +505,8 @@
       <div id="member-selection">
         <span id="member-count" role="status"></span>
         <button id="selected-only" type="button" aria-controls="members" aria-pressed="false">仅看已选</button>
+        <button id="leaders-only" type="button" aria-controls="members" aria-pressed="false" hidden>仅看群主和管理员</button>
+        <button id="muted-only" type="button" aria-controls="members" aria-pressed="false" hidden>仅看已禁言</button>
       </div>
       <p id="member-results" class="muted" role="status"></p>
       <div id="members"></div>

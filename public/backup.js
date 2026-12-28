@@ -30,46 +30,69 @@ export function initBackupCheck({ session, verified }) {
   const password = $('backup-password');
   const submit = $('backup-check');
   const status = $('backup-result');
-  let attempt = 0;
+  let selection;
+
+  function clearSelection() {
+    selection = null;
+    password.value = status.textContent = '';
+    password.disabled = submit.disabled = true;
+  }
   function reset() {
-    attempt++;
-    file.value = password.value = status.textContent = '';
-    submit.disabled = false;
+    clearSelection();
+    file.value = '';
   }
   $('backup-open').onclick = () => {
     reset();
     dialog.showModal();
   };
   $('backup-close').onclick = () => dialog.close();
-  dialog.onclose = reset;
-  file.onchange = () => {
-    attempt++;
-    password.value = status.textContent = '';
-    submit.disabled = false;
+  dialog.onclose = () => { if (!dialog.open) reset(); };
+  file.onchange = async () => {
+    clearSelection();
+    const selected = file.files[0];
+    if (!selected) return;
+    const { token, username, fp } = session();
+    const check = {
+      current() {
+        const now = session();
+        return selection === check && dialog.open && selected === file.files[0] &&
+          token === now.token && username === now.username && fp === now.fp;
+      },
+    };
+    selection = check;
+    status.textContent = '正在本机检查备份…';
+    try {
+      const blob = await readBackup(selected);
+      if (!check.current()) return;
+      if (blob.username !== username) throw new Error('备份属于其他账号');
+      if (await Q.fingerprint(blob.pub) !== fp) throw new Error('备份与当前设备的身份指纹不一致');
+      if (!check.current()) return;
+      check.blob = blob;
+      password.disabled = submit.disabled = false;
+      status.textContent = '账号和当前身份指纹匹配。仍需输入解锁口令才能完成验证。';
+    } catch (err) {
+      if (check.current()) status.textContent = err.name === 'Error' ? err.message : '不是有效的 QCLB 密钥备份文件';
+    }
   };
   $('backup-form').onsubmit = async event => {
     event.preventDefault();
-    if (submit.disabled) return;
-    const { token, username, fp } = session();
-    const v = ++attempt;
-    const current = () => dialog.open && v === attempt && session().token === token;
+    const check = selection;
+    if (submit.disabled || !check?.blob || !check.current()) return;
+    const { username, fp } = session();
     const secret = password.value;
     password.value = '';
-    submit.disabled = true;
+    password.disabled = submit.disabled = true;
     status.textContent = '正在本机解锁备份…';
     try {
-      const blob = await readBackup(file.files[0]);
-      if (blob.username !== username) throw new Error('备份属于其他账号');
-      if (await Q.fingerprint(blob.pub) !== fp) throw new Error('备份与当前设备的身份指纹不一致');
-      await Q.unwrapIdentity(blob, username, secret);
-      if (!current()) return;
+      await Q.unwrapIdentity(check.blob, username, secret);
+      if (!check.current()) return;
       verified(fp);
-      file.value = '';
+      reset();
       status.textContent = '验证通过。备份可解锁，且与当前账号和密钥一致。';
     } catch (err) {
-      if (current()) status.textContent = err.name === 'Error' ? err.message : '备份校验失败，请检查文件和口令';
-    } finally {
-      if (current()) submit.disabled = false;
+      if (!check.current()) return;
+      password.disabled = submit.disabled = false;
+      status.textContent = err.name === 'Error' ? err.message : '备份校验失败，请检查文件和口令';
     }
   };
   return () => { reset(); dialog.close(); };

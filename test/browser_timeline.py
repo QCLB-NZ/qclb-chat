@@ -17,6 +17,45 @@ def test_timeline(sender, reader, send):
     expect(jump).to_have_text('2 条未读')
     expect(jump).to_be_in_viewport()
     assert reader.locator('#messages').evaluate('ol => ol.scrollTop < 3')
+    reader.locator('blockquote button').click()
+    back = reader.locator('#jump-reply')
+    expect(back).to_be_in_viewport()
+    assert back.bounding_box()['x'] + back.bounding_box()['width'] < jump.bounding_box()['x']
+    reader.click('#find')
+    expect(back).to_be_hidden()
+    reader.keyboard.press('Escape')
+    back.click()
+    expect(reader.locator('.located .bubble')).to_contain_text('reply 🙂')
+    expect(back).to_be_hidden()
+
+    reader.locator('blockquote button').click()
+    expect(reader.locator('#messages .located')).to_be_focused()
+    reader.keyboard.press('Shift+Escape')
+    expect(back).to_be_visible()
+    reader.locator('#messages .located').evaluate('''row => {
+        for (const options of [{ isComposing:true }, { repeat:true }, { handled:true }]) {
+            const event = new KeyboardEvent('keydown', { key:'Escape', bubbles:true, cancelable:true, ...options });
+            if (options.handled) event.preventDefault();
+            row.dispatchEvent(event);
+        }
+    }''')
+    expect(back).to_be_visible()
+    reader.press('#send-text', 'Escape')
+    expect(back).to_be_visible()
+    reader.click('#emoji-toggle')
+    reader.keyboard.press('Escape')
+    expect(reader.locator('#emoji-panel')).to_be_hidden()
+    expect(back).to_be_visible()
+    reader.click('#conversation-settings')
+    reader.keyboard.press('Escape')
+    expect(reader.locator('#conversation-dialog')).to_be_hidden()
+    expect(back).to_be_visible()
+    reader.locator('blockquote button').click()
+    reader.keyboard.press('Escape')
+    expect(reader.locator('#messages .located')).to_be_focused()
+    expect(reader.locator('.located .bubble')).to_contain_text('reply 🙂')
+    expect(back).to_be_hidden()
+    expect(jump).to_have_text('2 条未读')
     expect(sender.locator('[data-sent]').last).to_have_text('已发送')
     reader.click('#jump-latest')
     expect(jump).to_be_hidden()

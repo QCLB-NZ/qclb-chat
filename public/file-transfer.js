@@ -1,7 +1,12 @@
 import { downloadParts } from './file-parts.js';
 
 const holdMs = 120000;
-export const fileSize = bytes => (bytes / 1048576).toFixed(1) + ' MiB';
+
+export function fileSize(bytes) {
+  if (bytes < 1024) return bytes + ' 字节';
+  if (bytes < 1048576) return (bytes / 1024).toFixed(1) + ' KiB';
+  return (bytes / 1048576).toFixed(1) + ' MiB';
+}
 
 // Limit this tab to one large download or one recently verified blob. Release
 // either on a conversation change, recall, logout or a new download.
@@ -49,11 +54,15 @@ export function fileTransfers({ token, expired, toast, documents }) {
       const ctrl = new AbortController();
       const task = current = { id:m.id, busy:true, reset };
       const valid = () => current === task && token() === session && bubble.isConnected;
-      let url, timer, deadline;
+      let url, timer, deadline, pauseUntil, wake;
       function releaseTimer() {
         clearTimeout(timer);
         deadline = null;
-        document.removeEventListener('visibilitychange', checkDeadline);
+        if (!wake) return;
+        document.removeEventListener('visibilitychange', wake);
+        window.removeEventListener('pageshow', wake);
+        window.removeEventListener('focus', wake);
+        wake = null;
       }
       // Background tabs can suspend timers. Recheck both on wake and before
       // acting on previously verified bytes, even if the timer has not fired.
@@ -62,10 +71,13 @@ export function fileTransfers({ token, expired, toast, documents }) {
         reset();
         return false;
       }
-      function hold() {
-        deadline = Date.now() + holdMs;
-        timer = setTimeout(reset, holdMs);
-        document.addEventListener('visibilitychange', checkDeadline);
+      function hold(until = Date.now() + holdMs, onWake = checkDeadline) {
+        deadline = until;
+        timer = setTimeout(reset, Math.max(0, until - Date.now()));
+        wake = onWake;
+        document.addEventListener('visibilitychange', wake);
+        window.addEventListener('pageshow', wake);
+        window.addEventListener('focus', wake);
       }
       const toggle = document.createElement('button');
       toggle.type = 'button';
@@ -82,6 +94,9 @@ export function fileTransfers({ token, expired, toast, documents }) {
       function progress(done, total) {
         if (!valid()) return;
         meter.hidden = false;
+        // Resume redraws the same progress. Only a newly verified block
+        // earns another full pause window.
+        if (done > meter.value) pauseUntil = undefined;
         meter.value = done;
         describe('已校验 ' + Math.floor(done * 100 / total) + '%');
       }
@@ -92,16 +107,29 @@ export function fileTransfers({ token, expired, toast, documents }) {
       function waitForRetry(manual) {
         if (!valid()) return reset();
         task.busy = false;
-        describe((manual ? '已暂停' : '网络中断') + '，进度仅在本页保留 2 分钟');
+        const now = Date.now();
+        pauseUntil ??= now + holdMs;
+        if (now >= pauseUntil) return reset();
         toggle.textContent = '继续下载';
-        hold();
         return new Promise(resolve => {
+          // Keep the original expiry timer independent of display updates.
+          let tick;
+          function countdown() {
+            clearTimeout(tick);
+            const remaining = pauseUntil - Date.now();
+            if (remaining <= 0) return reset();
+            const seconds = Math.ceil(remaining / 1000);
+            describe((manual ? '已暂停' : '网络中断') + '，本页进度最多再保留 ' + seconds + ' 秒');
+            if (!document.hidden) tick = setTimeout(countdown, remaining - (seconds - 1) * 1000);
+          }
           function finish() {
+            clearTimeout(tick);
             releaseTimer();
             ctrl.signal.removeEventListener('abort', finish);
             resolve();
           }
           ctrl.signal.addEventListener('abort', finish);
+          hold(pauseUntil, countdown);
           toggle.onclick = () => {
             if (!checkDeadline()) return;
             if (!valid()) return reset();
@@ -109,6 +137,7 @@ export function fileTransfers({ token, expired, toast, documents }) {
             progress(meter.value, a.size);
             finish();
           };
+          countdown();
         });
       }
       progress(0, a.size);
