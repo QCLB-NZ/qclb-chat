@@ -14,6 +14,7 @@ const te = new TextEncoder();
 const td = new TextDecoder();
 
 export const PROTO = 'qclb/v1';
+export const GROUP_BOX_KIND = 'qclb/group-box/v1';
 export const PBKDF2_ITER = 310000;
 
 // ---------- 编码 ----------
@@ -75,11 +76,15 @@ export async function fingerprint(jwk) {
 /** 用口令封装私钥 → 可存 localStorage / 导出为备份文件 */
 export async function wrapIdentity(privateKey, pubJwk, username, password) {
   const pkcs8 = await subtle.exportKey('pkcs8', privateKey);
-  const salt = randomBytes(16);
-  const iv = randomBytes(12);
-  const kek = await pbkdf2(password, salt, PBKDF2_ITER, 'key');
-  const ct = await subtle.encrypt({ name: 'AES-GCM', iv, additionalData: te.encode(`${PROTO}/wrap|${username}`) }, kek, pkcs8);
-  return { v: 1, proto: PROTO, username, iter: PBKDF2_ITER, salt: b64enc(salt), iv: b64enc(iv), ct: b64enc(ct), pub: pubJwk, createdAt: Date.now() };
+  try {
+    const salt = randomBytes(16);
+    const iv = randomBytes(12);
+    const kek = await pbkdf2(password, salt, PBKDF2_ITER, 'key');
+    const ct = await subtle.encrypt({ name: 'AES-GCM', iv, additionalData: te.encode(`${PROTO}/wrap|${username}`) }, kek, pkcs8);
+    return { v: 1, proto: PROTO, username, iter: PBKDF2_ITER, salt: b64enc(salt), iv: b64enc(iv), ct: b64enc(ct), pub: pubJwk, createdAt: Date.now() };
+  } finally {
+    new Uint8Array(pkcs8).fill(0);
+  }
 }
 
 /** 解封私钥；口令错误会抛异常。返回不可导出的私钥 */
@@ -94,17 +99,21 @@ export async function unwrapIdentity(blob, username, password) {
   } catch {
     throw new Error('本地密钥解锁失败（口令不正确？）');
   }
-  const privateKey = await subtle.importKey('pkcs8', pkcs8, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
-  // Check both halves without exporting the unwrapped private key.
-  const algorithm = { name:'ECDSA', namedCurve:'P-256' };
-  const signer = await subtle.importKey('pkcs8', pkcs8, algorithm, false, ['sign']);
-  const verifier = await subtle.importKey('jwk', blob.pub, algorithm, false, ['verify']);
-  const params = { name:'ECDSA', hash:'SHA-256' };
-  const challenge = randomBytes(32);
-  const proof = await subtle.sign(params, signer, challenge);
-  if (!await subtle.verify(params, verifier, proof, challenge))
-    throw new Error('备份公钥与私钥不匹配，已停止恢复');
-  return { privateKey, pubJwk: blob.pub };
+  try {
+    const privateKey = await subtle.importKey('pkcs8', pkcs8, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+    // Check both halves without exporting the unwrapped private key.
+    const algorithm = { name:'ECDSA', namedCurve:'P-256' };
+    const signer = await subtle.importKey('pkcs8', pkcs8, algorithm, false, ['sign']);
+    const verifier = await subtle.importKey('jwk', blob.pub, algorithm, false, ['verify']);
+    const params = { name:'ECDSA', hash:'SHA-256' };
+    const challenge = randomBytes(32);
+    const proof = await subtle.sign(params, signer, challenge);
+    if (!await subtle.verify(params, verifier, proof, challenge))
+      throw new Error('备份公钥与私钥不匹配，已停止恢复');
+    return { privateKey, pubJwk: blob.pub };
+  } finally {
+    new Uint8Array(pkcs8).fill(0);
+  }
 }
 
 // ---------- 消息 ----------
@@ -168,13 +177,18 @@ export async function sealGroup(meta, members, getBase, payload) {
   const sealed = await sealBytes(te.encode(JSON.stringify(payload)), context);
   const boxes = await Promise.all(members.map(async to => ({
     to, ...await encryptMessage(await getBase(to), meta.from, to,
-      JSON.stringify({ key: sealed.key, context })),
+      JSON.stringify({ key: sealed.key, context }), { kind: GROUP_BOX_KIND }),
   })));
   return { iv: sealed.iv, ct: b64enc(sealed.ct), boxes };
 }
 export async function openGroup(base, me, m) {
   const context = groupContext(m);
   const wrapped = await decryptMessage(base, { ...m.box, from: m.from, to: me });
+  if ((wrapped.kind !== undefined && wrapped.kind !== GROUP_BOX_KIND) ||
+      wrapped.cid !== undefined || wrapped.invite !== undefined ||
+      wrapped.quote !== undefined || wrapped.replyTo !== undefined ||
+      wrapped.attachment !== undefined || wrapped.reaction !== undefined)
+    throw new Error('群消息不匹配');
   const { key, context: bound } = JSON.parse(wrapped.t);
   if (bound !== context) throw new Error('群消息不匹配');
   const bytes = await openBytes({ key, iv: m.iv }, b64dec(m.ct), context);

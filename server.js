@@ -6,6 +6,7 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import http from 'node:http';
+import net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -182,6 +183,13 @@ const B64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 const B64URL_RE = /^[A-Za-z0-9_-]+$/;
 
 const sha256hex = (s) => crypto.createHash('sha256').update(s).digest('hex');
+function sameSecret(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  return crypto.timingSafeEqual(
+    crypto.createHash('sha256').update(a).digest(),
+    crypto.createHash('sha256').update(b).digest(),
+  );
+}
 const b64len = (s) => Buffer.from(s, 'base64').length;
 const isB64 = (s, bytes) => typeof s === 'string' && B64_RE.test(s) && (bytes == null || b64len(s) === bytes);
 
@@ -219,16 +227,50 @@ function normalizePubJwk(jwk) {
   return clean;
 }
 
+function normalizeIp(raw) {
+  let ip = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (ip.startsWith('::ffff:')) ip = ip.slice(7);
+  const family = net.isIP(ip);
+  if (family === 4) return ip;
+  if (family === 6) {
+    // Aggregate IPv6 rate-limit keys by /64 prefix to resist address rotation.
+    const parts = ip.split('::');
+    const left = parts[0] ? parts[0].split(':') : [];
+    const right = parts[1] ? parts[1].split(':') : [];
+    const fill = 8 - left.length - right.length;
+    if (fill >= 0 && parts.length <= 2) {
+      const full = [...left, ...Array(fill).fill('0'), ...right];
+      if (full.length === 8 && full.every(g => /^[0-9a-f]{1,4}$/.test(g)))
+        return full.slice(0, 4).map(g => g.padStart(4, '0')).join(':') + '::/64';
+    }
+    return ip;
+  }
+  return '';
+}
+
 function clientIp(req) {
   if (CFG.trustProxy) {
-    const h = req.headers['x-real-ip'] || (req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-    if (h) return h;
+    // Trust only X-Real-IP written by the direct reverse proxy; never fall back
+    // to attacker-controlled X-Forwarded-For values.
+    const real = normalizeIp(req.headers['x-real-ip']);
+    if (real) return real;
   }
-  return req.socket.remoteAddress || '?';
+  return normalizeIp(req.socket.remoteAddress) || '?';
 }
 
 // 简单的失败计数限流（内存）
 const limiter = new Map();
+function isLimited(key, max, windowMs) {
+  const e = limiter.get(key);
+  if (!e || Date.now() - e.start > windowMs) return null;
+  return e.n >= max ? e : null;
+}
+function recordHit(key, windowMs) {
+  const now = Date.now();
+  let e = limiter.get(key);
+  if (!e || now - e.start > windowMs) { e = { start: now, n: 0 }; limiter.set(key, e); }
+  e.n++;
+}
 function limited(key, max, windowMs) {
   const now = Date.now();
   let e = limiter.get(key);
@@ -268,23 +310,36 @@ function send(res, status, obj) {
 
 function readJson(req) {
   return new Promise((resolve, reject) => {
-    let size = 0; const chunks = [];
+    let size = 0, settled = false;
+    const chunks = [];
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
     req.on('data', (c) => {
+      if (settled) return;
       size += c.length;
-      if (size > CFG.maxBody) { reject(new HttpError(413, '请求体过大')); return; }
+      if (size > CFG.maxBody) {
+        fail(new HttpError(413, '请求体过大'));
+        req.resume();
+        return;
+      }
       chunks.push(c);
     });
     req.on('end', () => {
-      if (!chunks.length) return resolve({});
+      if (settled) return;
+      if (!chunks.length) { settled = true; return resolve({}); }
       try {
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
         if (!body || typeof body !== 'object' || Array.isArray(body))
-          return reject(new HttpError(400, '请求需要 JSON 对象'));
+          return fail(new HttpError(400, '请求需要 JSON 对象'));
+        settled = true;
         resolve(body);
       }
-      catch { reject(new HttpError(400, 'JSON 格式错误')); }
+      catch { fail(new HttpError(400, 'JSON 格式错误')); }
     });
-    req.on('error', reject);
+    req.on('error', fail);
   });
 }
 
@@ -1084,7 +1139,7 @@ const routes = {
     const ip = clientIp(req);
     if (limited('reg:' + ip, 10, 3600_000)) throw new HttpError(429, '注册过于频繁，请稍后再试');
     const { username, auth, pubKey, invite } = await readJson(req);
-    if (CFG.invite && invite !== CFG.invite) throw new HttpError(403, '邀请码错误');
+    if (CFG.invite && !sameSecret(invite, CFG.invite)) throw new HttpError(403, '邀请码错误');
     if (typeof username !== 'string' || !USERNAME_RE.test(username))
       throw new HttpError(400, '用户名需为 3-32 位小写字母/数字/._-，且以字母或数字开头');
     if (!isB64(auth, 32)) throw new HttpError(400, 'auth 格式错误');
@@ -1105,18 +1160,23 @@ const routes = {
   'POST /api/login': async (req) => {
     const ip = clientIp(req);
     const { username, auth } = await readJson(req);
-    if (typeof username !== 'string' || !isB64(auth, 32)) throw new HttpError(400, '参数错误');
+    if (typeof username !== 'string' || username.length > 64 || !isB64(auth, 32)) throw new HttpError(400, '参数错误');
     const lk = 'login:' + ip + ':' + username;
-    if (limited('loginip:' + ip, 30, 600_000) || limited(lk, 8, 600_000))
+    const uk = 'loginuser:' + username;
+    if (limited('loginip:' + ip, 30, 600_000) || limited(lk, 8, 600_000) || isLimited(uk, 24, 600_000))
       throw new HttpError(429, '尝试次数过多，请 10 分钟后再试');
     const u = validUser(username) && db.users[username];
     // 用户不存在时也做一次 scrypt，避免通过耗时判断用户是否存在
     const salt = u ? u.salt : 'AAAAAAAAAAAAAAAAAAAAAA==';
     const h = await hashAuth(auth, salt);
     const ok = u && crypto.timingSafeEqual(h, Buffer.from(u.hash, 'base64'));
-    if (!ok) throw new HttpError(401, '用户名或口令错误');
+    if (!ok) {
+      recordHit(uk, 600_000);
+      throw new HttpError(401, '用户名或口令错误');
+    }
     if (db.users[username] !== u) throw new HttpError(409, '验证期间密钥已更换，请重新登录');
     resetLimit(lk);
+    resetLimit(uk);
     const token = crypto.randomBytes(32).toString('base64url');
     const createdAt = Date.now();
     const session = { u: username, createdAt, exp: createdAt + CFG.sessionTtlMs, device: deviceName(req) };
@@ -1182,6 +1242,12 @@ const routes = {
       throw new HttpError(400, '群成员须为 2–24 位不同用户');
     const old = db.groups[group];
     if (old && old.from !== username) throw new HttpError(403, '仅群主可以修改成员');
+    if (!old) {
+      const existing = Object.values(db.groups);
+      if (existing.length >= 2048) throw new HttpError(503, '群聊数量已达服务上限');
+      if (existing.filter(g => g.from === username).length >= 64)
+        throw new HttpError(429, '创建的群聊数量已达上限');
+    }
     if (version !== (old?.version || 0) + 1) throw new HttpError(409, '群资料已更新，请重新打开');
     if (body.admins === undefined && old?.admins?.length)
       throw new HttpError(409, '请使用支持管理员的客户端编辑此群');
@@ -1343,6 +1409,13 @@ const routes = {
       live: CFG.experimentalMls && url.searchParams.has('revision') ? url.searchParams.get('live') : null,
       recalls: url.searchParams.has('revision') && url.searchParams.get('recalls') === '1' };
     if (answer(w, !wait)) return;
+    let sessionWaiters = 0, userWaiters = 0;
+    for (const active of waiters) {
+      if (active.sessionKey === sessionKey) sessionWaiters++;
+      if (active.u === u) userWaiters++;
+    }
+    if (waiters.size >= 1024) throw new HttpError(503, '长轮询服务繁忙，请稍后再试');
+    if (sessionWaiters >= 6 || userWaiters >= 32) throw new HttpError(429, '长轮询连接过多，请稍后再试');
     w.timer = setTimeout(() => answer(w, true), wait * 1000);
     waiters.add(w);
     res.on('close', () => { clearTimeout(w.timer); waiters.delete(w); });
@@ -1405,6 +1478,9 @@ const server = http.createServer(async (req, res) => {
     }
   }
 });
+
+server.headersTimeout = 15_000;
+server.requestTimeout = 180_000;
 
 // 定期清理：过期会话、超过保留期的离线密文
 // This timestamp is a client hint only. The configured lifetime, never the

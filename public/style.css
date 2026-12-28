@@ -210,6 +210,7 @@ button.primary:hover { background:#1d50d2; }
 .meta [data-sent] button { width:auto; font:inherit; color:var(--accent); text-decoration:underline; text-underline-offset:2px; }
 .readers { color:#41536e; font-size:13px; line-height:1.6; overflow-wrap:anywhere; }
 .meta time { margin-inline:2px; }
+.meta .unverified-key { color:#82071e; font-weight:600; }
 @media (hover:hover) and (pointer:fine) {
   .messages li:not(:hover):not(:focus-within) .meta > button { opacity:0; }
 }
