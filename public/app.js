@@ -1473,6 +1473,7 @@ function appendMessage(m, scroll) {
 const transfers = fileTransfers({ token:() => S.token, expired:() => logout(true), toast, documents });
 const maxFileSize = () => attachmentLimit(S.config);
 const urls = new Map();
+const attachmentDownloads = new Map();
 let viewingImage;
 function setImageZoom(actual) {
   const view = $('image-view');
@@ -1491,6 +1492,9 @@ function closeImage() {
 function releaseMedia(root, id) {
   if (id === undefined || id === viewingImage) closeImage();
   transfers.clear(id);
+  if (id === undefined) {
+    for (const controller of attachmentDownloads.values()) controller.abort();
+  } else attachmentDownloads.get(id)?.abort();
   for (const player of root.querySelectorAll('audio')) {
     player.pause(); player.removeAttribute('src'); player.load();
   }
@@ -1545,16 +1549,30 @@ function addAttachment(b, m) {
   if (a.v === 2) return transfers.add(b, m);
   const kind = attachmentKind(a.type);
   const preview = kind === 'image', audio = kind === 'voice';
-  const btn = button((preview ? '查看图片 · ' : audio ? '解密收听 · ' : '下载 · ') + a.name, async () => {
+  const label = (preview ? '查看图片 · ' : audio ? '解密收听 · ' : '下载 · ') + a.name;
+  const btn = button(label, async () => {
+    const pending = attachmentDownloads.get(m.id);
+    if (pending) return pending.abort();
     const token = S.token;
-    btn.disabled = true;
+    const controller = new AbortController();
+    const { signal } = controller;
+    attachmentDownloads.set(m.id, controller);
+    btn.textContent = '取消下载 · ' + a.name;
+    // Restore synchronously so a retry needn't wait for decryption to settle.
+    function reset() {
+      attachmentDownloads.delete(m.id);
+      btn.textContent = label;
+    }
+    signal.addEventListener('abort', reset, { once:true });
     try {
       const r = await fetch('/api/files?message=' + m.id, {
-        headers: { Authorization: 'Bearer ' + token }, cache:'no-store',
+        headers: { Authorization: 'Bearer ' + token }, cache:'no-store', signal,
       });
       if (!r.ok) throw new Error();
-      const data = await Q.openBytes(a, await r.arrayBuffer(), fileContext(m.from,m.clientId));
-      if (!current(token) || !b.isConnected) return;
+      const bytes = await r.arrayBuffer();
+      if (signal.aborted) return;
+      const data = await Q.openBytes(a, bytes, fileContext(m.from,m.clientId));
+      if (signal.aborted || !current(token) || !b.isConnected) return;
       const blob = new Blob([data], { type: preview || audio ? a.type : 'application/octet-stream' });
       const url = URL.createObjectURL(blob);
       urls.set(m.id, url);
@@ -1589,10 +1607,14 @@ function addAttachment(b, m) {
         const link = document.createElement('a');
         link.download = a.name; link.href = url; link.click();
       };
+      attachmentDownloads.delete(m.id);
       btn.onclick = save; btn.textContent = '保存 · ' + a.name;
       if (!preview && !audio) save();
-    } catch { if (current(token)) toast('附件不可用或未通过解密校验'); }
-    finally { btn.disabled = false; }
+    } catch {
+      if (signal.aborted) return;
+      reset();
+      if (current(token) && b.isConnected) toast('附件不可用或未通过解密校验');
+    }
   });
   b.append(btn);
 }
