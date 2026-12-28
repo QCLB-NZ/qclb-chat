@@ -106,6 +106,38 @@ export async function testInvites({ api, check, alice, bob, carol, keys, dir, sy
   await start();
   check('重启恢复撤回前可见的已读位置', (await sync(carol)).reads[group]?.bob === id);
   await update(4);
+  // 交换请求发起顺序，按实际胜出的操作核对结果，不依赖服务端调度顺序。
+  for (const cancelFirst of [false, true]) {
+    const race = await proposal();
+    check('签发用于并发处理的群邀请', (await issue(race)).status === 200);
+    const actions = cancelFirst ? ['cancel', 'accept'] : ['accept', 'cancel'];
+    const results = await Promise.all(actions.map(action =>
+      resolve(race, action, action === 'cancel' ? alice : carol)));
+    const accepted = results[actions.indexOf('accept')].status === 200;
+    check('同时接受和撤销只有一方成功，另一方收到 404',
+      results.some(r => r.status === 200) && results.some(r => r.status === 404));
+
+    const version = accepted ? race.version : race.version - 1;
+    const expected = accepted ? [...members, 'carol'] : members;
+    const matches = g => g?.version === version && g.members.join(',') === expected.join(',') &&
+      g.joined.carol === (accepted ? version : undefined);
+    const verify = async stage => {
+      const [owner, peer, target] = await Promise.all([alice, bob, carol].map(profile));
+      check(stage + '成员和版本一致，双方邀请清空', matches(owner) && matches(peer) &&
+        (accepted ? matches(target) : !target) && !(await inbox(alice)) && !(await inbox(carol)));
+      const meta = { group, version, clientId:randomUUID(), from:'carol' };
+      const message = await api('POST', '/api/messages', { ...meta, keys,
+        ...await Q.sealGroup(meta, [...members, 'carol'], targetBase, { t:'permission check' }) }, carol.token);
+      check(stage + '受邀者发言权限与处理结果一致', message.status === (accepted ? 200 : 403));
+    };
+    await verify('并发处理后');
+    await stop();
+    await start();
+    await verify('重启后');
+    check('重启后无法再次接受或撤销已处理的邀请',
+      (await resolve(race, 'accept')).status === 404 && (await resolve(race, 'cancel', alice)).status === 404);
+    if (accepted) await update(version + 1);
+  }
   const beforeKeyChange = await proposal();
   await issue(beforeKeyChange);
   return async () => !(await inbox(carol)) && (await resolve(beforeKeyChange, 'accept')).status === 404;

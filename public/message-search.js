@@ -1,11 +1,14 @@
 // Search only local decrypted messages. Keep the original rows, downloaded files and draft intact.
+import { attachmentKind } from './chat-ui.js';
+
 const $ = id => document.getElementById(id);
 const pageSize = 40;
 const when = new Intl.DateTimeFormat('zh-CN', { month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit' });
 
-function match(message, pattern, filesOnly) {
+function match(message, pattern, filesOnly, kind) {
   if (message.recalled || message.bad) return;
   if (filesOnly && !message.attachment) return;
+  if (kind && attachmentKind(message.attachment.type) !== kind) return;
   const name = message.attachment?.name;
   if (!pattern) return { message, field:name || message.text || message.quote || '附件' };
   const fields = filesOnly ? [name, message.text] : [message.text, name, message.quote];
@@ -36,11 +39,12 @@ function preview({ message, field, at, length }) {
   return item;
 }
 
-export function initMessageSearch({ timeline, messages, active, group, read }) {
+export function initMessageSearch({ timeline, messages, active, group, read, collapseReaders }) {
   const bar = $('message-search'), query = $('query'), hits = $('search-hits');
   const list = $('messages'), toggle = $('find'), count = $('search-count');
   const prev = $('search-prev'), next = $('search-next');
   const files = $('search-files'), sender = $('search-sender');
+  const kind = $('search-kind');
   const filesOnly = () => files.getAttribute('aria-pressed') === 'true';
   let results = [], selection = 0, saved = null, located, timer;
   const open = () => !bar.hidden;
@@ -50,12 +54,17 @@ export function initMessageSearch({ timeline, messages, active, group, read }) {
     located?.classList.remove('located');
     located = null;
   }
+  function setFilesOnly(enabled) {
+    files.setAttribute('aria-pressed', String(enabled));
+    kind.hidden = !enabled;
+    kind.value = '';
+  }
   function reset() {
     clearTarget();
     query.value = '';
     sender.replaceChildren();
     sender.hidden = true;
-    files.setAttribute('aria-pressed', 'false');
+    setFilesOnly(false);
     saved = null;
     results = [];
     selection = 0;
@@ -118,7 +127,7 @@ export function initMessageSearch({ timeline, messages, active, group, read }) {
     const value = query.value.trim();
     const previous = preserve && results[selection]?.message.id;
     results = [];
-    const attachments = filesOnly();
+    const attachments = filesOnly(), filter = attachments && kind.value;
     const all = messages();
     if (preserve && !sender.hidden) updateSenders(all);
     const from = sender.value;
@@ -126,7 +135,7 @@ export function initMessageSearch({ timeline, messages, active, group, read }) {
       const pattern = value && new RegExp(value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'iu');
       for (let i = all.length - 1; i >= 0; i--) {
         if (from && all[i].from !== from) continue;
-        const result = match(all[i], pattern, attachments);
+        const result = match(all[i], pattern, attachments, filter);
         if (result) results.push(result);
       }
     }
@@ -136,6 +145,7 @@ export function initMessageSearch({ timeline, messages, active, group, read }) {
   function show() {
     if (!open()) {
       clearTarget();
+      collapseReaders();
       saved = timeline.position();
       sender.hidden = !group();
       bar.hidden = false;
@@ -154,10 +164,10 @@ export function initMessageSearch({ timeline, messages, active, group, read }) {
   toggle.onclick = () => open() ? close() : show();
   $('search-close').onclick = () => close();
   files.onclick = () => {
-    files.setAttribute('aria-pressed', String(!filesOnly()));
+    setFilesOnly(!filesOnly());
     refresh(false);
   };
-  sender.onchange = () => refresh(false);
+  kind.onchange = sender.onchange = () => refresh(false);
   query.oninput = () => refresh(false);
   prev.onclick = () => step(-1);
   next.onclick = () => step(1);

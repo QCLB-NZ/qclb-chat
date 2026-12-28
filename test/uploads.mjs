@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { request } from 'node:http';
-import { statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import * as Q from '../public/qcrypto.js';
 
@@ -57,4 +57,50 @@ export async function testUploads({ api, check, alice, bob, keys, base, pair, re
   const other = (await api('POST', path, { clientId:randomUUID(), size }, alice.token)).data;
   check('取消未绑定上传后不能继续写入', (await cancel(other.id)).status === 200 &&
     (await chunk(other.id, 0, ct.slice(0, chunkSize))).status === 409);
+
+  // Exercise both serial outcomes as controls, regardless of how HTTP schedules the race.
+  for (const order of ['先绑定', '先取消', '并发取消与绑定']) {
+    const clientId = randomUUID(), context = 'qclb/file/v1|alice|' + clientId;
+    const original = Buffer.from('cancel race');
+    const { ct, ...meta } = await Q.sealBytes(original, context);
+    const { id } = (await api('POST', path, { clientId, size:ct.byteLength }, alice.token)).data;
+    check(order + '：上传已完成', (await chunk(id, 0, ct)).ok);
+    const body = { clientId, file:id, to:'bob', keys, ...await Q.encryptMessage(pair, 'alice', 'bob', '',
+      { attachment:{ ...meta, id, name:'race.bin' } }) };
+    let bound, cancelled;
+    if (order === '先绑定') {
+      bound = await post(body);
+      cancelled = await cancel(id);
+    } else if (order === '先取消') {
+      cancelled = await cancel(id);
+      bound = await post(body);
+    } else {
+      [bound, cancelled] = await Promise.all([post(body), cancel(id)]);
+    }
+    const expired = result => result.status === 409 && result.data.code === 'UPLOAD_EXPIRED';
+    const linked = bound.status === 200;
+    check(order + '：只有一方成功', linked
+      ? order !== '先取消' && expired(cancelled)
+      : order !== '先绑定' && cancelled.status === 200 && expired(bound));
+
+    const retry = await post(body);
+    check(order + '：重试不能改变绑定结果', (await cancel(id)).status === 409 &&
+      (linked ? retry.status === 200 && retry.data.id === bound.data.id : expired(retry)));
+    for (const user of [alice, bob]) {
+      const feed = await api('GET', '/api/messages?since=' + sent.data.id, null, user.token);
+      const matches = feed.data.messages.filter(m => m.clientId === clientId || m.file === id);
+      check(order + '：' + user.username + ' 的消息与附件一致', linked
+        ? matches.length === 1 && matches[0].id === bound.data.id && matches[0].file === id &&
+          matches[0].clientId === clientId
+        : matches.length === 0);
+    }
+    if (linked) {
+      const download = await fetch(base + '/api/files?message=' + bound.data.id,
+        { headers:{ Authorization:'Bearer ' + bob.token } });
+      check(order + '：取消重试后收件人仍能下载并解密', download.ok &&
+        original.equals(Buffer.from(await Q.openBytes(meta, await download.arrayBuffer(), context))));
+    } else {
+      check(order + '：取消后磁盘不残留附件', !existsSync(attachmentPath(id)));
+    }
+  }
 }
