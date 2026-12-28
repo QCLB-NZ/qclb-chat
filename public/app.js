@@ -9,7 +9,7 @@ import { initLiveChat } from './live-chat.js';
 import { initMessageSearch } from './message-search.js';
 import { initTimeline } from './timeline.js';
 import { initContacts } from './contacts.js';
-import { initEmojiPanel, messageAction, portrait } from './chat-ui.js';
+import { attachmentKind, initEmojiPanel, messageAction, portrait } from './chat-ui.js';
 import { initDevices } from './devices.js';
 import { androidAlerts } from './android-alerts.js';
 import { androidDocuments } from './android-documents.js';
@@ -1517,8 +1517,8 @@ function playbackSpeeds(player) {
 function addAttachment(b, m) {
   const a = m.attachment;
   if (a.v === 2) return transfers.add(b, m);
-  const preview = /^image\/(png|jpeg|gif|webp)$/.test(a.type);
-  const audio = /^audio\/(webm|mp4|ogg|mpeg|wav)$/.test(a.type);
+  const kind = attachmentKind(a.type);
+  const preview = kind === 'image', audio = kind === 'voice';
   const btn = button((preview ? '查看图片 · ' : audio ? '解密收听 · ' : '下载 · ') + a.name, async () => {
     const token = S.token;
     btn.disabled = true;

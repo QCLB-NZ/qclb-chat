@@ -376,8 +376,9 @@ dialog h2 { margin-top:0; font-size:19px; }
 #message-search button { width:34px; height:36px; border:0; padding:6px; color:#235fae; }
 #message-search #search-files { width:auto; flex:none; padding:0 9px; background:#eff4fa; border-radius:10px; }
 #message-search #search-files[aria-pressed=true] { background:var(--accent); color:white; }
-#search-sender { width:112px; min-width:0; height:36px; padding:0 6px; font:inherit; color:#235fae; background:#eff4fa; border:0; border-radius:10px; }
-@media (max-width:540px), (min-width:701px) and (max-width:880px) {
+#search-sender, #search-kind { width:112px; min-width:0; height:36px; padding:0 6px; font:inherit; color:#235fae; background:#eff4fa; border:0; border-radius:10px; }
+#search-kind { width:100px; }
+@media (max-width:650px), (min-width:701px) and (max-width:990px) {
   #message-search:not([hidden]) { flex-wrap:wrap; }
   #message-search input { flex-basis:calc(100% - 115px); }
   #search-count { margin-right:auto; }
