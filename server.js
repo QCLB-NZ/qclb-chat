@@ -414,6 +414,7 @@ function directoryChanged() {
 const revisions = new Map();
 let directory = crypto.randomUUID();
 const revision = u => directory + ':' + (revisions.get(u) || 0);
+const receiptThread = m => m.group || [m.from, m.to].sort().join(':');
 const participants = m => m.group ? m.boxes.map(b => b.to) : [m.from, m.to];
 const currentMember = (m, u) => db.groups[m.group]?.members.includes(u) &&
   m.version >= (db.groups[m.group].joined?.[u] ?? 1);
@@ -826,7 +827,7 @@ function sendAlerts(lease, force) {
   for (let i = firstMessageAfter(after); i < db.messages.length && events.length < 100; i++) {
     const m = db.messages[i];
     if (m.from === user || m.recalledId || !includesUser(m, user)) continue;
-    const thread = m.group || [m.from, user].sort().join(':');
+    const thread = receiptThread(m);
     if ((db.reads[thread]?.[user] || 0) >= m.id) continue;
     const tag = crypto.createHmac('sha256', lease.tagKey).update(m.group || m.from).digest('base64url');
     events.push({ id:m.id, tag });
@@ -1311,7 +1312,7 @@ const routes = {
     const { username } = authUser(req);
     const m = byPosition.get(id);
     if (!m || m.recalledId || m.from === username || !includesUser(m, username)) throw new HttpError(404, '消息不存在');
-    const thread = m.group || [m.from, m.to].sort().join(':');
+    const thread = receiptThread(m);
     const positions = db.reads[thread] ??= {};
     if (id > (positions[username] || 0)) {
       positions[username] = id;
@@ -1516,11 +1517,14 @@ function housekeeping() {
   }
   for (const [thread, positions] of Object.entries(db.reads)) {
     for (const [name, id] of Object.entries(positions)) {
-      if (!byPosition.has(id) || (thread.startsWith('g:') && !db.groups[thread]?.members.includes(name))) {
+      // A restored position must belong to this conversation and still be
+      // visible to the reader. Recalls retain the original display position.
+      const m = byPosition.get(id);
+      if (!m || receiptThread(m) !== thread || m.from === name || !includesUser(m, name)) {
         delete positions[name];
         dirty = true;
-        for (const user of thread.startsWith('g:') ? db.groups[thread]?.members || [] : thread.split(':'))
-          affected.add(user);
+        // Expiry already queued the original audience above. Notifying the
+        // whole group here would wake newly joined members for hidden history.
       }
     }
     if (!Object.keys(positions).length) delete db.reads[thread];
