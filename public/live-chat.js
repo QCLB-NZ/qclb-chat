@@ -9,7 +9,16 @@ export function initLiveChat({ session, fingerprint, getBase, checkedKeys, api, 
   const status = $('live-status'), verified = $('live-verified'), confirm = $('live-confirm');
   const supported = () => session().enabled && session().ready;
   let current = null, pending = [], cursor = '', serial = Promise.resolve(), timer;
+  let expiryTimer;
   function refresh() {
+    // Invitations can outlive the dialog and the last successful poll.
+    clearTimeout(expiryTimer);
+    const now = Date.now();
+    pending = pending.filter(row => row.deadline > now);
+    if (pending.length) {
+      const next = Math.min(...pending.map(row => row.deadline));
+      expiryTimer = setTimeout(refresh, next - now);
+    }
     const { active } = session();
     const allow = supported() && active && !active.startsWith('g:');
     $('live-start').hidden = !allow;
@@ -74,6 +83,7 @@ export function initLiveChat({ session, fingerprint, getBase, checkedKeys, api, 
   function review(peer, invitation) {
     const { me, token, myFp } = session();
     if (!supported() || current || !fingerprint(peer) || document.hidden) return;
+    if (invitation && invitation.deadline <= Date.now()) return refresh();
     current = { peer, fp:fingerprint(peer), me, token, id:invitation?.id || crypto.randomUUID(),
       side:invitation ? 1 : 0, invitation, phase:'review', received:0, deadline:invitation?.deadline };
     $('conversation-dialog').close();
@@ -109,13 +119,14 @@ export function initLiveChat({ session, fingerprint, getBase, checkedKeys, api, 
     }
   }
   async function start(item) {
-    if (current !== item) return;
+    if (current !== item || expiredInvitation(item)) return;
     const { createLiveSession } = await engine();
     const base = await getBase(item.peer);
     guard(item);
     item.engine = createLiveSession({ origin, base, id:item.id, me:item.me, peer:item.peer, side:item.side });
     const box = await item.engine.prepare(item.invitation?.box);
     guard(item);
+    if (expiredInvitation(item)) return;
     const action = item.side ? 'accept' : 'invite';
     item.phase = 'waiting';
     item.deadline = Date.now() + (item.side ? 60000 : 120000);
@@ -171,7 +182,7 @@ export function initLiveChat({ session, fingerprint, getBase, checkedKeys, api, 
     guard(item);
     if (item.phase === 'confirmed' && row.stage === 'open') ready(item);
   }
-  async function update(view) {
+  async function update(view, receivedAt) {
     if (!supported()) return;
     if (current && !valid(current)) finish('身份已变化，临时单聊已结束');
     if (!view) return;
@@ -179,10 +190,12 @@ export function initLiveChat({ session, fingerprint, getBase, checkedKeys, api, 
     const invitations = [];
     for (const row of view.rooms) {
       if (row.side !== 1 || row.stage !== 'invite' || !fingerprint(row.peer)) continue;
+      const deadline = receivedAt + Math.min(row.expiresAt - view.now, 120000);
+      if (deadline <= Date.now()) continue;
       try {
         const { inspectInvite } = await engine();
         await inspectInvite({ id:row.id, origin, side:1, me, peer:row.peer, base:await getBase(row.peer) }, row.box);
-        invitations.push({ ...row, deadline:Date.now() + Math.min(row.expiresAt - view.now, 120000) });
+        invitations.push({ ...row, deadline });
       } catch { /* Never display unauthenticated or unsupported offers. */ }
     }
     if (session().token !== token) return;
@@ -197,7 +210,7 @@ export function initLiveChat({ session, fingerprint, getBase, checkedKeys, api, 
       return;
     }
     item.seen = true;
-    item.deadline = Date.now() + Math.min(row.expiresAt - view.now, 1800000);
+    item.deadline = receivedAt + Math.min(row.expiresAt - view.now, 1800000);
     tick();
     if (item.started && valid(item)) await advance(item, row);
   }
@@ -209,10 +222,15 @@ export function initLiveChat({ session, fingerprint, getBase, checkedKeys, api, 
   $('live-inbox').onclick = $('live-notice').onclick = () => {
     if (pending.length) review(pending[0].peer, pending[0]);
   };
+  function expiredInvitation(item) {
+    if (!item.invitation || item.deadline > Date.now()) return false;
+    finish('临时单聊邀请已到期', false);
+    return true;
+  }
   verified.onchange = () => { confirm.disabled = !verified.checked; };
   confirm.onclick = () => {
     const item = current;
-    if (!valid(item) || !verified.checked || item.started) return;
+    if (!valid(item) || !verified.checked || item.started || expiredInvitation(item)) return;
     item.started = true;
     $('live-review').hidden = true;
     $('live-close').textContent = '结束';
@@ -220,7 +238,7 @@ export function initLiveChat({ session, fingerprint, getBase, checkedKeys, api, 
     enqueue(() => start(item));
   };
   $('live-reject').onclick = () => {
-    if (!current?.invitation || current.started) return;
+    if (!current?.invitation || current.started || expiredInvitation(current)) return;
     current.started = true;
     finish();
   };
@@ -253,11 +271,14 @@ export function initLiveChat({ session, fingerprint, getBase, checkedKeys, api, 
     });
   };
   window.addEventListener('pagehide', () => finish());
-  document.addEventListener('visibilitychange', () => { if (document.hidden) finish(); });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) finish(); else refresh(); });
   window.addEventListener('offline', () => { if (current) finish('网络中断，临时单聊已在本机结束'); });
   return {
     reset, refresh,
     query:() => session().enabled ? '&live=' + encodeURIComponent(cursor) : '',
-    sync:view => session().enabled ? enqueue(() => update(view)) : undefined,
+    sync(view) {
+      const receivedAt = Date.now();
+      if (session().enabled) return enqueue(() => update(view, receivedAt));
+    },
   };
 }

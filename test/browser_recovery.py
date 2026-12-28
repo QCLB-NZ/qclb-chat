@@ -50,18 +50,72 @@ def test_recovery(browser, url, password):
     original.click('#backup-open')
     original.context.set_offline(True)
 
-    def verify_backup(file_bytes, secret, expected):
-        original.set_input_files('#backup-file', {'name':'david.json','mimeType':'application/json','buffer':file_bytes})
-        original.fill('#backup-password', secret)
-        original.click('#backup-check')
-        expect(original.locator('#backup-result')).to_contain_text(expected)
-        expect(original.locator('#backup-password')).to_have_value('')
+    result = original.locator('#backup-result')
+    unlock = original.locator('#backup-password')
+    check = original.locator('#backup-check')
 
-    verify_backup(b'{}', password, '不是有效')
-    verify_backup(json.dumps({**json.loads(backup),'username':'someone'}).encode(), password, '其他账号')
-    verify_backup(backup, 'wrong-unlock-password', '解锁失败')
+    def select_backup(file_bytes):
+        original.set_input_files('#backup-file', {'name':'david.json','mimeType':'application/json','buffer':file_bytes})
+
+    def delay_read():
+        original.evaluate('''() => {
+            const input = document.querySelector('#backup-file');
+            const change = input.onchange;
+            input.onchange = event => {
+                input.onchange = change;
+                window.delayedCheck = change.call(input, event);
+            };
+            const read = File.prototype.text;
+            File.prototype.text = function() {
+                File.prototype.text = read;
+                return new Promise(resolve => { window.resumeRead = () => resolve(read.call(this)); });
+            };
+        }''')
+        select_backup(backup)
+        expect(result).to_contain_text('正在本机检查')
+        expect(check).to_be_disabled()
+
+    def resume_read():
+        original.evaluate('''async () => {
+            window.resumeRead();
+            await window.delayedCheck;
+        }''')
+
+    expect(unlock).to_be_disabled()
+    delay_read()
+    select_backup(b'{}')
+    expect(result).to_contain_text('不是有效')
+    resume_read()
+    expect(result).to_contain_text('不是有效')
+    expect(check).to_be_disabled()
+    delay_read()
+    original.click('#backup-close')
+    original.click('#account-open')
+    original.click('#backup-open')
+    resume_read()
+    expect(result).to_be_empty()
+    expect(unlock).to_be_disabled()
+
+    select_backup(backup)
+    expect(result).to_contain_text('仍需输入解锁口令')
+    unlock.fill(password)
+    select_backup(json.dumps({**json.loads(backup),'username':'someone'}).encode())
+    expect(result).to_contain_text('其他账号')
+    expect(unlock).to_have_value('')
+    expect(check).to_be_disabled()
+    select_backup(backup)
+    expect(result).to_contain_text('指纹匹配')
     expect(original.locator('#backup-warn')).to_be_visible()
-    verify_backup(backup, password, '验证通过')
+    unlock.fill('wrong-unlock-password')
+    check.click()
+    expect(result).to_contain_text('解锁失败')
+    expect(unlock).to_have_value('')
+    expect(original.locator('#backup-warn')).to_be_visible()
+    unlock.fill(password)
+    check.click()
+    expect(result).to_contain_text('验证通过')
+    expect(unlock).to_have_value('')
+    expect(check).to_be_disabled()
     original.click('#backup-close')
     original.context.set_offline(False)
     expect(original.locator('#backup-warn')).to_be_hidden()
@@ -111,6 +165,11 @@ def test_recovery(browser, url, password):
     assert not updates
     expect(original.locator('#me-fp')).to_have_text(old_fp)
 
+    # A pending file read must not survive revocation of the original session.
+    original.click('#account-open')
+    original.click('#backup-open')
+    delay_read()
+
     # The server committed the change but the client missed its acknowledgement.
     new.reload()
     new.route('**/api/keys', lose_success_reply, times=1)
@@ -118,6 +177,10 @@ def test_recovery(browser, url, password):
     expect(new.locator('#auth-msg')).to_contain_text('未确认')
     assert pending(new) == 1
     expect(original.locator('#auth-view')).to_be_visible()
+    resume_read()
+    expect(original.locator('#backup-dialog')).to_be_hidden()
+    expect(result).to_be_empty()
+    expect(check).to_be_disabled()
     new.reload()
     authenticate(new)
     expect(new.locator('#connection')).to_contain_text('已连接')
@@ -125,8 +188,7 @@ def test_recovery(browser, url, password):
     new.click('#account-open')
     new.click('#backup-open')
     new.set_input_files('#backup-file', {'name':'old.json','mimeType':'application/json','buffer':backup})
-    new.fill('#backup-password', password)
-    new.click('#backup-check')
+    expect(new.locator('#backup-check')).to_be_disabled()
     expect(new.locator('#backup-result')).to_contain_text('指纹不一致')
     new.click('#backup-close')
     expect(new.locator('#backup-warn')).to_be_visible()
