@@ -531,6 +531,16 @@ function forgetUpload(id) {
   if (uploads.get(id)?.clientId) removeCheckpoint(progressFile(id));
   uploads.delete(id);
 }
+// A failed PUT can leave an unconfirmed tail. It is safe to overwrite it,
+// but never resume past missing bytes or bind an oversized ciphertext.
+function hasUploadPrefix(id, u) {
+  const file = filePath(id);
+  const info = fs.lstatSync(file, { throwIfNoEntry:false });
+  if (info?.isFile() && info.size >= u.offset && info.size <= u.size) return true;
+  if (info?.isFile()) fs.unlinkSync(file);
+  forgetUpload(id);
+  return false;
+}
 function resumeUploads() {
   // A process may have stopped just after committing a message or a recall.
   // Linked files always take precedence over leftover upload state.
@@ -597,7 +607,7 @@ const attachmentRoutes = {
     if (typeof clientId !== 'string' || !filePattern.test(clientId)) throw new HttpError(400, '消息编号无效');
     for (const [id, u] of uploads) {
       if (u.clientId !== clientId || u.username !== username || Date.now() - u.at >= uploadTTL) continue;
-      if (!fs.existsSync(filePath(id))) { forgetUpload(id); continue; }
+      if (!u.busy && !hasUploadPrefix(id, u)) continue;
       if (size !== u.size || u.fileVersion !== fileVersion) throw new HttpError(409, '附件大小或格式已变化');
       return progress(id, u);
     }
@@ -616,6 +626,7 @@ const attachmentRoutes = {
       throw uploadError('UPLOAD_OFFSET', '请重新确认上传进度');
     const length = Math.min(chunkSize, u.size - u.offset);
     if (Number(req.headers['content-length']) !== length) throw new HttpError(400, '分片大小不正确');
+    if (!hasUploadPrefix(id, u)) throw uploadError('UPLOAD_EXPIRED', '附件不可用，请重新上传');
     u.busy = true;
     try {
       const handle = await fs.promises.open(filePath(id), 'r+');
@@ -1385,11 +1396,11 @@ const routes = {
     }
     if (file !== undefined) {
       const upload = uploads.get(file);
-      if (upload?.username !== from || Date.now() - upload.at >= uploadTTL || !fs.existsSync(filePath(file))) {
+      if (upload?.username !== from || Date.now() - upload.at >= uploadTTL ||
+          (upload.clientId ? !upload.busy && !hasUploadPrefix(file, upload) : !fs.existsSync(filePath(file)))) {
         throw uploadError('UPLOAD_EXPIRED', '附件已过期，请重新发送');
       }
-      if (upload.clientId && (upload.clientId !== clientId || upload.busy || upload.offset !== upload.size ||
-          fs.statSync(filePath(file)).size !== upload.size))
+      if (upload.clientId && (upload.clientId !== clientId || upload.busy || upload.offset !== upload.size))
         throw uploadError('UPLOAD_INCOMPLETE', '请完成当前消息的附件上传');
       if (upload.fileVersion === 2) payload.fileVersion = 2;
     }

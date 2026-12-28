@@ -77,6 +77,28 @@ export async function testUploadRestarts({ api, check, alice, bob, keys, pair, r
   check('残留断点不能删除已绑定附件，收件人解密结果逐字节一致',
     !fs.existsSync(record(id)) && (await cancel(id)).status === 409 &&
     Buffer.from(await Q.openBytes(payload.attachment, await file.arrayBuffer(), context)).equals(bytes));
+  // Damage on disk while the process is still running must not create a
+  // sparse ciphertext when the next request writes at the old offset.
+  for (const stage of ['POST', 'PUT', 'bind']) {
+    const key = randomUUID();
+    const init = (await begin(key)).data;
+    const put = (offset, body) => fetch(base() + endpoint + '?id=' + init.id + '&offset=' + offset,
+      { method:'PUT', headers, body });
+    check(stage + ' 场景首片已确认', (await put(0, ct.slice(0, chunkSize))).ok);
+    if (stage === 'bind') check('绑定前上传完成', (await put(chunkSize, ct.slice(chunkSize))).ok);
+    fs.truncateSync(dataPath(init.id), chunkSize - 1);
+    if (stage === 'PUT') {
+      const result = await put(chunkSize, ct.slice(chunkSize));
+      check('拒绝在缺损前缀后继续写入', result.status === 409 && (await result.json()).code === 'UPLOAD_EXPIRED');
+    } else if (stage === 'bind') {
+      const result = await api('POST', '/api/messages', { ...body, clientId:key, file:init.id }, alice.token);
+      check('拒绝绑定截短的密文并允许重新上传', result.status === 409 && result.data.code === 'UPLOAD_EXPIRED');
+    }
+    const fresh = (await begin(key)).data;
+    check(stage + ' 检出断点损坏后清理旧进度并从零开始', fresh.id !== init.id && fresh.offset === 0 &&
+      !fs.existsSync(record(init.id)) && !fs.existsSync(dataPath(init.id)));
+    await cancel(fresh.id);
+  }
   const extra = (await begin(randomUUID())).data.id;
   await cancel(extra);
   check('放弃上传同时移除进度和密文', !fs.existsSync(record(extra)) && !fs.existsSync(dataPath(extra)));
