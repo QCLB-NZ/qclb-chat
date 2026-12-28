@@ -126,7 +126,7 @@ test('draft store is opt-in, drops expired or changed threads, and cancels obsol
 test('queued drafts respect saves and removals from another tab for the same peer', async () => {
   const map = new Map(), user = 'alice', key = draftKey(user);
   const storage = { getItem:k => map.get(k) ?? null, setItem:(k,v) => map.set(k,v), removeItem:k => map.delete(k) };
-  const options = { user, identity:await generateIdentity(), storage, binding:p => p, warn:assert.fail };
+  const options = { user, identity:await generateIdentity(), storage, locks:null, binding:p => p, warn:assert.fail };
   const statuses = new Map();
   const tab = localDrafts({ ...options, status:(peer, message) => statuses.set(peer, message) });
   const other = localDrafts({ ...options, status:() => {} });
@@ -167,6 +167,44 @@ test('queued drafts respect saves and removals from another tab for the same pee
   await tab.flush();
   assert.equal((await other.restore()).get('bob'), 'edited after conflict');
   assert.equal(statuses.get('bob'), '已加密保存文字草稿');
+});
+
+test('draft saves recheck the account record and cancellation after acquiring the Web Lock', async () => {
+  const user = 'alice', key = draftKey(user), map = new Map(), statuses = [];
+  const storage = { getItem:k => map.get(k) ?? null, setItem:(k,v) => map.set(k,v), removeItem:k => map.delete(k) };
+  // Hold all encrypted writes until all tabs have requested the same exclusive lock.
+  const queue = [];
+  let ready;
+  const waiting = new Promise(resolve => { ready = resolve; });
+  const locks = { request:(name, commit) => new Promise(resolve => {
+    queue.push({ name, grant:() => resolve(commit()) });
+    if (queue.length === 4) ready();
+  }) };
+  const options = { user, identity:await generateIdentity(), storage, locks, binding:p => p, warn:assert.fail };
+  const tabs = ['first', 'second', 'closed'].map(label => localDrafts({ ...options,
+    status:(peer, message) => statuses.push({ label, peer, message }) }));
+  const [first, second, closed] = tabs;
+  first.enable();
+  first.save('bob', 'first');
+  second.save('bob', 'second');
+  first.save('carol', 'sent');
+  closed.save('dave', 'obsolete');
+  const pending = Promise.all(tabs.map(tab => tab.flush()));
+  await waiting;
+  assert.deepEqual(queue.map(entry => entry.name), [key, key, key, key]);
+  assert.deepEqual(JSON.parse(map.get(key)).rows, []);
+  first.forget('carol');
+  closed.close();
+  for (const entry of queue) entry.grant();
+  await pending;
+  const saved = statuses.filter(entry => entry.message === '已加密保存文字草稿');
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].peer, 'bob');
+  assert.deepEqual([...(await first.restore())], [['bob', saved[0].label]]);
+  const conflicts = statuses.filter(entry => /其他标签页.*未保存/.test(entry.message));
+  assert.equal(conflicts.length, 1);
+  assert.equal(conflicts[0].peer, 'bob');
+  assert.notEqual(conflicts[0].label, saved[0].label);
 });
 
 test('a resumed file sends only the remaining bytes and verifies each acknowledgement', async () => {
