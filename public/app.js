@@ -2431,16 +2431,19 @@ async function init() {
   window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); S.installPrompt = e; refreshBanners(); });
   window.addEventListener('appinstalled', () => { S.installPrompt = null; refreshBanners(); });
   // Focus and back/forward cache restores can occur without a visibility change.
-  window.addEventListener('focus', () => uploadStore?.expireDue());
+  function expireOnWake() {
+    inbox.expireDue();
+    uploadStore?.expireDue();
+  }
+  window.addEventListener('focus', expireOnWake);
   window.addEventListener('pageshow', event => {
-    if (event.persisted) uploadStore?.expireDue();
+    if (event.persisted) expireOnWake();
   });
   // 从后台切回：安卓会冻结后台页面导致长轮询挂死，立即重建
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) return pauseVoices();
     if (!S.me) return;
-    inbox.expireDue();
-    uploadStore?.expireDue();
+    expireOnWake();
     if (uploadStore?.enabled()) S.checkSavedUploads = true;
     pollLoop();
     markRead();
