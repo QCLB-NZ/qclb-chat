@@ -1479,9 +1479,12 @@ function clearUrls() {
   urls.clear();
 }
 function pauseVoices(except) {
-  for (const player of $('messages').querySelectorAll('audio')) {
+  for (const player of document.querySelectorAll('#messages audio, #voice-preview')) {
     if (player !== except && !player.paused) player.pause();
   }
+}
+function onVoicePlay({ currentTarget:player }) {
+  if (!player.paused && player.isConnected) pauseVoices(player);
 }
 function playbackSpeeds(player) {
   const speeds = document.createElement('div');
@@ -1552,10 +1555,7 @@ function addAttachment(b, m) {
         player.controls = true;
         player.src = url;
         player.onerror = () => { if (player.isConnected) toast('当前浏览器无法播放，请保存后收听'); };
-        player.onplay = () => {
-          if (player.paused || !player.isConnected) return;
-          pauseVoices(player);
-        };
+        player.onplay = onVoicePlay;
         btn.before(player, playbackSpeeds(player));
       }
       const save = () => {
@@ -2446,6 +2446,7 @@ async function init() {
   $('group-cancel').onclick = () => $('group-dialog').close();
   $('group-leave').onclick = leaveGroup;
   $('group-form').onsubmit = saveGroup;
+  $('voice-preview').onplay = onVoicePlay;
   cancelVoice = initVoice({ attach:file => updateDraft({ file }), toast });
   $('reaction-close').onclick = $('reaction-dialog').oncancel = closeReactions;
   $('attach').onclick = () => $('file').click();
