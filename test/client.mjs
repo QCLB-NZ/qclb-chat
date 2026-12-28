@@ -4,7 +4,8 @@ import { applyReaction, canReference, counts, makeReaction } from '../public/rea
 import { quoteFor, replyReference, quotedMessage } from '../public/quotes.js';
 import { initGroupInbox } from '../public/group-inbox.js';
 import { draftKey, localDrafts } from '../public/drafts.js';
-import { generateIdentity, sealDraft, openDraft, openSnapshot } from '../public/qcrypto.js';
+import { backupEnvelope, readBackup } from '../public/backup.js';
+import { generateIdentity, wrapIdentity, unwrapIdentity, sealDraft, openDraft, openSnapshot } from '../public/qcrypto.js';
 import { uploadChunks } from '../public/upload.js';
 import { browserNotices } from '../public/notifications.js';
 import { preferenceKey, readPreferences, savePreference, notificationText } from '../public/preferences.js';
@@ -396,4 +397,50 @@ test('inbox expires in deadline order, reschedules after clock correction and ca
   inbox.sync([]);
   assert.equal(timers.size, 0);
   assert.equal(nodes['invites-open'].hidden, true);
+});
+
+async function sampleBackup() {
+  const { privateKey, pubJwk } = await generateIdentity();
+  return wrapIdentity(privateKey, pubJwk, 'alice', 'test-only');
+}
+
+test('backup file size is checked before reading and includes exactly 16 KiB', async t => {
+  const backup = await sampleBackup();
+  const text = JSON.stringify(backup).padEnd(16384);
+  assert.deepEqual(await readBackup(new Blob([text])), backup);
+  const oversized = new Blob([text, ' ']);
+  const read = t.mock.method(oversized, 'text');
+  await assert.rejects(readBackup(oversized), /请选择有效的 QCLB 密钥备份文件/);
+  assert.equal(read.mock.callCount(), 0);
+  await assert.rejects(readBackup(null), /请选择有效的 QCLB 密钥备份文件/);
+});
+
+test('backup import rejects malformed JSON and invalid envelope fields', async () => {
+  const backup = await sampleBackup();
+  const invalid = /不是有效的 QCLB 密钥备份文件/;
+  for (const text of ['', '{', 'null', '[]']) {
+    await assert.rejects(readBackup(new Blob([text])), invalid);
+  }
+  for (const change of [
+    { v:2 }, { proto:'unknown' }, { iter:1 }, { username:' Alice ' }, { username:123 },
+    { pub:null }, { pub:{ ...backup.pub, d:'unexpected' } }, { pub:{ ...backup.pub, crv:'P-384' } },
+    { pub:{ ...backup.pub, x:'short' } }, { pub:{ ...backup.pub, y:'+'.repeat(43) } },
+    { salt:backup.iv }, { iv:backup.salt }, { ct:backup.iv }, { ct:'!' }, { ct:'A'.repeat(4100) },
+  ]) {
+    const input = { ...backup, ...change };
+    assert.throws(() => backupEnvelope(input));
+    await assert.rejects(readBackup(new Blob([JSON.stringify(input)])), invalid);
+  }
+});
+
+test('backup export strips extra fields and v1 files without a timestamp still unlock', async () => {
+  const backup = await sampleBackup();
+  const input = { ...backup, extra:'discard', pub:{ ...backup.pub, ext:true, key_ops:[] } };
+  assert.deepEqual(backupEnvelope(input), backup);
+  assert.equal(backupEnvelope({ ...input, createdAt:'invalid' }).createdAt, undefined);
+  delete input.createdAt;
+  const restored = await readBackup(new Blob([JSON.stringify(input)]));
+  assert.deepEqual(restored, { ...backup, createdAt:undefined });
+  const identity = await unwrapIdentity(restored, 'alice', 'test-only');
+  assert.deepEqual(identity.pubJwk, backup.pub);
 });
