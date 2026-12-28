@@ -172,11 +172,12 @@ async function onAuthSubmit(ev) {
   let registered = false;
   try {
     if (S.mode === 'register') {
-      await withBusy(() => register(username, password, invite));
-      // The account and local identity are confirmed. Retry only the login.
-      registered = true;
-      $('f-invite').value = '';
-      setMode('login');
+      await withBusy(() => register(username, password, invite, () => {
+        // The account exists even if moving the staged identity into place fails.
+        registered = true;
+        $('f-invite').value = '';
+        setMode('login');
+      }));
     }
     await withBusy(() => login(username, password));
   } catch (e) {
@@ -217,7 +218,7 @@ function storeIdentity(blob, changed) {
     throw new Error('本机保存密钥失败。请释放存储空间后重新登录，不要清除本站数据。');
   }
 }
-async function publishIdentity(blob, request) {
+async function publishIdentity(blob, request, onConfirmed) {
   const key = pendingIdentity(blob.username, blob.pub);
   try { localStorage.setItem(key, JSON.stringify(blob)); }
   catch { throw new Error('本机存储空间不足或不可用，未向服务器提交新密钥'); }
@@ -232,6 +233,7 @@ async function publishIdentity(blob, request) {
     }
     throw new Error('未确认密钥保存结果。请在此浏览器重新登录，暂勿清除本站数据。');
   }
+  onConfirmed?.();
   storeIdentity(blob, true);
 }
 
@@ -268,14 +270,14 @@ function confirmKeyChange(username, serverFp, localFp) {
   });
 }
 
-async function register(username, password, invite) {
+async function register(username, password, invite, onConfirmed) {
   if (localStorage.getItem(LS_ID(username)) &&
       !confirm(`本浏览器已存有 ${username} 的私钥，继续注册将覆盖它。确定？`)) throw new Error('已取消');
   const id = await Q.generateIdentity();
   const blob = await Q.wrapIdentity(id.privateKey, id.pubJwk, username, password);
   const auth = await Q.deriveAuth(username, password);
   await publishIdentity(blob, () => api('POST', '/api/register',
-    { username, auth, pubKey: id.pubJwk, invite }, AbortSignal.timeout(30000)));
+    { username, auth, pubKey: id.pubJwk, invite }, AbortSignal.timeout(30000)), onConfirmed);
 }
 
 async function login(username, password) {
