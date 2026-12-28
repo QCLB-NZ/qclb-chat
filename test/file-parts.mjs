@@ -113,6 +113,37 @@ test('resumption rejects unknown offsets, restarts with fresh keys and checks ev
   assert.notEqual(before.parts[16].key, after.parts[16].key);
 });
 
+test('a conflicting PUT chunk size stops progress until a fresh POST confirms the offset', async () => {
+  for (const large of [false, true]) {
+    const { options, positions, data, remote } = setup();
+    const upload = large ? uploadParts : uploadChunks;
+    if (!large) {
+      remote.fileVersion = undefined;
+      remote.size = chunk + 17;
+      options.ct = new Uint8Array(remote.size);
+      options.expectedChunkSize = chunk;
+    }
+    const request = async (method, path, body) => {
+      if (!large && method === 'POST') return { ...remote };
+      return options.request(method, path, body);
+    };
+    await assert.rejects(upload({ ...options, request:async (...args) => {
+      const ack = await request(...args);
+      if (args[0] === 'PUT') ack.chunkSize = chunk / 2;
+      return ack;
+    } }), /进度/);
+    assert.deepEqual(positions, [0]);
+    assert.equal(data.length, 1);
+    const first = data[0];
+    const result = await upload({ ...options, request });
+    assert.equal(large ? result.id : result, remote.id);
+    assert.equal(positions[1], chunk);
+    assert.equal(positions.at(-1), remote.size);
+    assert.equal(data[0], first);
+    if (large) assert.ok(validParts(result));
+  }
+});
+
 test('malformed manifests and responses, mixed blocks and a wrong message context cannot yield a file', async () => {
   const { options, data } = setup();
   const attachment = await uploadParts(options);
