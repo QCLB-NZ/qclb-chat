@@ -150,14 +150,17 @@ def run(browser, base, data, source):
     def after_sleep(action):
         # Simulate a suspended mobile page. Its wall clock advanced, while
         # scheduled timer callbacks have not yet had a chance to run.
-        b.evaluate("""action => {
+        assert b.evaluate("""action => {
           const saved = Date.now;
           Date.now = () => saved() + 120001;
           try {
             if (action === 'foreground') document.dispatchEvent(new Event('visibilitychange'));
+            else if (action === 'pageshow') window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted:true }));
+            else if (action === 'focus') window.dispatchEvent(new Event('focus'));
             else document.querySelector('.file-transfer button').click();
+            return document.querySelector('.file-transfer button').textContent;
           } finally { Date.now = saved; }
-        }""", action)
+        }""", action) == '下载文件'
         expect(button).to_have_text('下载文件')
         expect(b.locator('.file-transfer progress')).not_to_be_visible()
 
@@ -175,6 +178,16 @@ def run(browser, base, data, source):
         assert '再保留 60 秒' in transfer.evaluate('''el => {
           window.now += 59500;
           document.dispatchEvent(new Event('visibilitychange'));
+          return el.textContent;
+        }''')
+        assert '再保留 50 秒' in transfer.evaluate('''el => {
+          window.now += 10000;
+          window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted:true }));
+          return el.textContent;
+        }''')
+        assert '再保留 40 秒' in transfer.evaluate('''el => {
+          window.now += 10000;
+          window.dispatchEvent(new Event('focus'));
           return el.textContent;
         }''')
         with b.expect_request('**/api/files?message=*&part=1'):
@@ -227,7 +240,7 @@ def run(browser, base, data, source):
         b.evaluate('Date.now = window.realNow; delete window.realNow')
     mode = 'hold'
 
-    for action in ('foreground', 'continue'):
+    for action in ('foreground', 'pageshow', 'focus', 'continue'):
         pause_second()
         pause.click()
         expect(resume).to_be_visible()
@@ -284,8 +297,15 @@ def run(browser, base, data, source):
     expect(button).to_have_text('重新保存')
     after_sleep('save')
     assert saved == [source.name]
-    # Return to the conversation to discard the verified Blob, then recall
-    # while a second transfer is waiting for another block.
+    for count, action in enumerate(('pageshow', 'focus'), start=2):
+        requests.clear()
+        with b.expect_download():
+            button.click()
+        expect(button).to_have_text('重新保存')
+        after_sleep(action)
+        assert saved == [source.name] * count
+
+    # Recall while a new transfer is waiting for another block.
     b.click('#btn-back')
     b.click('[data-thread=first]')
     mode = 'hold'
@@ -295,7 +315,7 @@ def run(browser, base, data, source):
     expect(b.locator('.recalled')).to_contain_text('first撤回')
     held.pop().abort()
     expect(b.locator('.file-transfer')).to_have_count(0)
-    assert requests == [0, 1] and saved == [source.name] and not errors, errors
+    assert requests == [0, 1] and saved == [source.name] * 3 and not errors, errors
     assert not list((data / 'attachments').iterdir())
     print('large encrypted attachment, lost ACK, corruption, retry, mobile cancellation and recall OK', flush=True)
 
