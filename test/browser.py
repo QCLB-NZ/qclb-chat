@@ -1173,6 +1173,9 @@ def test_registration_retry(browser, url):
     page.keyboard.press('Enter')
     expect(page.locator('#connection')).to_contain_text('已连接')
     assert attempts == ['register', 'login', 'login']
+    # The legacy config above omits groupModeration.
+    page.click('#create-group')
+    expect(page.locator('#leaders-only')).to_be_hidden()
     page.close()
 
 

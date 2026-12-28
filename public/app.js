@@ -2134,15 +2134,17 @@ async function inviteMember(name) {
 function updateMemberList() {
   const query = $('member-search').value.trim();
   const selectedOnly = $('selected-only').getAttribute('aria-pressed') === 'true';
+  const leadersOnly = $('leaders-only').getAttribute('aria-pressed') === 'true';
   const mutedOnly = $('muted-only').getAttribute('aria-pressed') === 'true';
-  const { visible, checked, added, removed } = memberControls.filter(query, selectedOnly, mutedOnly);
+  const { visible, checked, added, removed } = memberControls.filter(query, selectedOnly, mutedOnly, leadersOnly);
   const summary = [$('selected-only').hidden ? `共 ${checked} 人` : `已选 ${checked}/24 人`];
   if (added) summary.push(`待添加 ${added} 人`);
   if (removed) summary.push(`待移除 ${removed} 人`);
   $('member-count').textContent = summary.join(' · ');
-  const empty = mutedOnly ? (query || selectedOnly ? '没有符合条件的已禁言成员' : '暂无已禁言成员') :
+  const empty = leadersOnly ? '没有符合条件的群主或管理员' :
+    mutedOnly ? (query || selectedOnly ? '没有符合条件的已禁言成员' : '暂无已禁言成员') :
     selectedOnly ? '已选成员中没有匹配的账号' : '未找到匹配的账号';
-  $('member-results').textContent = !query && !mutedOnly ? '' : visible ? `找到 ${visible} 个账号` : empty;
+  $('member-results').textContent = !query && !mutedOnly && !leadersOnly ? '' : visible ? `找到 ${visible} 个账号` : empty;
 }
 function groupDialog(g) {
   editing = g;
@@ -2157,6 +2159,8 @@ function groupDialog(g) {
   $('group-save').hidden = !editable;
   $('group-leave').hidden = editable || !S.config.groupLeave;
   const enabled = !!S.config.groupModeration;
+  $('leaders-only').hidden = !enabled || !!g?.invalid;
+  $('leaders-only').setAttribute('aria-pressed', 'false');
   $('muted-only').hidden = !enabled || !g || g.invalid || !(editable || g.admins?.includes(S.me));
   $('muted-only').setAttribute('aria-pressed', 'false');
   $('group-policy').textContent = enabled && editable ?
@@ -2469,7 +2473,7 @@ async function init() {
     updateMemberList();
     $('members').scrollTop = 0;
   };
-  $('muted-only').onclick = $('selected-only').onclick = event => {
+  $('leaders-only').onclick = $('muted-only').onclick = $('selected-only').onclick = event => {
     const button = event.currentTarget;
     button.setAttribute('aria-pressed', String(button.getAttribute('aria-pressed') !== 'true'));
     updateMemberList();
