@@ -82,7 +82,7 @@ def test_upload_resume(browser, base, data):
             sender.wait_for_timeout(50)
         assert len(held) == 1
 
-    def hold_upload(source, caption):
+    def hold_upload(source, caption, saved=True):
         nonlocal mode
         mode = 'block'
         history.clear()
@@ -93,7 +93,8 @@ def test_upload_resume(browser, base, data):
         sender.click('#send-btn')
         wait_held()
         assert offsets == [0, chunk]
-        expect(sender.locator('#queue')).to_contain_text('已存续传副本')
+        if saved:
+            expect(sender.locator('#queue')).to_contain_text('已存续传副本')
 
     def interrupt(source, caption, between=None, pause=False):
         nonlocal mode
@@ -327,6 +328,7 @@ def test_upload_resume(browser, base, data):
         picker = sender.locator('#resume-dialog')
         expect(picker).to_be_visible()
         expect(picker.locator('#resume-list button')).to_have_count(2)
+        expect(picker.locator('time')).to_have_count(2)
         expect(picker).not_to_contain_text(small.name)
         expect(picker).not_to_contain_text('second conversation')
         assert picker.evaluate('el => el.scrollWidth <= el.clientWidth')
@@ -352,6 +354,56 @@ def test_upload_resume(browser, base, data):
         assert deletion.value.ok
         expect(sender.locator('#queue')).to_be_empty()
         assert not list((data / 'upload-progress').glob('*.json'))
+        # Fill both saved slots in the group and pause a tab-only upload
+        # in the direct chat. Expiry must update the open picker in place.
+        sender.set_viewport_size({'width':320, 'height':640})
+        for index in range(3):
+            if index == 2:
+                sender.click('#btn-back')
+                direct.click()
+            hold_upload(small, 'private picker caption', saved=index < 2)
+            sender.locator('#queue').get_by_text('暂停', exact=True).click()
+            held.pop().abort()
+            mode = ''
+            if index == 1:
+                times = sender.locator('.paused-upload time')
+                expect(times).to_have_count(2)
+                deadlines = sorted(times.evaluate_all('els => els.map(el => el.dateTime)'))
+                assert deadlines[0] < deadlines[1]
+        sender.click('#btn-back')
+        inbox.click()
+        choice = picker.get_by_role('button', name='Resume group 群聊 · 2 件')
+        choice.focus()
+        expect(picker).not_to_contain_text(small.name)
+        expect(picker).not_to_contain_text('private picker caption')
+        for deadline in deadlines:
+            expect(picker.locator('time')).to_have_count(1)
+            expiry = choice.locator('time')
+            expect(expiry).to_have_attribute('datetime', deadline)
+            clock = sender.evaluate('t => new Date(t).toTimeString().slice(0, 8)', deadline)
+            expect(expiry).to_have_text(f'本机副本最早 {clock} 到期')
+            assert picker.evaluate('el => el.scrollWidth <= el.clientWidth')
+            assert expiry.evaluate('el => el.scrollWidth <= el.clientWidth')
+            sender.evaluate("""t => {
+              const now = Date.now;
+              try {
+                Date.now = () => Date.parse(t);
+                window.dispatchEvent(new FocusEvent('focus'));
+              } finally { Date.now = now; }
+            }""", deadline)
+            expect(choice).to_be_focused()
+        expect(picker.locator('time')).to_have_count(0)
+        choice.click()
+        for index, remaining in enumerate((2, 1, 1)):
+            if index == 2:
+                sender.click('#btn-back')
+                inbox.click()
+            expect(sender.locator('.paused-upload')).to_have_count(remaining)
+            with sender.expect_response(deleting) as deletion:
+                sender.locator('.paused-upload').first.get_by_text('放弃', exact=True).click()
+            assert deletion.value.ok
+        confirm_removed()
+        sender.set_viewport_size({'width':360, 'height':640})
         # A changed roster revokes this queued destination even with an open page.
         sender.click('#btn-back')
         group.click()

@@ -44,6 +44,18 @@ def test_invites(owner, member, target):
             page.clock.set_system_time(datetime.now(timezone.utc))
             page.context.set_offline(False)
 
+    # Simulate a suspended timer without advancing the server or firing visibilitychange.
+    def expire_on_wake(page, event):
+        assert page.evaluate("""event => {
+            const now = Date.now;
+            try {
+                Date.now = () => now() + 25 * 3600 * 1000;
+                window.dispatchEvent(event === 'focus' ? new FocusEvent('focus') :
+                    new PageTransitionEvent('pageshow', { persisted:true }));
+                return document.querySelector('#invites-open').hidden;
+            } finally { Date.now = now; }
+        }""", event), event
+
     target.set_viewport_size({'width':320, 'height':600})
     invite()
     owner.click('#invites-open')
@@ -55,6 +67,25 @@ def test_invites(owner, member, target):
     target.locator('#invites-list').get_by_text('拒绝').click()
     expect(owner.locator('#invites-open')).not_to_be_visible()
     expect(target.locator('#invites-open')).not_to_be_visible()
+
+    invite()
+    expire_on_wake(target, 'focus')
+    expect(target.locator('#invites-dialog')).to_be_hidden()
+    expect(target.locator('#invites-list')).to_be_empty()
+    owner.click('#invites-open')
+    owner.locator('#invites-list').get_by_text('撤回邀请').click()
+    expect(owner.locator('#invites-open')).to_be_hidden()
+    invite()
+    owner.click('#group-edit')
+    action = owner.locator('[data-member=carol] .invite-action')
+    expect(action).to_have_text('已邀请')
+    expire_on_wake(owner, 'pageshow')
+    expect(action).to_have_text('邀请')
+    expect(action).to_be_enabled()
+    owner.click('#group-cancel')
+    target.locator('#invites-list').get_by_text('拒绝').click()
+    expect(target.locator('#invites-open')).to_be_hidden()
+    print('invitation expiry on focus and BFCache restore OK', flush=True)
 
     target.clock.install(time=datetime.now(timezone.utc) + timedelta(hours=2))
     invite()
