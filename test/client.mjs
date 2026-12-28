@@ -4,7 +4,8 @@ import { applyReaction, canReference, counts, makeReaction } from '../public/rea
 import { quoteFor, replyReference, quotedMessage } from '../public/quotes.js';
 import { initGroupInbox } from '../public/group-inbox.js';
 import { draftKey, localDrafts } from '../public/drafts.js';
-import { generateIdentity, sealDraft, openDraft, openSnapshot } from '../public/qcrypto.js';
+import { backupEnvelope, readBackup } from '../public/backup.js';
+import { generateIdentity, wrapIdentity, unwrapIdentity, sealDraft, openDraft, openSnapshot } from '../public/qcrypto.js';
 import { uploadChunks } from '../public/upload.js';
 import { browserNotices } from '../public/notifications.js';
 import { preferenceKey, readPreferences, savePreference, notificationText } from '../public/preferences.js';
@@ -232,7 +233,9 @@ test('a resumed file sends only the remaining bytes and verifies each acknowledg
 
 function notificationTab(reg, client) {
   const opened = [];
+  let before = 0;
   const queue = browserNotices({
+    historyBefore:() => before,
     registration:() => reg, visible:() => false, identifyWindow:async () => client,
     open:name => { opened.push(name); return true; },
   });
@@ -242,7 +245,7 @@ function notificationTab(reg, client) {
       ports:[{ postMessage:ok => { result = ok; } }] });
     return result;
   }
-  return { ...queue, opened, click };
+  return { ...queue, opened, click, sweep(time) { before = time; queue.expire(); } };
 }
 function notificationRegistration() {
   const items = new Map();
@@ -257,15 +260,28 @@ function notificationRegistration() {
   };
 }
 
+function delayFirstNotification(reg) {
+  let release, started;
+  const waiting = new Promise(resolve => { started = resolve; });
+  const paused = new Promise(resolve => { release = resolve; });
+  const show = reg.showNotification;
+  let old;
+  reg.showNotification = async (title, info) => {
+    if (!old) { old = info; started(); await paused; }
+    return show(title, info);
+  };
+  return { waiting, release, route:() => old.data.route };
+}
+
 test('notification routes are tab-local, single-use and replaced by the newest unread message', async () => {
   const reg = notificationRegistration();
   const first = notificationTab(reg, 'tab1'), second = notificationTab(reg, 'tab2');
-  await first.show('bob', 1, 'hidden', true);
-  await second.show('bob', 1, 'hidden', true);
+  await first.show('bob', { id:1, ts:1 }, 'hidden', true);
+  await second.show('bob', { id:1, ts:1 }, 'hidden', true);
   const [one, two] = reg.items.values();
   assert.notEqual(one.tag, two.tag);
   assert.equal(JSON.stringify(one).includes('bob'), false);
-  await first.show('bob', 3, 'hidden', true);
+  await first.show('bob', { id:3, ts:3 }, 'hidden', true);
   const latest = reg.items.get(one.tag);
   assert.notEqual(one.data.route, latest.data.route);
   assert.equal(first.click(one.data.route), false);
@@ -283,26 +299,47 @@ test('notification routes are tab-local, single-use and replaced by the newest u
   assert.equal(second.click(two.data.route), false);
 });
 
+test('retention invalidates expired notices and routes while preserving replacements at the cutoff', async () => {
+  const reg = notificationRegistration();
+  const tab = notificationTab(reg, 'tab');
+  await tab.show('bob', { id:1, ts:90 }, 'bob');
+  await tab.show('g:team', { id:2, ts:95 }, 'team');
+  await tab.show('g:team', { id:3, ts:100 }, 'team');
+  const [old, latest] = reg.items.values();
+  tab.sweep(100);
+  assert.equal(tab.click(old.data.route), false);
+  await tab.show('bob', { id:4, ts:99 }, 'late');
+  assert.deepEqual([...reg.items.values()], [latest]);
+  assert.equal(tab.click(latest.data.route), true);
+  assert.deepEqual(tab.opened, ['g:team']);
+});
+
+test('retention during OS delivery closes the late notice without dismissing a fresh one', async () => {
+  const reg = notificationRegistration();
+  const tab = notificationTab(reg, 'tab');
+  const delay = delayFirstNotification(reg);
+  const pending = tab.show('bob', { id:1, ts:10 }, 'old');
+  await delay.waiting;
+  tab.sweep(11);
+  assert.equal(tab.click(delay.route()), false);
+  await tab.show('bob', { id:2, ts:11 }, 'new');
+  delay.release();
+  await pending;
+  assert.deepEqual([...reg.items.values()].map(n => n.body), ['new']);
+});
+
 test('late OS notifications are closed on logout without touching a different login', async () => {
   const reg = notificationRegistration();
   const tab = notificationTab(reg, 'shared-window');
-  let release, started;
-  const waiting = new Promise(resolve => { started = resolve; });
-  const paused = new Promise(resolve => { release = resolve; });
-  const show = reg.showNotification;
-  let old;
-  reg.showNotification = async (title, info) => {
-    if (!old) { old = info; started(); await paused; }
-    return show(title, info);
-  };
-  const pending = tab.show('bob', 10, 'bob', false);
-  await waiting;
+  const delay = delayFirstNotification(reg);
+  const pending = tab.show('bob', { id:10, ts:10 }, 'bob', false);
+  await delay.waiting;
   tab.clear();
-  await tab.show('bob', 11, 'hidden', true);
-  release();
+  await tab.show('bob', { id:11, ts:11 }, 'hidden', true);
+  delay.release();
   await pending;
   assert.equal(reg.items.size, 1);
-  assert.equal(tab.click(old.data.route), false);
+  assert.equal(tab.click(delay.route()), false);
   assert.equal([...reg.items.values()][0].body, 'hidden');
   tab.sync({}, 'carol', new Map([['bob', { muted:true }]]));
   await Promise.resolve();
@@ -360,4 +397,50 @@ test('inbox expires in deadline order, reschedules after clock correction and ca
   inbox.sync([]);
   assert.equal(timers.size, 0);
   assert.equal(nodes['invites-open'].hidden, true);
+});
+
+async function sampleBackup() {
+  const { privateKey, pubJwk } = await generateIdentity();
+  return wrapIdentity(privateKey, pubJwk, 'alice', 'test-only');
+}
+
+test('backup file size is checked before reading and includes exactly 16 KiB', async t => {
+  const backup = await sampleBackup();
+  const text = JSON.stringify(backup).padEnd(16384);
+  assert.deepEqual(await readBackup(new Blob([text])), backup);
+  const oversized = new Blob([text, ' ']);
+  const read = t.mock.method(oversized, 'text');
+  await assert.rejects(readBackup(oversized), /请选择有效的 QCLB 密钥备份文件/);
+  assert.equal(read.mock.callCount(), 0);
+  await assert.rejects(readBackup(null), /请选择有效的 QCLB 密钥备份文件/);
+});
+
+test('backup import rejects malformed JSON and invalid envelope fields', async () => {
+  const backup = await sampleBackup();
+  const invalid = /不是有效的 QCLB 密钥备份文件/;
+  for (const text of ['', '{', 'null', '[]']) {
+    await assert.rejects(readBackup(new Blob([text])), invalid);
+  }
+  for (const change of [
+    { v:2 }, { proto:'unknown' }, { iter:1 }, { username:' Alice ' }, { username:123 },
+    { pub:null }, { pub:{ ...backup.pub, d:'unexpected' } }, { pub:{ ...backup.pub, crv:'P-384' } },
+    { pub:{ ...backup.pub, x:'short' } }, { pub:{ ...backup.pub, y:'+'.repeat(43) } },
+    { salt:backup.iv }, { iv:backup.salt }, { ct:backup.iv }, { ct:'!' }, { ct:'A'.repeat(4100) },
+  ]) {
+    const input = { ...backup, ...change };
+    assert.throws(() => backupEnvelope(input));
+    await assert.rejects(readBackup(new Blob([JSON.stringify(input)])), invalid);
+  }
+});
+
+test('backup export strips extra fields and v1 files without a timestamp still unlock', async () => {
+  const backup = await sampleBackup();
+  const input = { ...backup, extra:'discard', pub:{ ...backup.pub, ext:true, key_ops:[] } };
+  assert.deepEqual(backupEnvelope(input), backup);
+  assert.equal(backupEnvelope({ ...input, createdAt:'invalid' }).createdAt, undefined);
+  delete input.createdAt;
+  const restored = await readBackup(new Blob([JSON.stringify(input)]));
+  assert.deepEqual(restored, { ...backup, createdAt:undefined });
+  const identity = await unwrapIdentity(restored, 'alice', 'test-only');
+  assert.deepEqual(identity.pubJwk, backup.pub);
 });
