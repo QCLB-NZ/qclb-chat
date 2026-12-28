@@ -129,12 +129,12 @@ function initLinkIssuer({ api, session, refreshDevices }) {
   const password = $('link-password');
   const status = $('link-status');
   const canvas = $('link-code');
-  let generation = 0, activeId = '', timer, poll;
+  let generation = 0, activeId = '', stopWatching;
 
   function clear(cancel = true) {
     generation++;
-    clearInterval(timer);
-    clearTimeout(poll);
+    stopWatching?.();
+    stopWatching = null;
     const id = activeId;
     activeId = '';
     canvas.width = 0;
@@ -146,24 +146,27 @@ function initLinkIssuer({ api, session, refreshDevices }) {
     if (cancel && id && session().token)
       api('POST', '/api/links/cancel', { id }, AbortSignal.timeout(5000)).catch(() => {});
   }
-  function watch(id, ttl, gen) {
-    const deadline = Date.now() + ttl;
+  function watch(id, deadline, gen) {
+    let poll, checking = false;
     const tick = () => {
-      if (gen !== generation) return;
+      if (gen !== generation || !dialog.open) return false;
       const remaining = Math.ceil((deadline - Date.now()) / 1000);
       if (remaining <= 0) {
         clear();
         status.textContent = '关联码已过期，请重新生成。';
-        return;
+        return false;
       }
       status.textContent = '剩余 ' + Math.floor(remaining / 60) + ':' +
         String(remaining % 60).padStart(2, '0') + ' · 仅限使用一次';
+      return true;
     };
     const check = async () => {
-      if (gen !== generation || !dialog.open) return;
+      if (!tick() || checking) return;
+      clearTimeout(poll);
+      checking = true;
       try {
         const { active } = await api('POST', '/api/links/status', { id }, AbortSignal.timeout(8000));
-        if (gen !== generation) return;
+        if (!tick()) return;
         if (!active) {
           clear(false);
           status.textContent = '关联码已使用或失效。请关闭窗口核对设备列表。';
@@ -171,11 +174,22 @@ function initLinkIssuer({ api, session, refreshDevices }) {
           return;
         }
       } catch { /* The local countdown still expires when offline. */ }
+      checking = false;
       if (gen === generation) poll = setTimeout(check, 3000);
     };
-    timer = setInterval(tick, 1000);
-    tick();
+    // Background tabs can suspend both timers. Recheck before waiting for either.
+    const resume = () => { if (!document.hidden) check(); };
+    if (!tick()) return;
+    const timer = setInterval(tick, 1000);
     poll = setTimeout(check, 3000);
+    document.addEventListener('visibilitychange', resume);
+    window.addEventListener('pageshow', resume);
+    stopWatching = () => {
+      clearInterval(timer);
+      clearTimeout(poll);
+      document.removeEventListener('visibilitychange', resume);
+      window.removeEventListener('pageshow', resume);
+    };
   }
   $('link-open').onclick = () => {
     clear();
@@ -210,7 +224,7 @@ function initLinkIssuer({ api, session, refreshDevices }) {
       drawCode(canvas, qr);
       form.hidden = true;
       canvas.hidden = false;
-      watch(request.id, ttl - (Date.now() - start), gen);
+      watch(request.id, start + ttl, gen);
     } catch (err) {
       if (current()) {
         clear();

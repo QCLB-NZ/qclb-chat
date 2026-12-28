@@ -15,7 +15,7 @@ function identify(worker) {
   });
 }
 
-export function browserNotices({ registration, open, visible, identifyWindow = identify }) {
+export function browserNotices({ registration, open, visible, historyBefore, identifyWindow = identify }) {
   const notices = new Map();
   async function close({ reg, tag, route }, all = false) {
     try {
@@ -43,7 +43,15 @@ export function browserNotices({ registration, open, visible, identifyWindow = i
   function recall(name, id) {
     if (notices.get(name)?.id === id) dismiss(name);
   }
-  function show(name, id, body, hidden) {
+  function expire() {
+    const before = historyBefore();
+    for (const [name, notice] of notices) {
+      if (notice.ts < before) dismiss(name);
+    }
+  }
+  function show(name, { id, ts }, body, hidden) {
+    // A late delivery may already be outside the retained history.
+    if (ts < historyBefore()) return;
     const reg = registration();
     if (!reg?.active || !body || visible()) return;
     const previous = notices.get(name);
@@ -51,7 +59,7 @@ export function browserNotices({ registration, open, visible, identifyWindow = i
     if (!previous && notices.size >= 64) dismiss(notices.keys().next().value);
     const tag = previous?.tag || 'qclb-v2-' + crypto.randomUUID();
     const route = crypto.randomUUID();
-    const notice = { reg, tag, route, id, private:!!hidden };
+    const notice = { reg, tag, route, id, ts, private:!!hidden };
     notices.set(name, notice);
     // Serialize replacements. A late show must not restore a dismissed sender
     // or remove the newer notification that reused the same grouping tag.
@@ -82,5 +90,5 @@ export function browserNotices({ registration, open, visible, identifyWindow = i
     }
     event.ports?.[0]?.postMessage(false);
   }
-  return { show, receive, clear, sync, recall, dismiss };
+  return { show, receive, clear, sync, recall, expire, dismiss };
 }
