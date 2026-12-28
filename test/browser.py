@@ -74,7 +74,33 @@ def hold_download(page, button):
     assert page.evaluate('!heldSignal.aborted')
 
 
-def test_cancel_download(page):
+def capture_download_timer(page):
+    # Drive just the download deadline, without advancing polls or retention.
+    page.evaluate("""() => {
+        delete window.expireDownload;
+        const original = window.setTimeout;
+        window.setTimeout = (fn, ms, ...args) => {
+            if (ms === 120000) {
+                window.setTimeout = original;
+                window.expireDownload = fn;
+            }
+            return original(fn, ms, ...args);
+        };
+    }""")
+
+
+def test_download_timeout(page):
+    start = page.get_by_text('下载 · secret-doc.txt', exact=True)
+    capture_download_timer(page)
+    hold_download(page, start)
+    assert page.evaluate("typeof expireDownload === 'function'")
+    page.evaluate('expireDownload()')
+    assert page.evaluate('heldSignal.aborted')
+    expect(start).to_be_visible()
+    expect(page.locator('#toast')).to_have_text('附件下载超时，请重试')
+
+
+def test_cancel_download(page, timeout=False):
     # Deliver the old body after retrying. It must not overwrite the retry or save.
     page.evaluate("""() => {
         const original = window.fetch;
@@ -93,9 +119,15 @@ def test_cancel_download(page):
     }""")
     start = page.get_by_text('下载 · secret-doc.txt', exact=True)
     cancel = page.get_by_text('取消下载 · secret-doc.txt', exact=True)
+    if timeout:
+        capture_download_timer(page)
     start.click()
     page.evaluate('window.bodyReady')
-    cancel.click()
+    if timeout:
+        page.evaluate('expireDownload()')
+        expect(page.locator('#toast')).to_have_text('附件下载超时，请重试')
+    else:
+        cancel.click()
     assert page.evaluate('firstSignal.aborted')
     hold_download(page, start)
     page.evaluate('finishBody()')
@@ -104,6 +136,8 @@ def test_cancel_download(page):
     assert page.evaluate('heldSignal.aborted')
     expect(page.locator('#toast')).not_to_contain_text('附件不可用')
     contact(page, 'Secret team')
+    if timeout:
+        return
     with page.expect_download() as download:
         start.click()
     assert download.value.path().read_bytes() == b'file content test'*16000
@@ -792,6 +826,8 @@ def run(browser, url, data):
     b.route('**/api/files', lambda route: route.fulfill(status=503), times=1)
     b.set_input_files('#file', {'name':'secret-doc.txt','mimeType':'text/plain','buffer':b'file content test'*16000})
     b.click('#send-btn')
+    test_download_timeout(a)
+    test_cancel_download(a, timeout=True)
     test_cancel_download(a)
     with c.expect_download() as download:
         c.get_by_text('下载 · secret-doc.txt').click()
