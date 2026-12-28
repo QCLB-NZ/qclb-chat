@@ -59,6 +59,56 @@ def drop_file(page, kind='single', target='#send-text'):
     }""", kind)
 
 
+def hold_download(page, button):
+    page.evaluate("""() => {
+        const original = window.fetch;
+        window.fetch = (url, options) => {
+            if (!String(url).startsWith('/api/files?message=')) return original(url, options);
+            window.fetch = original;
+            window.heldSignal = options.signal;
+            return new Promise((_, reject) => options.signal.addEventListener('abort',
+                () => reject(options.signal.reason)));
+        };
+    }""")
+    button.click()
+    assert page.evaluate('!heldSignal.aborted')
+
+
+def test_cancel_download(page):
+    # Deliver the old body after retrying. It must not overwrite the retry or save.
+    page.evaluate("""() => {
+        const original = window.fetch;
+        window.fetch = async (url, options) => {
+            if (!String(url).startsWith('/api/files?message=')) return original(url, options);
+            window.fetch = original;
+            window.firstSignal = options.signal;
+            let ready;
+            window.bodyReady = new Promise(resolve => { ready = resolve; });
+            const body = await (await original(url, options)).arrayBuffer();
+            return {ok:true, arrayBuffer:() => new Promise(resolve => {
+                window.finishBody = () => resolve(body);
+                ready();
+            })};
+        };
+    }""")
+    start = page.get_by_text('下载 · secret-doc.txt', exact=True)
+    cancel = page.get_by_text('取消下载 · secret-doc.txt', exact=True)
+    start.click()
+    page.evaluate('window.bodyReady')
+    cancel.click()
+    assert page.evaluate('firstSignal.aborted')
+    hold_download(page, start)
+    page.evaluate('finishBody()')
+    expect(cancel).to_be_visible()
+    contact(page, 'bob')
+    assert page.evaluate('heldSignal.aborted')
+    expect(page.locator('#toast')).not_to_contain_text('附件不可用')
+    contact(page, 'Secret team')
+    with page.expect_download() as download:
+        start.click()
+    assert download.value.path().read_bytes() == b'file content test'*16000
+
+
 def test_attachment_draft(page):
     uploads = []
 
@@ -742,6 +792,7 @@ def run(browser, url, data):
     b.route('**/api/files', lambda route: route.fulfill(status=503), times=1)
     b.set_input_files('#file', {'name':'secret-doc.txt','mimeType':'text/plain','buffer':b'file content test'*16000})
     b.click('#send-btn')
+    test_cancel_download(a)
     with c.expect_download() as download:
         c.get_by_text('下载 · secret-doc.txt').click()
     assert download.value.path().read_bytes() == b'file content test'*16000
@@ -810,11 +861,15 @@ def run(browser, url, data):
     kind.select_option('')
     expect(c.locator('#search-hits button')).to_have_count(4)  # photo, document, two recordings
     expect(a.locator('[data-sent]').last).to_have_text('1 人已读')
+    voice = a.locator('#messages li').filter(has_text='voice caption')
+    c.click('#search-close')
+    hold_download(c, c.get_by_text('解密收听 · 语音', exact=False))
+    c.click('#find')
+    c.click('#search-files')
     sender.select_option('alice')
     kind.select_option('voice')
     c.fill('#query', 'VOICE CAPTION')
     expect(c.locator('#search-hits mark')).to_have_text('voice caption')
-    voice = a.locator('#messages li').filter(has_text='voice caption')
     voice.locator('[data-sent] button').click()
     expect(voice.locator('.readers')).to_be_visible()
     a.once('dialog', lambda dialog: dialog.accept())
@@ -826,6 +881,7 @@ def run(browser, url, data):
         expect(page.locator('.voice-speeds')).to_have_count(0)
     expect(c.locator('#search-count')).to_have_text('0')
     expect(sender).to_have_value('alice')
+    assert c.evaluate('heldSignal.aborted')
     expect(a.locator('.recalled .readers')).to_have_count(0)
     c.remove_listener('request', track_photo)
     assert not downloads
@@ -1031,8 +1087,10 @@ def run(browser, url, data):
             break
         a.wait_for_timeout(100)
     assert raw and 'private text' not in raw and 'after rejoin' not in raw
+    hold_download(a, a.get_by_text('下载 · secret-doc.txt', exact=True))
     a.click('#account-open')
     a.click('#btn-logout')
+    assert a.evaluate('heldSignal.aborted')
     a.context.set_offline(True)
     a.reload(wait_until='domcontentloaded')
     a.fill('#f-username', 'alice')
