@@ -1536,7 +1536,11 @@ function housekeeping() {
     finally { if (affected.size) changed(affected); }
   }
   const linked = new Set(db.messages.map(m => m.file).filter(Boolean));
-  for (const id of fs.readdirSync(fileDir)) {
+  // A missing ciphertext must not leave its in-memory session and checkpoint
+  // behind indefinitely. Keep the same busy and linked-file guards for both.
+  const candidates = new Set(fs.readdirSync(fileDir));
+  for (const id of uploads.keys()) candidates.add(id);
+  for (const id of candidates) {
     if (!filePattern.test(id) || linked.has(id) || uploads.get(id)?.busy) continue;
     try {
       const at = uploads.get(id)?.at ?? fs.statSync(filePath(id)).mtimeMs;
