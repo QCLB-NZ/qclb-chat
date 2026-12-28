@@ -57,7 +57,7 @@
 | `python3 -u test/browser_retention.py` | 在线过期清理、草稿、媒体及离线缓存、群图片过期后的筛选状态 |
 | `python3 -u test/browser_notifications.py` | 同一浏览器的多账号通知及点击路由 |
 | `python3 -u test/browser_live.py` | 隔离开启的双端临时会话、离线邀请过期与点击复核 |
-| `node tools/check-upgrades.mjs` | 从 Git 历史读取 v0.2.0、v0.3.0、v0.3.1、v0.4.0，演练升级回滚、旧客户端读取续传附件、撤回与重启后的副本隔离 |
+| `node tools/check-upgrades.mjs` | 从 Git 历史读取 v0.2.0、v0.3.0、v0.3.1、v0.4.0、v0.4.1，演练升级回滚、旧客户端读取续传附件、撤回与重启后的副本隔离 |
 | `python3 tools/check-proxy.py` | Linux 回环 HTTPS 代理、附件限制、长轮询和访问日志 |
 
 升级演练要求完整 Git 历史。代理测试需要 nginx 和 OpenSSL，参见[升级说明](CHAT-UPGRADE.md)。两项源码测试均不随发行 ZIP 分发。Android 验证需要另行执行 [APK 构建与资源核对](../android/README.md)。
