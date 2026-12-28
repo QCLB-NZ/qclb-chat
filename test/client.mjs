@@ -123,6 +123,52 @@ test('draft store is opt-in, drops expired or changed threads, and cancels obsol
   assert.equal(map.size, 0);
 });
 
+test('queued drafts respect saves and removals from another tab for the same peer', async () => {
+  const map = new Map(), user = 'alice', key = draftKey(user);
+  const storage = { getItem:k => map.get(k) ?? null, setItem:(k,v) => map.set(k,v), removeItem:k => map.delete(k) };
+  const options = { user, identity:await generateIdentity(), storage, binding:p => p, warn:assert.fail };
+  const statuses = new Map();
+  const tab = localDrafts({ ...options, status:(peer, message) => statuses.set(peer, message) });
+  const other = localDrafts({ ...options, status:() => {} });
+  tab.enable();
+  // Prepare real ciphertext ahead of time so the other tab's commit needs no timer.
+  const empty = map.get(key);
+  other.save('bob', 'other tab');
+  await other.flush();
+  const saved = map.get(key);
+  other.save('bob', 'replacement');
+  await other.flush();
+  const replacement = map.get(key);
+  map.set(key, empty);
+
+  tab.save('bob', 'queued');
+  map.set(key, saved);
+  await tab.flush();
+  assert.equal(map.get(key), saved);
+  assert.match(statuses.get('bob'), /其他标签页.*未保存/);
+
+  tab.save('bob', 'stale edit');
+  tab.save('carol', 'independent');
+  map.set(key, replacement);
+  await tab.flush();
+  const restored = await other.restore();
+  assert.equal(restored.get('bob'), 'replacement');
+  assert.equal(restored.get('carol'), 'independent');
+  assert.match(statuses.get('bob'), /其他标签页.*未保存/);
+
+  tab.save('bob', 'queued again');
+  const pending = tab.flush();
+  other.forget('bob');
+  await pending;
+  assert.equal((await other.restore()).has('bob'), false);
+  assert.match(statuses.get('bob'), /其他标签页.*未保存/);
+
+  tab.save('bob', 'edited after conflict');
+  await tab.flush();
+  assert.equal((await other.restore()).get('bob'), 'edited after conflict');
+  assert.equal(statuses.get('bob'), '已加密保存文字草稿');
+});
+
 test('a resumed file sends only the remaining bytes and verifies each acknowledgement', async () => {
   const id = '87654321-1234-5678-a123-000000000001';
   const state = { id, size:10, chunkSize:4, offset:4 };
