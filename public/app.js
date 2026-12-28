@@ -907,7 +907,7 @@ const searching = () => messageSearch.open();
 const timeline = initTimeline({ unread:() => unread(S.active), read:markRead, searching,
   locate:id => messageSearch.close({ id }) });
 const messageSearch = initMessageSearch({
-  timeline, group:() => isGroup(S.active), messages:() => S.msgs.get(S.active) || [], active:() => !!S.active, read:markRead,
+  timeline, collapseReaders, group:() => isGroup(S.active), messages:() => S.msgs.get(S.active) || [], active:() => !!S.active, read:markRead,
 });
 function markRead() {
   const name = S.active;
@@ -930,6 +930,16 @@ function markRead() {
   }).catch(() => { if (current(token)) S.reading.delete(name); });
 }
 const sentMessages = new WeakMap();
+function collapseReaders() {
+  const lists = $('messages').querySelectorAll('.readers');
+  if (!lists.length) return;
+  const saved = timeline.position();
+  for (const list of lists) {
+    list.closest('li').querySelector('[data-sent] button').setAttribute('aria-expanded', 'false');
+    list.remove();
+  }
+  timeline.restore(saved);
+}
 function updateReceipt(node, message) {
   const group = S.groups.get(S.active);
   const readers = Object.entries(S.reads[S.active] || {}).filter(([name, last]) => {
@@ -2441,7 +2451,7 @@ async function init() {
   });
   // 从后台切回：安卓会冻结后台页面导致长轮询挂死，立即重建
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) return pauseVoices();
+    if (document.hidden) return onBackground();
     if (!S.me) return;
     expireOnWake();
     if (uploadStore?.enabled()) S.checkSavedUploads = true;
@@ -2490,8 +2500,12 @@ async function init() {
   });
   $('image-zoom').onclick = () => setImageZoom(!$('image-view').classList.contains('actual'));
   $('image-close').onclick = $('image-dialog').oncancel = closeImage;
-  window.addEventListener('qclb-background', () => pauseVoices());
-  window.addEventListener('pagehide', () => { pauseVoices(); closeImage(); transfers.clear(); notices.clear(); });
+  function onBackground() {
+    pauseVoices();
+    collapseReaders();
+  }
+  window.addEventListener('qclb-background', onBackground);
+  window.addEventListener('pagehide', () => { onBackground(); closeImage(); transfers.clear(); notices.clear(); });
   window.addEventListener('offline', () => {
     if (!S.me) return;
     deferRetries();

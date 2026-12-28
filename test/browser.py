@@ -648,7 +648,39 @@ def run(browser, url, data):
     expect(first_receipt).to_have_attribute('aria-expanded', 'false')
     expect(a.locator('.readers')).to_have_count(0)
     group_row = a.locator('#messages [data-message]').filter(has_text='new group message').first
-    group_row.locator('[data-sent] button').click()
+    last_receipt = group_row.locator('[data-sent] button')
+    messages = a.locator('#messages')
+    messages.evaluate("list => list.style.maxHeight = '95px'")
+    for action in ('hidden', 'android', 'search'):
+        first_receipt.click()
+        last_receipt.click()
+        expect(a.locator('.readers')).to_have_text(['bob', 'bob、carol'])
+        messages.evaluate('list => list.scrollTop = 12')
+        if action == 'hidden':
+            a.evaluate("""() => {
+                Object.defineProperty(document, 'hidden', { configurable:true, value:true });
+                document.dispatchEvent(new Event('visibilitychange'));
+            }""")
+        elif action == 'android':
+            a.evaluate("window.dispatchEvent(new Event('qclb-background'))")
+        else:
+            a.click('#find')
+            expect(a.locator('#query')).to_be_visible()
+        expect(a.locator('.readers')).to_have_count(0)
+        if action == 'search':
+            a.click('#search-close')
+        else:
+            a.evaluate("""() => {
+                delete document.hidden;
+                document.dispatchEvent(new Event('visibilitychange'));
+            }""")
+        expect(messages).to_have_js_property('scrollTop', 12)
+        expect(a.locator('.readers')).to_have_count(0)
+        for control, count in ((first_receipt, 1), (last_receipt, 2)):
+            expect(control).to_have_attribute('aria-expanded', 'false')
+            expect(control).to_have_text(f'{count} 人已读')
+    messages.evaluate("list => list.style.removeProperty('max-height')")
+    last_receipt.click()
     expect(group_row.locator('.readers')).to_have_text('bob、carol')
     assert b.evaluate('document.body.scrollWidth <= innerWidth')
     c.locator('.meta').last.get_by_text('回复').click()

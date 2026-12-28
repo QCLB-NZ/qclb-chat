@@ -39,7 +39,7 @@ function preview({ message, field, at, length }) {
   return item;
 }
 
-export function initMessageSearch({ timeline, messages, active, group, read }) {
+export function initMessageSearch({ timeline, messages, active, group, read, collapseReaders }) {
   const bar = $('message-search'), query = $('query'), hits = $('search-hits');
   const list = $('messages'), toggle = $('find'), count = $('search-count');
   const prev = $('search-prev'), next = $('search-next');
@@ -145,6 +145,7 @@ export function initMessageSearch({ timeline, messages, active, group, read }) {
   function show() {
     if (!open()) {
       clearTarget();
+      collapseReaders();
       saved = timeline.position();
       sender.hidden = !group();
       bar.hidden = false;
