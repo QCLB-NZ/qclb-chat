@@ -1063,7 +1063,43 @@ def run(browser, url, data):
     scan(a, a)
     expect(a.locator('#verify-status')).to_contain_text('核验不通过')
     expect(a.locator('#verify-accept')).to_be_hidden()
+    for reopen in (False, True):
+        # Hold the real peer image and await the entire first scan after releasing it.
+        a.locator('#verify-file').evaluate('''input => {
+            const decode = window.createImageBitmap;
+            const scan = input.onchange;
+            input.onchange = event => {
+                input.onchange = scan;
+                window.firstScan = scan.call(input, event);
+            };
+            window.createImageBitmap = async file => {
+                window.createImageBitmap = decode;
+                const bitmap = await decode.call(window, file);
+                await new Promise(resolve => { window.releaseScan = resolve; });
+                return bitmap;
+            };
+        }''')
+        scan(a, b)
+        a.wait_for_function('() => !!window.releaseScan')
+        expect(a.locator('#verify-status')).to_have_text('正在本机识别…')
+        expect(a.locator('#verify-accept')).to_be_hidden()
+        if reopen:
+            a.click('#verify-close')
+            a.click('#verify')
+        scan(a, a)
+        expect(a.locator('#verify-status')).to_contain_text('核验不通过')
+        a.evaluate('''async () => {
+            window.releaseScan();
+            await window.firstScan;
+            delete window.releaseScan;
+            delete window.firstScan;
+        }''')
+        expect(a.locator('#verify-status')).to_contain_text('核验不通过')
+        expect(a.locator('#verify-accept')).to_be_hidden()
+        expect(a.locator('#send-btn')).to_be_disabled()
     scan(a, b)
+    expect(a.locator('#verify-accept')).to_be_visible()
+    expect(a.locator('#send-btn')).to_be_disabled()
     a.click('#verify-accept')
     b.click('#verify-close')
     expect(a.locator('#send-btn')).to_be_enabled()
