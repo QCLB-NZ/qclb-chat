@@ -32,43 +32,88 @@ def test_reconnect(sender, peer, target):
           }
         }""", target)
 
-    peer.fill('#send-text', 'recall on second page')
-    peer.click('#send-btn')
-    expect(sender.locator('.bubble').last).to_have_text('recall on second page')
-    sender.locator('.meta').last.get_by_text('回复').click()
-    sender.context.set_offline(True)
-    try:
-        # Drop any already-running long poll that might otherwise see the recall.
-        sender.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
-        expect(sender.locator('#connection')).to_contain_text('重连')
-        for count, text in enumerate(['cancel this reply', 'keep this message'], 1):
-            sender.fill('#send-text', text)
-            sender.click('#send-btn')
-            expect(sender.locator('#queue .failed')).to_have_count(count)
-        fill_one_page()
-        peer.once('dialog', lambda dialog: dialog.accept())
-        peer.locator('[data-recall]').last.click()
-        expect(peer.locator('#messages')).not_to_contain_text('recall on second page')
-        expect(sender.locator('.bubble').last).to_have_text('recall on second page')
-
-        order = []
-
-        def record(request):
-            url = urlparse(request.url)
-            if url.path != '/api/messages':
-                return
-            if request.method == 'GET' and parse_qs(url.query)['wait'] == ['0']:
-                order.append('sync')
-            elif request.method == 'POST':
-                order.append('send')
-
+    def recalled_reply(source, *, newer_draft=None, during_encryption=False, second_page=False):
+        peer.fill('#send-text', source)
+        peer.click('#send-btn')
+        expect(sender.locator('.bubble').last).to_have_text(source)
+        sender.locator('.meta').last.get_by_text('回复').click()
         sender.on('request', record)
-    finally:
-        sender.context.set_offline(False)
-    expect(peer.locator('.bubble').last).to_have_text('keep this message')
-    expect(sender.locator('#queue')).to_be_empty()
-    expect(sender.locator('#messages')).not_to_contain_text('recall on second page')
-    expect(peer.locator('#messages')).not_to_contain_text('cancel this reply')
-    sender.remove_listener('request', record)
+        sender.fill('#send-text', 'cancel this reply')
+        if during_encryption:
+            # Hold the actual encryption result until connectivity changes.
+            sender.evaluate("""() => {
+              const encrypt = SubtleCrypto.prototype.encrypt;
+              SubtleCrypto.prototype.encrypt = async function(...args) {
+                SubtleCrypto.prototype.encrypt = encrypt;
+                const result = await encrypt.apply(this, args);
+                const button = document.getElementById('send-btn');
+                await new Promise(resolve => {
+                  button.addEventListener('finish-reply', resolve, { once:true });
+                  button.dataset.replyReady = 'true';
+                });
+                delete button.dataset.replyReady;
+                return result;
+              };
+            }""")
+            sender.click('#send-btn')
+            expect(sender.locator('#send-btn')).to_have_attribute('data-reply-ready', 'true')
+        sender.context.set_offline(True)
+        try:
+            # Drop any already-running long poll that might otherwise see the recall.
+            sender.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+            expect(sender.locator('#connection')).to_contain_text('重连')
+            if during_encryption:
+                sender.dispatch_event('#send-btn', 'finish-reply')
+            else:
+                sender.click('#send-btn')
+            expect(sender.locator('#queue .failed')).to_have_count(1)
+            if newer_draft:
+                sender.fill('#send-text', newer_draft)
+            if second_page:
+                sender.fill('#send-text', 'keep this message')
+                sender.click('#send-btn')
+                expect(sender.locator('#queue .failed')).to_have_count(2)
+                fill_one_page()
+            peer.once('dialog', lambda dialog: dialog.accept())
+            peer.locator('[data-recall]').last.click()
+            expect(peer.locator('#messages')).not_to_contain_text(source)
+            expect(sender.locator('.bubble').last).to_have_text(source)
+            assert 'send' not in order, order
+            order.clear()
+        finally:
+            sender.context.set_offline(False)
+        try:
+            if second_page:
+                expect(peer.locator('.bubble').last).to_have_text('keep this message')
+            expect(sender.locator('#queue')).to_be_empty()
+            expect(sender.locator('#messages')).not_to_contain_text(source)
+            expect(peer.locator('#messages')).not_to_contain_text('cancel this reply')
+            expect(sender.locator('#send-text')).to_have_value(newer_draft or 'cancel this reply')
+            expect(sender.locator('#draft')).to_be_hidden()
+            expect(sender.locator('#draft-summary')).to_be_empty()
+            # Local draft saving is opt-in. Recovery here must stay in memory.
+            assert sender.evaluate("user => localStorage.getItem('qclb.drafts.v1.' + user) === null", target)
+            sender.fill('#send-text', '')
+        finally:
+            sender.remove_listener('request', record)
+
+    order = []
+
+    def record(request):
+        url = urlparse(request.url)
+        if url.path != '/api/messages':
+            return
+        if request.method == 'GET' and parse_qs(url.query)['wait'] == ['0']:
+            order.append('sync')
+        elif request.method == 'POST':
+            order.append('send')
+
+    recalled_reply('recall on second page', second_page=True)
     assert order == ['sync', 'sync', 'send'], order
-    print('Reconnect consumes second-page recall before retrying unrelated message OK', flush=True)
+    order.clear()
+    recalled_reply('recall with newer draft', newer_draft='keep this newer draft')
+    assert order == ['sync'], order
+    order.clear()
+    recalled_reply('offline while encrypting', during_encryption=True)
+    assert order == ['sync'], order
+    print('Reconnect restores only unsent text, preserves newer drafts and retries unrelated messages OK', flush=True)

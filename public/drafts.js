@@ -38,7 +38,7 @@ export function localDrafts({ user, identity, binding, status, warn, storage = l
       storage.setItem(key, JSON.stringify(data));
     } catch { warn('无法删除旧草稿，请清除本机草稿'); }
   }
-  function save(peer, text) {
+  function save(peer, text, { onlyIfEmpty = false } = {}) {
     cancel(peer);
     if (closed) return;
     if (!text) return forget(peer);
@@ -50,6 +50,8 @@ export function localDrafts({ user, identity, binding, status, warn, storage = l
       previousBox = peerBox(data);
     } catch { return status(peer, '草稿未保存，请检查本机存储'); }
     if (!epoch) return;
+    const conflict = () => status(peer, '其他标签页已更改草稿，本页文字未保存，继续编辑可重新保存');
+    if (onlyIfEmpty && previousBox !== undefined) return conflict();
     const stamp = binding(peer);
     if (!stamp) return forget(peer);
     const job = {};
@@ -64,8 +66,7 @@ export function localDrafts({ user, identity, binding, status, warn, storage = l
           const data = read();
           if (epoch !== data?.epoch) return status(peer, '');
           // Another tab can save or remove this peer during debounce or encryption.
-          if (peerBox(data) !== previousBox)
-            return status(peer, '其他标签页已更改草稿，本页文字未保存，继续编辑可重新保存');
+          if (peerBox(data) !== previousBox) return conflict();
           const rows = [{ peer, box }, ...data.rows.filter(row => row.peer !== peer)];
           data.rows = rows.slice(0, 20);
           storage.setItem(key, JSON.stringify(data));
