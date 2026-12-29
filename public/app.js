@@ -33,6 +33,7 @@ let reminders, inbox;
 const LS_ID = (u) => `qclb.identity.${u}`;   // 口令封装后的私钥
 const LS_KNOWN = (u) => `qclb.known.${u}`;   // TOFU：已信任的联系人公钥指纹
 const LS_BACKUP = (u) => `qclb.backup.${u}`; // 最近实际验证过的备份指纹
+const LS_GROUP_VER = (u) => `qclb.group-ver.v1.${u}`; // 已验证群资料的最高版本号（防回滚）
 const USERNAME_RE = /^[a-z0-9][a-z0-9_.-]{2,31}$/;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -41,9 +42,10 @@ const S = {
   token: null, me: null, priv: null, myPub: null, myFp: '',
   users: new Map(),   // name -> {username, pubKey, fp, keyChanged}
   known: {},          // name -> fp
+  groupVersions: {},  // groupId -> highest verified version
   bases: new Map(),   // name -> Promise<CryptoKey(HKDF)>
   msgs: new Map(),    // name -> [{id, from, to, ts, text, bad}]
-  seen: new Set(), lastId: 0, historyBefore: 0,
+  seen: new Set(), seenKeys: new Map(), lastId: 0, historyBefore: 0,
   groups: new Map(), drafts: new Map(), queue: new Map(), reading: new Set(),
   preferences: new Map(),
   active: null, reads: {}, revision: '', directory: '', ready: false, nextGroup: null,
@@ -170,11 +172,12 @@ async function onAuthSubmit(ev) {
   let registered = false;
   try {
     if (S.mode === 'register') {
-      await withBusy(() => register(username, password, invite));
-      // The account and local identity are confirmed. Retry only the login.
-      registered = true;
-      $('f-invite').value = '';
-      setMode('login');
+      await withBusy(() => register(username, password, invite, () => {
+        // The account exists even if moving the staged identity into place fails.
+        registered = true;
+        $('f-invite').value = '';
+        setMode('login');
+      }));
     }
     await withBusy(() => login(username, password));
   } catch (e) {
@@ -189,6 +192,19 @@ async function onAuthSubmit(ev) {
 // A browser may lose the response *after* a key change reached the server.
 // Stage the password-wrapped copy first. Match by the returned public key on retry.
 const pendingIdentity = (user, pub) => 'qclb.pending.' + user + '.' + pub.x + '.' + pub.y;
+function clearStalePendingIdentities(user) {
+  try {
+    const prefix = 'qclb.pending.' + user + '.';
+    const stale = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      // Usernames may contain dots. Only the two base64url coordinates
+      // can follow this exact account's prefix.
+      if (key?.startsWith(prefix) && /^[\w-]+\.[\w-]+$/.test(key.slice(prefix.length))) stale.push(key);
+    }
+    for (const key of stale) localStorage.removeItem(key);
+  } catch { /* best effort */ }
+}
 function storeIdentity(blob, changed) {
   const { username, pub } = blob;
   try {
@@ -204,7 +220,7 @@ function storeIdentity(blob, changed) {
     throw new Error('本机保存密钥失败。请释放存储空间后重新登录，不要清除本站数据。');
   }
 }
-async function publishIdentity(blob, request) {
+async function publishIdentity(blob, request, onConfirmed) {
   const key = pendingIdentity(blob.username, blob.pub);
   try { localStorage.setItem(key, JSON.stringify(blob)); }
   catch { throw new Error('本机存储空间不足或不可用，未向服务器提交新密钥'); }
@@ -219,6 +235,7 @@ async function publishIdentity(blob, request) {
     }
     throw new Error('未确认密钥保存结果。请在此浏览器重新登录，暂勿清除本站数据。');
   }
+  onConfirmed?.();
   storeIdentity(blob, true);
 }
 
@@ -255,14 +272,14 @@ function confirmKeyChange(username, serverFp, localFp) {
   });
 }
 
-async function register(username, password, invite) {
+async function register(username, password, invite, onConfirmed) {
   if (localStorage.getItem(LS_ID(username)) &&
       !confirm(`本浏览器已存有 ${username} 的私钥，继续注册将覆盖它。确定？`)) throw new Error('已取消');
   const id = await Q.generateIdentity();
   const blob = await Q.wrapIdentity(id.privateKey, id.pubJwk, username, password);
   const auth = await Q.deriveAuth(username, password);
   await publishIdentity(blob, () => api('POST', '/api/register',
-    { username, auth, pubKey: id.pubJwk, invite }, AbortSignal.timeout(30000)));
+    { username, auth, pubKey: id.pubJwk, invite }, AbortSignal.timeout(30000)), onConfirmed);
 }
 
 async function login(username, password) {
@@ -335,6 +352,7 @@ async function login(username, password) {
     }
 
     S.me = username; S.priv = id.privateKey; S.myPub = id.pubJwk; S.myFp = localFp;
+    clearStalePendingIdentities(username);
     clearImport();
   } catch (e) {
     try { await api('POST', '/api/logout', null, AbortSignal.timeout(5000)); } catch { /* ignore */ }
@@ -544,8 +562,8 @@ async function logout(expired = false) {
   if (token && !expired) {
     fetch('/api/logout', { method: 'POST', headers: { Authorization: 'Bearer ' + token } }).catch(() => {});
   }
-  Object.assign(S, { me: null, priv: null, myPub: null, myFp: '', active: null, lastId: 0, historyBefore: 0, known: {} });
-  [S.users, S.bases, S.msgs, S.groups, S.queue, S.reading, S.drafts].forEach((m) => m.clear());
+  Object.assign(S, { me: null, priv: null, myPub: null, myFp: '', active: null, lastId: 0, historyBefore: 0, known: {}, groupVersions: {} });
+  [S.users, S.bases, S.msgs, S.groups, S.queue, S.reading, S.drafts, S.seenKeys].forEach((m) => m.clear());
   S.seen.clear();
   Object.assign(S, { reads:{}, revision:'', directory:'', ready:false, nextGroup:null, recallWindowMs:0, clockOffset:0,
     syncBeforeRetry:false, checkSavedUploads:false });
@@ -568,6 +586,10 @@ async function enterChat() {
     binding:draftBinding, status:draftStatus, warn:toast });
   renderCacheButton();
   S.known = JSON.parse(localStorage.getItem(LS_KNOWN(S.me)) || '{}');
+  try {
+    const raw = JSON.parse(localStorage.getItem(LS_GROUP_VER(S.me)) || '{}');
+    S.groupVersions = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  } catch { S.groupVersions = {}; }
   $('me-name').textContent = S.me;
   $('me-avatar').textContent = S.me[0].toUpperCase();
   $('me-fp').textContent = S.myFp;
@@ -609,6 +631,9 @@ function notifyIncoming(from, item) {
 }
 
 const saveKnown = () => localStorage.setItem(LS_KNOWN(S.me), JSON.stringify(S.known));
+const saveGroupVersions = () => {
+  try { localStorage.setItem(LS_GROUP_VER(S.me), JSON.stringify(S.groupVersions)); } catch { /* ignore */ }
+};
 
 const isGroup = name => name?.startsWith('g:');
 const title = name => S.groups.get(name)?.title || name;
@@ -655,6 +680,15 @@ function getBase(peer) {
   return S.bases.get(peer);
 }
 
+function trustedPeer(name) {
+  const u = S.users.get(name);
+  return !!u && (name === S.me || !u.keyChanged);
+}
+function getTrustedBase(peer) {
+  if (!trustedPeer(peer)) throw new Error('发件人公钥待核验');
+  return getBase(peer);
+}
+
 function checkedKeys(names) {
   return Object.fromEntries(names.map(name => {
     const u = S.users.get(name);
@@ -675,23 +709,37 @@ const liveChat = initLiveChat({
 async function syncState(r, token, gen) {
   if (r.directory !== S.directory) await loadDirectory(token);
   const groups = new Map();
+  let versionsUpdated = false;
   for (const g of r.groups) {
     const prev = S.groups.get(g.group);
-    if (prev?.version === g.version && r.directory === S.directory &&
+    const minVersion = Math.max(
+      Number.isSafeInteger(S.groupVersions[g.group]) ? S.groupVersions[g.group] : 0,
+      prev && !prev.invalid ? prev.version : 0,
+    );
+    if (!Number.isSafeInteger(g.version) || g.version < 1 || g.version < minVersion) {
+      groups.set(g.group, { ...g, title: '⚠ 群资料版本异常，已禁止发送', invalid: true, rolledBack: true });
+      continue;
+    }
+    if (prev && !prev.invalid && prev.version === g.version && r.directory === S.directory &&
         prev.moderationVersion === g.moderationVersion &&
         JSON.stringify(prev.admins) === JSON.stringify(g.admins)) {
       groups.set(g.group, prev);
       continue;
     }
     try {
-      const data = await Q.openGroupProfile(getBase, S.me, g);
+      const data = await Q.openGroupProfile(getTrustedBase, S.me, g);
       if (typeof data.title !== 'string') throw new Error();
+      if (g.version > (S.groupVersions[g.group] || 0)) {
+        S.groupVersions[g.group] = g.version;
+        versionsUpdated = true;
+      }
       groups.set(g.group, { ...g, title: data.title });
     } catch {
       groups.set(g.group, { ...g, title: '群资料无法解密', invalid: true });
     }
   }
   if (!current(token) || gen !== S.pollGen) return;
+  if (versionsUpdated) saveGroupVersions();
   for (const [name, previous] of S.groups) {
     // Removal and re-entry may both have happened while offline.
     const next = groups.get(name);
@@ -767,10 +815,20 @@ async function syncState(r, token, gen) {
   renderContacts();
 }
 
+function messageDedupKey(name, m) {
+  if (typeof m.clientId === 'string' && m.clientId) return 'cid:' + name + '|' + m.from + '|' + m.clientId;
+  if (!m.group && typeof m.salt === 'string' && typeof m.iv === 'string')
+    return 'raw:' + m.from + '|' + m.to + '|' + m.salt + '|' + m.iv;
+  return null;
+}
+
 function remember(name, m) {
   // An acknowledgement can follow the poll that already delivered or expired it.
   if (m.ts < S.historyBefore || S.seen.has(m.id) || (!m.recalled && m.id <= S.lastId)) return;
+  const dedupKey = m.dedupKey || messageDedupKey(name, m);
+  if (dedupKey && !m.recalled && S.seenKeys.has(dedupKey) && S.seenKeys.get(dedupKey) !== m.id) return;
   if (m.id > S.lastId) S.seen.add(m.id);
+  if (dedupKey && !m.bad) S.seenKeys.set(dedupKey, m.id);
   if (m.reaction) {
     const target = S.msgs.get(name)?.find(item => item.id === m.reaction.id);
     if (applyReaction(target, m) && name === S.active) {
@@ -799,10 +857,17 @@ async function receive(m, initial, token, gen) {
   const name = m.group || (mine ? m.to : m.from);
   if (m.recalledId) return applyRecall(name, m);
   if (S.seen.has(m.id)) return;
-  const item = { id: m.id, from: m.from, ts: m.ts, clientId: m.clientId, version:m.version, recipients:m.recipients };
+  const dedupKey = messageDedupKey(name, m);
+  if (dedupKey && S.seenKeys.has(dedupKey) && S.seenKeys.get(dedupKey) !== m.id) return;
+  const peer = m.group ? m.from : name;
+  const peerTrusted = trustedPeer(peer);
+  const item = { id: m.id, from: m.from, ts: m.ts, clientId: m.clientId, version:m.version,
+    recipients:m.recipients, dedupKey };
   try {
-    const base = await getBase(m.group ? m.from : name);
+    const base = await getBase(peer);
     const data = m.group ? await Q.openGroup(base, S.me, m) : await Q.decryptMessage(base, m);
+    if (!m.group && (data.kind !== undefined || data.invite !== undefined ||
+        (data.cid !== undefined && data.cid !== m.clientId))) throw new Error();
     if (typeof data.t !== 'string' || data.attachment?.id !== m.file ||
         (data.attachment && typeof data.attachment.name !== 'string') ||
         data.attachment?.v !== m.fileVersion ||
@@ -812,13 +877,14 @@ async function receive(m, initial, token, gen) {
     item.quote = typeof data.quote === 'string' ? data.quote : '';
     if (item.quote && data.replyTo) item.replyTo = data.replyTo;
     if (data.reaction && data.t === reactionText && !m.file && !item.quote) item.reaction = data.reaction;
+    if (!peerTrusted && !item.reaction) item.unverifiedKey = true;
   } catch {
     item.text = '⚠ 无法解密（密钥不匹配或内容被篡改）'; item.bad = true;
   }
   if (!current(token) || gen !== S.pollGen || S.seen.has(m.id)) return;
   remember(name, item);
   if (mine && m.clientId) clearPending(name, m.clientId);
-  if (!mine && !initial && !item.reaction && !item.bad) notifyIncoming(name, item);
+  if (!mine && !initial && !item.reaction && !item.bad && peerTrusted) notifyIncoming(name, item);
 }
 
 const retryLimit = 3;
@@ -1251,6 +1317,8 @@ function keepUnsentDraft(job) {
   // Restored jobs have encrypted bytes and file metadata, not a source File.
   if (job.body || S.drafts.has(name) || (file && !(file instanceof Blob))) return;
   S.drafts.set(name, { stamp, text, file });
+  if (text && stamp && stamp === draftBinding(name))
+    draftStore.save(name, text, { onlyIfEmpty:true });
   if (S.active === name) renderDraft();
   renderContacts();
 }
@@ -1329,6 +1397,7 @@ function applyRetention(before) {
 function applyRecall(name, event) {
   if (event.ts < S.historyBefore) return;
   const { recalledId:id, from, ts, clientId } = event;
+  if (typeof clientId === 'string' && clientId) S.seenKeys.set('cid:' + name + '|' + from + '|' + clientId, id);
   notices.recall(name, id);
   const list = S.msgs.get(name);
   const index = list?.findIndex(m => m.id === id) ?? -1;
@@ -1438,6 +1507,12 @@ function appendMessage(m, scroll) {
   time.title = fmtTime(m.ts);
   time.textContent = new Date(m.ts).toDateString() === new Date().toDateString() ? chatClock.format(m.ts) : time.title;
   meta.append(time);
+  if (m.unverifiedKey) {
+    const warn = document.createElement('span');
+    warn.className = 'unverified-key';
+    warn.textContent = '密钥未核验';
+    meta.append(warn);
+  }
   if (mine) {
     const state = document.createElement('span'); state.dataset.sent = m.id;
     sentMessages.set(state, m);
@@ -2051,8 +2126,14 @@ function enqueue(name, content) {
   }
   renderContacts(); transmit(job);
 }
-function checkDestination({ token, name, version, keys }) {
+function checkDestination({ token, name, version, keys, file }) {
   check(token);
+  // Files can still prepare resumable uploads offline. Connectivity can
+  // change before the offline event, including while encrypting a reply.
+  if (!file && !navigator.onLine) {
+    if (!S.syncBeforeRetry) deferRetries();
+    throw Object.assign(new Error('离线 · 联网后重试'), { code:'WAIT_SYNC' });
+  }
   if (S.syncBeforeRetry && navigator.onLine)
     throw Object.assign(new Error('正在同步，稍后发送'), { code:'WAIT_SYNC' });
   const group = S.groups.get(name);
@@ -2068,7 +2149,8 @@ async function transmit(job, refreshUpload = true) {
   const { name, from, text, token, id, keys, version } = job;
   try {
     const group = checkDestination(job);
-    if (!job.body) {
+    let body = job.body;
+    if (!body) {
       if (job.file && !job.attachment) job.attachment = await upload(job);
       checkDestination(job);
       if (job.quote) job.replyTo = replyReference(S.msgs.get(name), job);
@@ -2076,15 +2158,19 @@ async function transmit(job, refreshUpload = true) {
       const base = { clientId:id, keys, file:job.attachment?.id };
       if (group) {
         const meta = { group:name, version, from, clientId:id };
-        job.body = { ...base, ...meta, ...await Q.sealGroup(meta,group.members,getBase,{ ...details, t:text }) };
+        body = { ...base, ...meta, ...await Q.sealGroup(meta,group.members,getBase,{ ...details, t:text }) };
       } else {
-        job.body = { ...base, to:name, ...await Q.encryptMessage(await getBase(name),from,name,text,details) };
+        body = { ...base, to:name, ...await Q.encryptMessage(await getBase(name),from,name,text,{ ...details, cid:id }) };
       }
+      // Upload checkpoints need the exact envelope before the first POST.
+      if (job.file) job.body = body;
     }
     if (!S.queue.get(name)?.includes(job)) return;
     if (job.saved) await checkpointUpload(job);
     if (!S.queue.get(name)?.includes(job)) return;
     checkDestination(job);
+    // Only a text envelope handed to the network has uncertain delivery.
+    job.body = body;
     const result = await api('POST','/api/messages',job.body,AbortSignal.timeout(30000));
     if (!current(token) || (group && (!S.groups.has(name) ||
         S.groups.get(name).joined?.[from] > version))) return;
@@ -2324,10 +2410,27 @@ function onTrust() {
   trustCurrentPeer();
 }
 function trustCurrentPeer() {
-  const u = S.users.get(S.active);
-  S.known[S.active] = u.fp; saveKnown();
+  const peer = S.active;
+  const u = S.users.get(peer);
+  S.known[peer] = u.fp; saveKnown();
   u.keyChanged = false;
+  for (const [thread, list] of S.msgs) {
+    let updated = false;
+    for (const m of list) {
+      if (m.unverifiedKey && (thread === peer || m.from === peer)) {
+        delete m.unverifiedKey;
+        updated = true;
+      }
+    }
+    if (updated && thread === S.active) renderMessages(timeline.position());
+  }
+  const needsResync = [...S.groups.values()].some(g => g.invalid && !g.rolledBack &&
+    (g.from === peer || g.leaves?.some(e => e.from === peer)));
   renderConvHead(); renderContacts();
+  if (needsResync) {
+    S.revision = '';
+    pollLoop();
+  }
 }
 
 async function saveDocument(blob, name, valid, backup = false) {

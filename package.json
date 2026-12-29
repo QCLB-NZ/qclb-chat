@@ -9,6 +9,6 @@
     "start": "node server.js",
     "demo": "node tools/demo.mjs",
     "backup": "node tools/backup.mjs",
-    "test": "node --test test/retention.mjs test/startup.mjs test/async-auth.mjs test/file-parts.mjs test/live-mls.mjs test/demo.mjs test/backup.mjs test/client.mjs test/android-documents.mjs test/android-alerts.mjs && node test/e2e.mjs"
+    "test": "node --test test/retention.mjs test/startup.mjs test/async-auth.mjs test/file-parts.mjs test/live-mls.mjs test/demo.mjs test/backup.mjs test/client.mjs test/android-documents.mjs test/android-alerts.mjs test/security.mjs && node test/e2e.mjs"
   }
 }

@@ -21,7 +21,8 @@ export async function readInvitation(item, me, getBase) {
   if (item.to !== me || !item.note) throw new Error('群邀请收件人不符');
   const data = await decryptMessage(await getBase(item.from), { ...item.note, from:item.from, to:me });
   const invite = data.invite;
-  if (data.t !== kind || !invite || invite.id !== item.id || invite.group !== item.group ||
+  if (data.t !== kind || data.cid !== undefined || data.kind !== undefined || !invite ||
+      invite.id !== item.id || invite.group !== item.group ||
       invite.version !== item.version || !Number.isInteger(invite.size) || invite.size < 2 || invite.size > 24 ||
       typeof invite.title !== 'string' || !invite.title.trim() || invite.title.length > 48)
     throw new Error('群邀请内容不匹配');

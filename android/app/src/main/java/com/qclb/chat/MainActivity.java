@@ -12,6 +12,7 @@ import android.provider.DocumentsContract;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.WindowInsets;
+import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
@@ -47,6 +48,7 @@ public class MainActivity extends Activity {
     @SuppressLint("SetJavaScriptEnabled") // Only bundled modules run in the main frame.
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         web = new WebView(this);
         saver = new DocumentSaver(this, web);
         alerts = new AlertBridge(this, web);

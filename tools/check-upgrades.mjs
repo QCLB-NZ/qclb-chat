@@ -18,6 +18,7 @@ const releases = [
   ['0.3.0', '9cc2a87c2acd92d25a97e934b8bd2f928d73ec49', true],
   ['0.3.1', '18166e159e33f1f148cd028a26326d724bf13d5f', true],
   ['0.4.0', '8944f9ae74b134f86fbb947ead9d12587fd49dd7', true],
+  ['0.4.1', '97589935674bf42d190057cd72ef2eaa54bc893f', true],
 ];
 function materialize(target, commit, version) {
   for (const file of ['package.json', 'server.js', 'public/qcrypto.js', 'tools/backup.mjs']) {

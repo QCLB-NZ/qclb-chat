@@ -140,9 +140,15 @@ test('queued drafts respect saves and removals from another tab for the same pee
   other.save('bob', 'replacement');
   await other.flush();
   const replacement = map.get(key);
+  // The original send cleared its draft. A row that already exists when
+  // its quote is recalled belongs to a newer edit in another tab.
+  tab.save('bob', 'unsent reply', { onlyIfEmpty:true });
+  await tab.flush();
+  assert.equal(map.get(key), replacement);
+  assert.match(statuses.get('bob'), /其他标签页.*未保存/);
   map.set(key, empty);
 
-  tab.save('bob', 'queued');
+  tab.save('bob', 'queued', { onlyIfEmpty:true });
   map.set(key, saved);
   await tab.flush();
   assert.equal(map.get(key), saved);
