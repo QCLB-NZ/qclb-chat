@@ -46,19 +46,24 @@ def test_reconnect(sender, peer, target):
               SubtleCrypto.prototype.encrypt = async function(...args) {
                 SubtleCrypto.prototype.encrypt = encrypt;
                 const result = await encrypt.apply(this, args);
-                await new Promise(resolve => { window.finishReply = resolve; });
+                const button = document.getElementById('send-btn');
+                await new Promise(resolve => {
+                  button.addEventListener('finish-reply', resolve, { once:true });
+                  button.dataset.replyReady = 'true';
+                });
+                delete button.dataset.replyReady;
                 return result;
               };
             }""")
             sender.click('#send-btn')
-            sender.wait_for_function("typeof window.finishReply === 'function'")
+            expect(sender.locator('#send-btn')).to_have_attribute('data-reply-ready', 'true')
         sender.context.set_offline(True)
         try:
             # Drop any already-running long poll that might otherwise see the recall.
             sender.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
             expect(sender.locator('#connection')).to_contain_text('重连')
             if during_encryption:
-                sender.evaluate('window.finishReply(); delete window.finishReply')
+                sender.dispatch_event('#send-btn', 'finish-reply')
             else:
                 sender.click('#send-btn')
             expect(sender.locator('#queue .failed')).to_have_count(1)
