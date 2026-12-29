@@ -262,11 +262,18 @@ export async function rehearse(snapshot, expected, days = process.env.QCLB_RETEN
       requireCheck(attached.has(file.path) ? isDeepStrictEqual(file, afterFiles.get(file.path)) : !afterFiles.has(file.path),
         '升级修改了存留附件或未能清理过期附件');
     }
-    const visible = new Set(after.messages.map(m => m.recalledId ?? m.id));
+    const visible = new Map(after.messages.map(m => [m.recalledId ?? m.id, m]));
     const reads = {};
     for (const [thread, positions] of Object.entries(original.db.reads || {})) {
-      const expectedPositions = Object.entries(positions).filter(([user, id]) =>
-        visible.has(id) && (!thread.startsWith('g:') || after.groups[thread]?.members.includes(user)));
+      const expectedPositions = Object.entries(positions).filter(([user, id]) => {
+        const message = visible.get(id);
+        if (!message || message.from === user) return false;
+        if (!message.group)
+          return message.to === user && thread === [message.from, message.to].sort().join(':');
+        const group = after.groups[message.group];
+        return thread === message.group && group.members.includes(user) &&
+          message.version >= (group.joined?.[user] ?? 1) && message.boxes.some(box => box.to === user);
+      });
       if (expectedPositions.length) reads[thread] = Object.fromEntries(expectedPositions);
     }
     requireCheck(isDeepStrictEqual(reads, after.reads), '升级后已读位置不符合保留规则');
