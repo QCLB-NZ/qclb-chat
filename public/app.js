@@ -1317,6 +1317,8 @@ function keepUnsentDraft(job) {
   // Restored jobs have encrypted bytes and file metadata, not a source File.
   if (job.body || S.drafts.has(name) || (file && !(file instanceof Blob))) return;
   S.drafts.set(name, { stamp, text, file });
+  if (text && stamp && stamp === draftBinding(name))
+    draftStore.save(name, text, { onlyIfEmpty:true });
   if (S.active === name) renderDraft();
   renderContacts();
 }
@@ -2124,8 +2126,14 @@ function enqueue(name, content) {
   }
   renderContacts(); transmit(job);
 }
-function checkDestination({ token, name, version, keys }) {
+function checkDestination({ token, name, version, keys, file }) {
   check(token);
+  // Files can still prepare resumable uploads offline. Connectivity can
+  // change before the offline event, including while encrypting a reply.
+  if (!file && !navigator.onLine) {
+    if (!S.syncBeforeRetry) deferRetries();
+    throw Object.assign(new Error('离线 · 联网后重试'), { code:'WAIT_SYNC' });
+  }
   if (S.syncBeforeRetry && navigator.onLine)
     throw Object.assign(new Error('正在同步，稍后发送'), { code:'WAIT_SYNC' });
   const group = S.groups.get(name);
@@ -2141,7 +2149,8 @@ async function transmit(job, refreshUpload = true) {
   const { name, from, text, token, id, keys, version } = job;
   try {
     const group = checkDestination(job);
-    if (!job.body) {
+    let body = job.body;
+    if (!body) {
       if (job.file && !job.attachment) job.attachment = await upload(job);
       checkDestination(job);
       if (job.quote) job.replyTo = replyReference(S.msgs.get(name), job);
@@ -2149,15 +2158,19 @@ async function transmit(job, refreshUpload = true) {
       const base = { clientId:id, keys, file:job.attachment?.id };
       if (group) {
         const meta = { group:name, version, from, clientId:id };
-        job.body = { ...base, ...meta, ...await Q.sealGroup(meta,group.members,getBase,{ ...details, t:text }) };
+        body = { ...base, ...meta, ...await Q.sealGroup(meta,group.members,getBase,{ ...details, t:text }) };
       } else {
-        job.body = { ...base, to:name, ...await Q.encryptMessage(await getBase(name),from,name,text,{ ...details, cid:id }) };
+        body = { ...base, to:name, ...await Q.encryptMessage(await getBase(name),from,name,text,{ ...details, cid:id }) };
       }
+      // Upload checkpoints need the exact envelope before the first POST.
+      if (job.file) job.body = body;
     }
     if (!S.queue.get(name)?.includes(job)) return;
     if (job.saved) await checkpointUpload(job);
     if (!S.queue.get(name)?.includes(job)) return;
     checkDestination(job);
+    // Only a text envelope handed to the network has uncertain delivery.
+    job.body = body;
     const result = await api('POST','/api/messages',job.body,AbortSignal.timeout(30000));
     if (!current(token) || (group && (!S.groups.has(name) ||
         S.groups.get(name).joined?.[from] > version))) return;
