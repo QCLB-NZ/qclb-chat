@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 import traceback
+from contextlib import contextmanager
 from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
 from browser_recovery import fail_next_write, test_recovery
@@ -1353,34 +1354,41 @@ def test_registration_retry(browser, url):
     page.close()
 
 
-with tempfile.TemporaryDirectory() as data, sync_playwright() as pw:
+@contextmanager
+def local_server(data):
     env = dict((k, v) for k, v in os.environ.items() if not k.upper().startswith('QCLB_'))
     env.update(QCLB_DATA_DIR=data, QCLB_EXPERIMENTAL_MLS='0', QCLB_INVITE='', PORT='0', HOST='127.0.0.1')
     server = subprocess.Popen(['node','server.js'],cwd=root,env=env,stdout=subprocess.PIPE)
     try:
         match = re.search(rb'listening on (http://127\.0\.0\.1:\d+) ', server.stdout.readline())
         assert match, 'Local test server failed to start'
-        # CI installs the matching Playwright browser. Use system Chromium only for local runs.
-        binary = os.getenv('QCLB_TEST_CHROMIUM') or (None if os.getenv('CI') else shutil.which('chromium'))
-        # Use the full headless browser on both paths. The standalone headless shell
-        # does not have the same permission and fake capture behavior.
-        browser = pw.chromium.launch(executable_path=binary, channel=None if binary else 'chromium',
-                                     args=['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'])
-        print(f'Chromium {browser.version}', flush=True)
-        try:
-            url = match[1].decode()
-            run(browser, url, data)
-            test_recovery(browser, url, password)
-            test_registration_retry(browser, url)
-        except Exception as exc:
-            if os.getenv('GITHUB_ACTIONS'):
-                frames = traceback.extract_tb(exc.__traceback__)
-                line = next(frame.lineno for frame in reversed(frames) if frame.filename == __file__)
-                # Keep Actions annotations useful without publishing page contents or tokens.
-                print(f'::error file=test/browser.py,line={line}::{type(exc).__name__} during browser regression')
-            raise
-        finally:
-            browser.close()
+        yield match[1].decode()
     finally:
         server.terminate()
         server.wait()
+
+
+with sync_playwright() as pw:
+    # CI installs the matching Playwright browser. Use system Chromium only for local runs.
+    binary = os.getenv('QCLB_TEST_CHROMIUM') or (None if os.getenv('CI') else shutil.which('chromium'))
+    # Use the full headless browser on both paths. The standalone headless shell
+    # does not have the same permission and fake capture behavior.
+    browser = pw.chromium.launch(executable_path=binary, channel=None if binary else 'chromium',
+                                 args=['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'])
+    print(f'Chromium {browser.version}', flush=True)
+    try:
+        with tempfile.TemporaryDirectory() as data, local_server(data) as url:
+            run(browser, url, data)
+        # Recovery retries need their own login budget. Keep normal server limits in both suites.
+        with tempfile.TemporaryDirectory() as data, local_server(data) as url:
+            test_recovery(browser, url, password)
+            test_registration_retry(browser, url)
+    except Exception as exc:
+        if os.getenv('GITHUB_ACTIONS'):
+            frames = traceback.extract_tb(exc.__traceback__)
+            line = next(frame.lineno for frame in reversed(frames) if frame.filename == __file__)
+            # Keep Actions annotations useful without publishing page contents or tokens.
+            print(f'::error file=test/browser.py,line={line}::{type(exc).__name__} during browser regression')
+        raise
+    finally:
+        browser.close()
