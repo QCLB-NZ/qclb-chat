@@ -313,6 +313,12 @@ button.primary:hover { background:#1d50d2; }
   .pending button { padding-inline:8px; min-height:40px; }
 }
 #queue { max-height:25%; overflow:auto; }
+#recovered-replies { display:flex; align-items:center; gap:6px; padding:5px 12px; border-top:1px solid #d7e2f2; background:#edf4ff; color:#254b84; font-size:13px; }
+#recovered-count { flex:1; min-width:0; overflow-wrap:anywhere; }
+#recovered-replies button { flex:none; min-height:36px; padding:5px 12px; border-radius:10px; }
+#recover-reply { border-color:#cbdcf8; color:#194fbf; font-weight:600; }
+#discard-reply { border-color:transparent; background:transparent; color:#475a77; }
+#discard-reply:hover { background:#dfeafa; }
 #voice-preview { width:100%; }
 #voice-dialog .tools { padding:0; }
 .bubble audio { display:block; width:min(100%,60vw,300px); margin:6px 0; }

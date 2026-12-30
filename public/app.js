@@ -47,6 +47,7 @@ const S = {
   msgs: new Map(),    // name -> [{id, from, to, ts, text, bad}]
   seen: new Set(), seenKeys: new Map(), lastId: 0, historyBefore: 0,
   groups: new Map(), drafts: new Map(), queue: new Map(), reading: new Set(),
+  recoveredReplies: new Map(), // Never submitted, memory only, no original quote.
   preferences: new Map(),
   active: null, reads: {}, revision: '', directory: '', ready: false, nextGroup: null,
   recallWindowMs: 0, clockOffset: 0,
@@ -563,7 +564,7 @@ async function logout(expired = false) {
     fetch('/api/logout', { method: 'POST', headers: { Authorization: 'Bearer ' + token } }).catch(() => {});
   }
   Object.assign(S, { me: null, priv: null, myPub: null, myFp: '', active: null, lastId: 0, historyBefore: 0, known: {}, groupVersions: {} });
-  [S.users, S.bases, S.msgs, S.groups, S.queue, S.reading, S.drafts, S.seenKeys].forEach((m) => m.clear());
+  [S.users, S.bases, S.msgs, S.groups, S.queue, S.reading, S.drafts, S.recoveredReplies, S.seenKeys].forEach((m) => m.clear());
   S.seen.clear();
   Object.assign(S, { reads:{}, revision:'', directory:'', ready:false, nextGroup:null, recallWindowMs:0, clockOffset:0,
     syncBeforeRetry:false, checkSavedUploads:false });
@@ -767,7 +768,7 @@ async function syncState(r, token, gen) {
     if (S.active === name) closeConv();
     notices.dismiss(name);
     for (const job of S.queue.get(name) || []) abandon(job);
-    S.msgs.delete(name); S.drafts.delete(name); S.queue.delete(name);
+    S.msgs.delete(name); S.drafts.delete(name); S.recoveredReplies.delete(name); S.queue.delete(name);
     draftStore.forget(name);
     if (S.preferences.has(name)) {
       try { S.preferences = savePreference(S.preferences, S.me, name, null); }
@@ -1073,7 +1074,7 @@ function contactRows() {
   return [...S.groups.keys(), ...S.users.keys()].filter(name => name !== S.me).map(name => {
     const pref = S.preferences.get(name), group = S.groups.get(name);
     const m = S.msgs.get(name)?.at(-1);
-    const draft = S.drafts.has(name) && !pref?.private;
+    const draft = (S.drafts.has(name) || S.recoveredReplies.has(name)) && !pref?.private;
     const by = m?.from === S.me ? '我 · ' : group && m ? m.from + ' · ' : '';
     const preview = pref?.private ? '已隐藏预览' : draft ? '草稿' :
       S.queue.get(name)?.some(job => job.paused === 'restored') ? '附件待确认续传' :
@@ -1243,6 +1244,7 @@ function closeConv() {
   timeline.end();
   $('send-text').value = ''; messageSearch.reset();
   $('draft-state').textContent = '';
+  renderRecoveredReplies();
   renderContacts();
 }
 
@@ -1312,15 +1314,67 @@ function validQuote(name, draft) {
   const source = S.msgs.get(name)?.find(m => m.id === draft.quoteId);
   return canReference(source, S.groups.get(name)) && quoteFor(source) === draft.quote;
 }
-function keepUnsentDraft(job) {
-  const { name, file, text, stamp } = job;
-  // Restored jobs have encrypted bytes and file metadata, not a source File.
-  if (job.body || S.drafts.has(name) || (file && !(file instanceof Blob))) return;
+function restoreDraft(name, { stamp, text, file }) {
   S.drafts.set(name, { stamp, text, file });
-  if (text && stamp && stamp === draftBinding(name))
+  if (stamp && stamp !== draftBinding(name)) draftStatus(name, '会话已变化，请核对后再发送');
+  else if (text && stamp)
     draftStore.save(name, text, { onlyIfEmpty:true });
   if (S.active === name) renderDraft();
   renderContacts();
+}
+function keepUnsentDraft(job) {
+  const { name, file, text, stamp } = job;
+  // Restored jobs have encrypted bytes and file metadata, not a source File.
+  if (job.body || (file && !(file instanceof Blob))) return;
+  if (!file && job.quoteId && text && (S.drafts.has(name) || S.recoveredReplies.has(name))) {
+    const replies = S.recoveredReplies.get(name) || [];
+    replies.push({ stamp, text });
+    S.recoveredReplies.set(name, replies);
+    if (S.active === name) renderRecoveredReplies();
+    renderContacts();
+  } else if (!S.drafts.has(name)) restoreDraft(name, job);
+}
+function renderRecoveredReplies() {
+  const count = S.recoveredReplies.get(S.active)?.length || 0;
+  if (!count) return $('recovered-replies')?.remove();
+  // The PWA can load a newer script alongside an older cached HTML page.
+  if (!$('recovered-replies')) {
+    const bar = document.createElement('div'), label = document.createElement('span');
+    bar.id = 'recovered-replies';
+    bar.setAttribute('role', 'group');
+    bar.setAttribute('aria-label', '待取回的文字回复');
+    label.id = 'recovered-count';
+    label.setAttribute('role', 'status');
+    const recover = button('取回', () => takeReply(false));
+    const discard = button('放弃', () => takeReply(true));
+    recover.id = 'recover-reply';
+    discard.id = 'discard-reply';
+    recover.title = '将第一条回复放回输入框';
+    discard.title = '放弃第一条回复';
+    for (const control of [recover, discard]) control.setAttribute('aria-describedby', label.id);
+    bar.append(label, recover, discard);
+    $('queue').after(bar);
+  }
+  const occupied = S.drafts.has(S.active);
+  $('recover-reply').disabled = occupied;
+  const status = count + ' 条待取回 · ' + (occupied ? '请先处理草稿' : '仅本页');
+  if ($('recovered-count').textContent !== status) $('recovered-count').textContent = status;
+}
+function takeReply(discard) {
+  const name = S.active, replies = S.recoveredReplies.get(name);
+  if (!replies?.length) return;
+  if (discard) {
+    if (!confirm('放弃最早一条未发送的回复？放弃后无法恢复。')) return;
+  } else if (S.drafts.has(name) || $('send-text').value) return toast('请先处理当前草稿');
+  const reply = replies.shift();
+  if (!replies.length) S.recoveredReplies.delete(name);
+  if (discard) {
+    renderRecoveredReplies();
+    renderContacts();
+  } else {
+    restoreDraft(name, reply);
+    $('send-text').focus();
+  }
 }
 function discardReferences(name, removed) {
   if (S.active === name) timeline.clearReply(removed);
@@ -1762,6 +1816,7 @@ function renderDraft() {
   const largeSize = d.file?.size > regularLimit ? fileSize(d.file.size) : '';
   $('draft-size').textContent = d.file && !largeSize ? fileSize(d.file.size) : '';
   $('draft-summary').textContent = [d.quote, largeSize, d.file?.name].filter(Boolean).join(' · ');
+  renderRecoveredReplies();
 }
 // The browser may have closed between receiving an upload ACK and binding
 // the encrypted file to a message. Never resume a restored job automatically.
@@ -2114,6 +2169,13 @@ function enqueue(name, content) {
   const group = S.groups.get(name);
   const queue = S.queue.get(name) || [];
   if (queue.length >= 8) return toast('请先处理待发送消息');
+  // Reserve recovery space only for quoted text. A full recovery list must
+  // not prevent the user from sending the current plain draft.
+  if (content.quoteId && !content.file) {
+    const recovered = S.recoveredReplies.get(name)?.length || 0;
+    const pending = queue.filter(job => job.quoteId && !job.file && !job.body).length;
+    if (recovered + pending >= 8) return toast('请先处理待取回的回复，或移除引用后发送');
+  }
   const job = { ...content, name, token:S.token, from:S.me, id:crypto.randomUUID(),
     version:group?.version, keys:checkedKeys(peers(name)) };
   queue.push(job); S.queue.set(name,queue);
@@ -2305,6 +2367,7 @@ async function leaveGroup() {
     check(token);
     await api('POST', '/api/groups/leave', { ...meta, ...sealed, keys }, AbortSignal.timeout(15000));
     if (!current(token)) return;
+    S.recoveredReplies.delete(g.group);
     if (editing === g) $('group-dialog').close();
     if (S.active === g.group) closeConv();
     pollLoop();
