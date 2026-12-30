@@ -67,12 +67,17 @@ def test_reconnect(sender, peer, target):
             else:
                 sender.click('#send-btn')
             expect(sender.locator('#queue .failed')).to_have_count(1)
+            if second_page or newer_draft:
+                sender.locator('.meta').last.get_by_text('回复').click()
+                sender.fill('#send-text', 'second offline reply')
+                sender.click('#send-btn')
+                expect(sender.locator('#queue .failed')).to_have_count(2)
             if newer_draft:
                 sender.fill('#send-text', newer_draft)
             if second_page:
                 sender.fill('#send-text', 'keep this message')
                 sender.click('#send-btn')
-                expect(sender.locator('#queue .failed')).to_have_count(2)
+                expect(sender.locator('#queue .failed')).to_have_count(3)
                 fill_one_page()
             peer.once('dialog', lambda dialog: dialog.accept())
             peer.locator('[data-recall]').last.click()
@@ -91,6 +96,39 @@ def test_reconnect(sender, peer, target):
             expect(sender.locator('#send-text')).to_have_value(newer_draft or 'cancel this reply')
             expect(sender.locator('#draft')).to_be_hidden()
             expect(sender.locator('#draft-summary')).to_be_empty()
+            recovered = sender.locator('#recovered-replies')
+            if second_page or newer_draft:
+                expect(peer.locator('#messages')).not_to_contain_text('second offline reply')
+                expect(recovered).to_be_visible()
+                expect(recovered).not_to_contain_text(source)
+                count = sender.locator('#recovered-count')
+                expect(count).to_contain_text('2' if newer_draft else '1')
+                assert recovered.evaluate('el => el.scrollWidth <= el.clientWidth && document.body.scrollWidth <= innerWidth')
+                retrieve = sender.locator('#recover-reply')
+                expect(retrieve).to_be_disabled()
+                sender.fill('#send-text', '')
+                # A wrapped recall notice must not cover the recovery controls.
+                assert recovered.evaluate("""bar => {
+                    const toast = document.getElementById('toast').getBoundingClientRect();
+                    const box = bar.getBoundingClientRect();
+                    return !toast.height || toast.bottom <= box.top || toast.top >= box.bottom;
+                }""")
+                retrieve.click()
+                # A newer draft leaves both replies queued. Otherwise the first
+                # reply was already restored automatically into the empty input.
+                expect(sender.locator('#send-text')).to_have_value(
+                    'cancel this reply' if newer_draft else 'second offline reply')
+                expect(sender.locator('#draft-summary')).to_be_empty()
+                if newer_draft:
+                    expect(count).to_contain_text('1')
+                    expect(retrieve).to_be_disabled()
+                    sender.once('dialog', lambda dialog: dialog.dismiss())
+                    sender.click('#discard-reply')
+                    expect(count).to_contain_text('1')
+                    sender.once('dialog', lambda dialog: dialog.accept())
+                    sender.click('#discard-reply')
+                    expect(sender.locator('#send-text')).to_have_value('cancel this reply')
+            expect(recovered).to_be_hidden()
             # Local draft saving is opt-in. Recovery here must stay in memory.
             assert sender.evaluate("user => localStorage.getItem('qclb.drafts.v1.' + user) === null", target)
             sender.fill('#send-text', '')
