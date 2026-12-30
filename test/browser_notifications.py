@@ -1,4 +1,4 @@
-"""One origin, two receiving tabs with different accounts, and a separate sender."""
+"""One origin, multiple receiving accounts and tabs, and a separate sender."""
 import os
 from pathlib import Path
 import re
@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 from time import monotonic
 from playwright.sync_api import expect, sync_playwright
+from browser_recovery import fail_next_write
 
 root = Path(__file__).resolve().parents[1]
 
@@ -15,23 +16,23 @@ def run(browser, base):
     shared = browser.new_context(permissions=['notifications'])
     errors = []
 
-    def register(context, name):
-        page = context.new_page()
+    def sign_in(page, name, *, register=True):
         page.set_default_timeout(15000)
         page.on('pageerror', lambda err: errors.append(err.name))
         page.goto(base)
         page.evaluate('navigator.serviceWorker.ready')
-        page.click('#tab-register')
+        if register:
+            page.click('#tab-register')
+            page.fill('#f-password2', 'notification-only')
         page.fill('#f-username', name)
         page.fill('#f-password', 'notification-only')
-        page.fill('#f-password2', 'notification-only')
         page.click('#auth-submit')
         expect(page.locator('#connection')).to_contain_text('已连接')
         return page
 
-    a = register(shared, 'alice')
-    c = register(shared, 'carol')
-    b = register(browser.new_context(), 'bob')
+    a = sign_in(shared.new_page(), 'alice')
+    c = sign_in(shared.new_page(), 'carol')
+    b = sign_in(browser.new_page(), 'bob')
     b.click('[data-thread=alice]')
     # Headless Chromium reports all tabs visible. Only emulate visibility,
     # keeping ServiceWorkerRegistration, notifications and clients real.
@@ -88,6 +89,37 @@ def run(browser, base):
     }))""")
     expect(a.locator('#pref-private')).to_be_checked()
     notices(0)
+
+    # Pin in a second tab before it receives the first tab's mute event.
+    stale = shared.new_page()
+    stale.add_init_script("""window.addEventListener('storage', e => {
+        if (e.key === 'qclb.preferences.v1.alice') e.stopImmediatePropagation();
+    })""")
+    sign_in(stale, 'alice', register=False)
+    stale.click('[data-thread=bob]')
+    stale.click('#conversation-settings')
+    a.check('#pref-mute')
+    stale.wait_for_function("""() => JSON.parse(localStorage['qclb.preferences.v1.alice'])
+        .some(p => p.name === 'bob' && p.muted)""")
+    expect(stale.locator('#pref-mute')).not_to_be_checked()
+    stale.check('#pref-pin')
+    for control in ('pin', 'mute', 'private'):
+        expect(stale.locator('#pref-' + control)).to_be_checked()
+    assert stale.evaluate("""() => JSON.parse(localStorage['qclb.preferences.v1.alice'])
+        .some(p => p.name === 'bob' && p.pinned && p.muted && p.private)""")
+    # A rejected change also needs to restore the most recently saved settings.
+    expect(a.locator('#pref-pin')).to_be_checked()
+    a.uncheck('#pref-pin')
+    fail_next_write(stale, 'qclb.preferences.v1.alice')
+    stale.click('#pref-private')
+    expect(stale.locator('#toast')).to_contain_text('未保存')
+    expect(stale.locator('#pref-private')).to_be_checked()
+    expect(stale.locator('#pref-pin')).not_to_be_checked()
+    stale.uncheck('#pref-mute')
+    stale.close()
+    expect(a.locator('#pref-mute')).not_to_be_checked()
+    expect(a.locator('#pref-pin')).not_to_be_checked()
+    expect(a.locator('#pref-private')).to_be_checked()
     a.click('#conversation-close')
     send('hidden message')
     [private] = notices(1)

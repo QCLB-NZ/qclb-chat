@@ -14,7 +14,7 @@ test('per-account notification preferences hide sender names or suppress the not
   const records = new Map();
   const storage = { getItem:k => records.get(k) ?? null,
     setItem:(k,v) => records.set(k,v), removeItem:k => records.delete(k) };
-  savePreference('alice', 'bob', { private:true, pinned:true }, storage);
+  const entries = savePreference(new Map(), 'alice', 'bob', { private:true, pinned:true }, storage);
   assert.equal(records.has(preferenceKey('carol')), false);
   const settings = readPreferences(records.get(preferenceKey('alice')));
   assert.equal(settings.get('bob').pinned, true);
@@ -22,7 +22,7 @@ test('per-account notification preferences hide sender names or suppress the not
   assert.equal(notificationText('bob', { muted:true }), null);
   assert.equal(notificationText('g:team', { muted:true }), null);
   assert.ok(notificationText('bob').includes('bob'));
-  savePreference('alice', 'bob', null, storage);
+  savePreference(entries, 'alice', 'bob', null, storage);
   assert.equal(records.size, 0);
 });
 
@@ -30,10 +30,10 @@ test('leaving a group preserves newer privacy settings from another tab', () => 
   const records = new Map();
   const storage = { getItem:k => records.get(k) ?? null,
     setItem:(k,v) => records.set(k,v), removeItem:k => records.delete(k) };
-  savePreference('alice', 'g:old', { pinned:true }, storage);
-  savePreference('alice', 'bob', { private:true }, storage);
-  savePreference('alice', 'g:other', { muted:true }, storage);
-  const remaining = savePreference('alice', 'g:old', null, storage);
+  const stale = savePreference(new Map(), 'alice', 'g:old', { pinned:true }, storage);
+  const current = savePreference(stale, 'alice', 'bob', { private:true }, storage);
+  savePreference(current, 'alice', 'g:other', { muted:true }, storage);
+  const remaining = savePreference(stale, 'alice', 'g:old', null, storage);
   assert.equal(remaining.has('g:old'), false);
   assert.equal(remaining.get('bob')?.private, true);
   assert.equal(remaining.get('g:other')?.muted, true);
