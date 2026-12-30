@@ -27,6 +27,18 @@ def test_recovery(browser, url, password):
     def pending(page):
         return page.evaluate("Object.keys(localStorage).filter(k => k.startsWith('qclb.pending.')).length")
 
+    def fail_next_write(page, target):
+        page.evaluate('''target => {
+            const save = Storage.prototype.setItem;
+            Storage.prototype.setItem = function(key, value) {
+                if (this === localStorage && key === target) {
+                    Storage.prototype.setItem = save;
+                    throw new DOMException('Storage full', 'QuotaExceededError');
+                }
+                return save.call(this, key, value);
+            };
+        }''', target)
+
     original = profile()
     original.route('**/api/register', lose_success_reply, times=1)
     original.click('#tab-register')
@@ -111,6 +123,19 @@ def test_recovery(browser, url, password):
     expect(result).to_contain_text('解锁失败')
     expect(unlock).to_have_value('')
     expect(original.locator('#backup-warn')).to_be_visible()
+
+    # A failed verification record must not invalidate a usable backup.
+    fail_next_write(original, 'qclb.backup.david')
+    unlock.fill(password)
+    check.click()
+    expect(result).to_contain_text('验证通过')
+    expect(result).to_contain_text('未保存验证记录')
+    expect(unlock).to_have_value('')
+    expect(check).to_be_disabled()
+    expect(original.locator('#backup-warn')).to_be_visible()
+    assert original.evaluate("localStorage.getItem('qclb.backup.david') === null")
+    select_backup(backup)
+    expect(check).to_be_enabled()
     unlock.fill(password)
     check.click()
     expect(result).to_contain_text('验证通过')
@@ -119,6 +144,7 @@ def test_recovery(browser, url, password):
     original.click('#backup-close')
     original.context.set_offline(False)
     expect(original.locator('#backup-warn')).to_be_hidden()
+    assert original.evaluate("localStorage.getItem('qclb.backup.david') !== null")
     assert original.evaluate("localStorage['qclb.identity.david']").encode() == backup
 
     restored = profile()
@@ -127,8 +153,20 @@ def test_recovery(browser, url, password):
         restored.click('#recovery-dialog button[value=file]')
     chooser.value.set_files({'name':'backup.json','mimeType':'application/json','buffer':backup})
     expect(restored.locator('#import-status')).to_contain_text(old_fp)
+    # The identity itself must still be saved before entering chat.
+    fail_next_write(restored, 'qclb.identity.david')
     authenticate(restored)
+    expect(restored.locator('#auth-msg')).to_contain_text('保存密钥失败')
+    expect(restored.locator('#auth-view')).to_be_visible()
+    assert restored.evaluate("localStorage.getItem('qclb.identity.david') === null")
+    fail_next_write(restored, 'qclb.backup.david')
+    authenticate(restored)
+    expect(restored.locator('#toast')).to_contain_text('备份已恢复，但未保存验证记录')
+    expect(restored.locator('#connection')).to_contain_text('已连接')
     expect(restored.locator('#me-fp')).to_have_text(old_fp)
+    expect(restored.locator('#backup-warn')).to_be_visible()
+    assert restored.evaluate("localStorage.getItem('qclb.backup.david') === null")
+    assert restored.evaluate("s => localStorage.getItem('qclb.identity.david') === s", backup.decode())
     restored.click('#account-open')
     restored.click('#btn-logout')
     restored.close()
