@@ -118,7 +118,7 @@ function loadDatabase() {
       !['groups','reads','invitations'].every(key => data[key] === undefined || record(data[key])))
     throw new Error('db.json 数据库结构不完整，已停止启动');
   let last = 0;
-  const used = new Set();
+  const used = new Set(), boundFiles = new Set();
   for (const m of data.messages) {
     if (!record(m) || !Number.isSafeInteger(m.id) || m.id <= last || !Number.isFinite(m.ts) ||
         !Object.hasOwn(data.users, m.from) ||
@@ -131,6 +131,12 @@ function loadDatabase() {
           m.recalledId >= m.id || used.has(m.recalledId))
         throw new Error('db.json 撤回消息编号无效或冲突，已停止启动');
       used.add(m.recalledId);
+    }
+    // Recall deletes the ciphertext, so only one live message may own it.
+    if (m.file) {
+      if (m.recalledId !== undefined || boundFiles.has(m.file))
+        throw new Error('db.json 附件绑定冲突，已停止启动');
+      boundFiles.add(m.file);
     }
     used.add(m.id);
     last = m.id;

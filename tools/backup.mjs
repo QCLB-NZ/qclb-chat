@@ -75,7 +75,7 @@ function database(root, files) {
   requireCheck(record(db) && record(db.users) && record(db.sessions) && Array.isArray(db.messages) &&
     ['groups','reads','invitations'].every(k => db[k] === undefined || record(db[k])), '数据库结构不受支持');
   let previous = 0;
-  const used = new Set();
+  const used = new Set(), boundFiles = new Set();
   for (const m of db.messages) {
     requireCheck(record(m) && Number.isSafeInteger(m.id) && m.id > previous && Number.isFinite(m.ts) &&
       Object.hasOwn(db.users, m.from) && (m.group ? Object.hasOwn(db.groups || {}, m.group) : Object.hasOwn(db.users, m.to)),
@@ -88,6 +88,8 @@ function database(root, files) {
     used.add(m.id);
     previous = m.id;
     if (!m.file) continue;
+    requireCheck(m.recalledId === undefined && !boundFiles.has(m.file), '附件绑定冲突');
+    boundFiles.add(m.file);
     const size = sizes.get('attachments/' + m.file);
     const chunk = 512 * 1024, count = Math.ceil(size / chunk);
     const plain = size - count * 16;

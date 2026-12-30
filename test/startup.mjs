@@ -253,3 +253,25 @@ test('invalid time limits and port fail before startup can touch stored messages
     }
   }
 });
+
+test('startup and backup reject duplicate and recalled attachment bindings before cleanup', t => {
+  const root = temporary(t), dir = path.join(root, 'source'), snapshot = path.join(root, 'backup');
+  const file = randomUUID();
+  const ciphertext = writeOldFile(dir, 'attachments', file);
+  const checkpoint = writeOldFile(dir, 'upload-progress', file + '.json');
+  const db = path.join(dir, 'db.json');
+  const msg = { id:1, from:'alice', to:'bob', ts:Date.now(), file };
+  const data = { users:{ alice:{}, bob:{} }, sessions:{}, nextId:4 };
+  for (const messages of [
+    [msg, { ...msg, id:2, from:'bob', to:'alice' }],
+    [{ ...msg, id:3, recalledId:1 }],
+  ]) {
+    const raw = JSON.stringify({ ...data, messages });
+    fs.writeFileSync(db, raw);
+    assert.throws(() => create(dir, snapshot), /附件绑定/);
+    assert.ok(!fs.existsSync(snapshot));
+    refused(dir, /附件绑定/);
+    assert.equal(fs.readFileSync(db, 'utf8'), raw);
+    for (const item of [ciphertext, checkpoint]) assert.equal(fs.readFileSync(item, 'utf8'), 'private-test-value');
+  }
+});
