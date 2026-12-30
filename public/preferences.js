@@ -10,10 +10,11 @@ export function readPreferences(raw) {
   } catch { /* a corrupt setting must not block login */ }
   return entries;
 }
-export function savePreference(entries, user, name, value, storage = localStorage) {
-  const next = new Map(entries);
+export function savePreference(user, name, value, storage = localStorage) {
+  // Another tab may have saved newer settings before its storage event arrives.
+  const next = readPreferences(storage.getItem(preferenceKey(user)));
   if (value?.pinned || value?.muted || value?.private) next.set(name, value);
-  else next.delete(name);
+  else if (!next.delete(name)) return next;
   if (next.size) storage.setItem(preferenceKey(user), JSON.stringify([...next].map(([name,p]) => ({ name, ...p }))));
   else storage.removeItem(preferenceKey(user));
   return next;
