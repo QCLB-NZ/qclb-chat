@@ -319,6 +319,7 @@ button.primary:hover { background:#1d50d2; }
 #recover-reply { border-color:#cbdcf8; color:#194fbf; font-weight:600; }
 #discard-reply { border-color:transparent; background:transparent; color:#475a77; }
 #discard-reply:hover { background:#dfeafa; }
+.chat:has(#recovered-replies) ~ .toast { bottom:50%; width:max-content; pointer-events:none; }
 #voice-preview { width:100%; }
 #voice-dialog .tools { padding:0; }
 .bubble audio { display:block; width:min(100%,60vw,300px); margin:6px 0; }

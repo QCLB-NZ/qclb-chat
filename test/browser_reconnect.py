@@ -107,6 +107,12 @@ def test_reconnect(sender, peer, target):
                 retrieve = sender.locator('#recover-reply')
                 expect(retrieve).to_be_disabled()
                 sender.fill('#send-text', '')
+                # A wrapped recall notice must not cover the recovery controls.
+                assert recovered.evaluate("""bar => {
+                    const toast = document.getElementById('toast').getBoundingClientRect();
+                    const box = bar.getBoundingClientRect();
+                    return !toast.height || toast.bottom <= box.top || toast.top >= box.bottom;
+                }""")
                 retrieve.click()
                 # A newer draft leaves both replies queued. Otherwise the first
                 # reply was already restored automatically into the empty input.
