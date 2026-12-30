@@ -85,15 +85,21 @@ export function initBackupCheck({ session, verified }) {
     status.textContent = '正在本机解锁备份…';
     try {
       await Q.unwrapIdentity(check.blob, username, secret);
-      if (!check.current()) return;
-      verified(fp);
-      reset();
-      status.textContent = '验证通过。备份可解锁，且与当前账号和密钥一致。';
     } catch (err) {
       if (!check.current()) return;
       password.disabled = submit.disabled = false;
       status.textContent = err.name === 'Error' ? err.message : '备份校验失败，请检查文件和口令';
+      return;
     }
+    if (!check.current()) return;
+    // An older cached app records success with no return value and can throw on quota.
+    let recorded;
+    try { recorded = verified(fp); }
+    catch { recorded = false; }
+    reset();
+    status.textContent = recorded === false
+      ? '验证通过，但未保存验证记录。请释放本机空间后重新选择文件验证。'
+      : '验证通过。备份可解锁，且与当前账号和密钥一致。';
   };
   return () => { reset(); dialog.close(); };
 }

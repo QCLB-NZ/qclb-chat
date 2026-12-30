@@ -294,6 +294,7 @@ async function login(username, password) {
     throw err;
   });
   S.token = r.token;
+  let backupRecordMissing = false;
   try {
     let transfer;
     const serverFp = await Q.fingerprint(r.user.pubKey);
@@ -348,7 +349,7 @@ async function login(username, password) {
         localStorage.setItem(LS_KNOWN(username), JSON.stringify({ ...transfer.known, ...existing }));
         if (replacing) localStorage.removeItem(LS_BACKUP(username));
       } else {
-        localStorage.setItem(LS_BACKUP(username), localFp);
+        backupRecordMissing = !recordVerifiedBackup(username, localFp);
       }
     }
 
@@ -362,6 +363,8 @@ async function login(username, password) {
   }
   $('f-password').value = ''; $('f-password2').value = '';
   await enterChat();
+  if (backupRecordMissing && current(r.token))
+    toast('备份已恢复，但未保存验证记录。请释放本机空间后重新验证。');
 }
 
 async function onImport(ev) {
@@ -603,6 +606,14 @@ async function enterChat() {
   connection("正在同步");
   $("create-group").disabled = true;
   pollLoop();
+}
+
+// This reminder is optional. Failure to record it must not undo a successful
+// restore or turn a valid backup into a password error.
+function recordVerifiedBackup(username, fp) {
+  try { localStorage.setItem(LS_BACKUP(username), fp); }
+  catch { return false; }
+  return true;
 }
 
 function refreshBanners() {
@@ -2552,8 +2563,9 @@ async function init() {
   closeBackup = initBackupCheck({
     session:() => ({ token:S.token, username:S.me, fp:S.myFp }),
     verified:fp => {
-      localStorage.setItem(LS_BACKUP(S.me), fp);
+      const recorded = recordVerifiedBackup(S.me, fp);
       refreshBanners();
+      return recorded;
     },
   });
   closeDevices = initDevices({ api, session:() => ({
