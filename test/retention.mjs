@@ -63,7 +63,7 @@ test('a sweep synchronizes affected clients, preserves the exact cutoff and next
           assert.equal(r.status, 200);
           return r.json();
         }
-        await work({ tick, poll });
+        await work({ tick, poll, url });
       } finally {
         await lines.return();
         child.kill();
@@ -102,8 +102,28 @@ test('a sweep synchronizes affected clients, preserves the exact cutoff and next
       assert.equal(saved.historyBefore, started+1);
       assert.equal((await poll(2, results[2].revision)).revision, undefined);
     });
-    await run(0, async ({ tick, poll }) => {
+    await run(0, async ({ tick, poll, url }) => {
+      // Upload expiry is independent of message retention and directory entries.
+      async function begin() {
+        const res = await fetch(url + '/api/files/upload', {
+          method:'POST', headers:{ Authorization:'Bearer ' + tokens[0], 'Content-Type':'application/json' },
+          body:JSON.stringify({ clientId:randomUUID(), size:1024 }),
+        });
+        assert.equal(res.status, 200);
+        const { id } = await res.json();
+        return { file:path.join(root, 'attachments', id), record:path.join(root, 'upload-progress', id + '.json') };
+      }
+      const missing = await begin();
+      fs.unlinkSync(missing.file);
+      await tick('sweep 3599999');
+      assert.ok(fs.existsSync(missing.record));
+      const recent = await begin();
+      await tick('sweep 1');
+      assert.ok(!fs.existsSync(missing.record), 'expired progress survives a missing ciphertext');
+      assert.ok(fs.existsSync(recent.record) && fs.existsSync(recent.file));
+
       await tick('sweep ' + 2*day);
+      assert.ok(!fs.existsSync(recent.record) && !fs.existsSync(recent.file));
       const current = await poll(0);
       assert.equal(current.historyBefore, started+1);
       assert.deepEqual(current.messages.map(m => m.id), [5]);
