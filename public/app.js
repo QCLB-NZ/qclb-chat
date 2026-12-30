@@ -642,7 +642,14 @@ function notifyIncoming(from, item) {
   notices.show(from, item, notificationText(from, pref), pref?.private);
 }
 
-const saveKnown = () => localStorage.setItem(LS_KNOWN(S.me), JSON.stringify(S.known));
+class FingerprintStorageError extends Error {}
+function saveKnown(known) {
+  try { localStorage.setItem(LS_KNOWN(S.me), JSON.stringify(known)); }
+  catch (err) {
+    throw new FingerprintStorageError(err?.name === 'QuotaExceededError' ? '本机空间不足' : '本机存储不可用');
+  }
+  S.known = known;
+}
 const saveGroupVersions = () => {
   try { localStorage.setItem(LS_GROUP_VER(S.me), JSON.stringify(S.groupVersions)); } catch { /* ignore */ }
 };
@@ -664,21 +671,38 @@ function connection(text, waiting = false) {
   $('connection').textContent = text;
   $('connection').classList.toggle('wait', waiting);
 }
-async function loadDirectory(token) {
-  const { users } = await api('GET', '/api/users');
+function applyDirectory(users) {
   for (const u of users) {
-    const fp = await Q.fingerprint(u.pubKey);
-    check(token);
-    if (u.username === S.me && S.myFp !== fp) {
+    if (S.users.get(u.username)?.fp !== u.fp) S.bases.delete(u.username);
+    S.users.set(u.username, { ...u, keyChanged: S.known[u.username] !== u.fp });
+  }
+}
+async function loadDirectory(token, gen) {
+  const { users } = await api('GET', '/api/users', null, S.pollAbort.signal);
+  for (const u of users) {
+    u.fp = await Q.fingerprint(u.pubKey);
+    if (!current(token) || gen !== S.pollGen) return;
+    if (u.username === S.me && S.myFp !== u.fp) {
       logout();
       authMsg('本账号的密钥已更换，请重新登录');
       throw new Error('密钥已更换');
     }
-    if (S.users.get(u.username)?.fp !== fp) S.bases.delete(u.username);
-    if (!Object.hasOwn(S.known, u.username)) S.known[u.username] = fp;
-    S.users.set(u.username, { ...u, fp, keyChanged: S.known[u.username] !== fp });
   }
-  saveKnown();
+  // A user may have confirmed a key while the fingerprints were being computed.
+  const added = users.filter(u => !Object.hasOwn(S.known, u.username));
+  if (added.length) {
+    const known = { ...S.known };
+    for (const u of added) known[u.username] = u.fp;
+    try { saveKnown(known); }
+    catch (err) {
+      // Still block changed keys immediately, without trusting any new contacts.
+      applyDirectory(users.filter(u => S.users.has(u.username) && S.known[u.username] !== u.fp));
+      if (S.active) renderConvHead();
+      renderContacts();
+      throw err;
+    }
+  }
+  applyDirectory(users);
 }
 
 function getBase(peer) {
@@ -719,7 +743,10 @@ const liveChat = initLiveChat({
 });
 
 async function syncState(r, token, gen) {
-  if (r.directory !== S.directory) await loadDirectory(token);
+  if (r.directory !== S.directory) {
+    await loadDirectory(token, gen);
+    if (!current(token) || gen !== S.pollGen) return;
+  }
   const groups = new Map();
   let versionsUpdated = false;
   for (const g of r.groups) {
@@ -963,11 +990,11 @@ async function pollLoop() {
         openConv(S.nextGroup); S.nextGroup = null;
       }
       markRead();
-    } catch {
+    } catch (err) {
       if (!current(token) || gen !== S.pollGen) break;
       immediate = true;
       deferRetries();
-      connection('连接中断 · 正在重连', true);
+      connection(err instanceof FingerprintStorageError ? err.message + ' · 正在重试' : '连接中断 · 正在重连', true);
       await sleep(2500);
     }
   }
@@ -2486,7 +2513,8 @@ function onTrust() {
 function trustCurrentPeer() {
   const peer = S.active;
   const u = S.users.get(peer);
-  S.known[peer] = u.fp; saveKnown();
+  try { saveKnown({ ...S.known, [peer]:u.fp }); }
+  catch (err) { return toast(err.message + '，未保存指纹。请处理后重新核对。'); }
   u.keyChanged = false;
   for (const [thread, list] of S.msgs) {
     let updated = false;

@@ -9,7 +9,7 @@ import tempfile
 import traceback
 from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
-from browser_recovery import test_recovery
+from browser_recovery import fail_next_write, test_recovery
 from browser_voice import test_voice
 from browser_timeline import test_timeline, test_search
 from browser_invites import test_invites
@@ -362,7 +362,7 @@ def run(browser, url, data):
     entry.close()
     test_invite_fallback(browser, url)
 
-    def register(name, width):
+    def register(name, width, *, fail_directory=False):
         context = browser.new_context(viewport={'width': width, 'height': 760}, service_workers='allow')
         page = context.new_page()
         page.set_default_timeout(12000)
@@ -370,10 +370,19 @@ def run(browser, url, data):
         page.goto(url)
         page.click('#tab-register')
         page.fill('#f-username', ' ' + name.upper() + ' ')
+        if fail_directory:
+            fail_next_write(page, 'qclb.known.' + name)
         page.fill('#f-password', password)
         page.fill('#f-password2', password)
         page.click('#auth-submit')
+        if fail_directory:
+            expect(page.locator('#connection')).to_have_text('本机空间不足 · 正在重试')
+            assert page.evaluate("u => localStorage.getItem('qclb.known.' + u) === null", name)
+            original_fp = page.locator('#me-fp').inner_text()
         expect(page.locator('#connection')).to_contain_text('已连接')
+        if fail_directory:
+            expect(page.locator('#me-fp')).to_have_text(original_fp)
+            assert page.evaluate("u => !!JSON.parse(localStorage['qclb.known.' + u]).alice", name)
         page.evaluate("""async () => {
             if (navigator.serviceWorker.controller) return;
             await new Promise((resolve, reject) => {
@@ -387,7 +396,7 @@ def run(browser, url, data):
         return page
 
     expect.set_options(timeout=10000)
-    a, b, c = register('alice', 1150), register('bob', 390), register('carol', 1024)
+    a, b, c = register('alice', 1150), register('bob', 390, fail_directory=True), register('carol', 1024)
     a.click('#start-chat')
     expect(a.locator('#contact-filter')).to_be_focused()
     contact(a, 'bob')
@@ -1136,9 +1145,17 @@ def run(browser, url, data):
     scan(a, b)
     expect(a.locator('#verify-accept')).to_be_visible()
     expect(a.locator('#send-btn')).to_be_disabled()
+    fail_next_write(a, 'qclb.known.alice')
+    a.click('#verify-accept')
+    expect(a.locator('#toast')).to_contain_text('未保存指纹')
+    expect(a.locator('#send-btn')).to_be_disabled()
+    assert a.evaluate("JSON.parse(localStorage['qclb.known.alice']).bob === 'previous fingerprint'")
+    a.click('#verify')
+    scan(a, b)
     a.click('#verify-accept')
     b.click('#verify-close')
     expect(a.locator('#send-btn')).to_be_enabled()
+    assert a.evaluate("fp => JSON.parse(localStorage['qclb.known.alice']).bob === fp", b.locator('#me-fp').inner_text())
     contact(a, 'Secret team')
     expect(a.locator('#send-btn')).to_be_enabled()
     print('QR explicit key confirmation OK')
