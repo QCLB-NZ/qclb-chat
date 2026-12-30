@@ -20,8 +20,10 @@ def test_recovery(browser, url, password):
     username = 'david'
     errors = []
 
-    def profile():
-        page = browser.new_page(viewport={'width': 360, 'height': 740})
+    viewport = {'width': 360, 'height': 740}
+
+    def profile(context=None):
+        page = context.new_page() if context else browser.new_page(viewport=viewport)
         page.on('pageerror', lambda err: errors.append(str(err)))
         page.set_default_timeout(12000)
         page.goto(url)
@@ -172,7 +174,7 @@ def test_recovery(browser, url, password):
     restored.click('#btn-logout')
     restored.close()
 
-    new = profile()
+    new = profile(browser.new_context(viewport=viewport))
     updates = []
     new.on('request', lambda req: updates.append(req.url) if req.url.endswith('/api/keys') else None)
     authenticate(new)
@@ -209,10 +211,27 @@ def test_recovery(browser, url, password):
     original.click('#backup-open')
     delay_read()
 
-    # The server committed the change but the client missed its acknowledgement.
+    # An old-key login in another tab must not erase a reset still in flight.
     new.reload()
-    new.route('**/api/keys', lose_success_reply, times=1)
-    choose_reset(new)
+    sibling = profile(new.context)
+    sibling.set_input_files('#f-import', {'name':'old.json','mimeType':'application/json','buffer':backup})
+    expect(sibling.locator('#import-status')).to_contain_text(old_fp)
+    held = []
+    new.route('**/api/keys', lambda route: held.append(route), times=1)
+    with new.expect_request('**/api/keys'):
+        choose_reset(new)
+    assert pending(new) == 1
+    staged_fp = new.evaluate("""async () => {
+        const { fingerprint } = await import('/qcrypto.js');
+        const key = Object.keys(localStorage).find(k => k.startsWith('qclb.pending.david.'));
+        return fingerprint(JSON.parse(localStorage[key]).pub);
+    }""")
+    authenticate(sibling)
+    expect(sibling.locator('#connection')).to_contain_text('已连接')
+    expect(sibling.locator('#me-fp')).to_have_text(old_fp)
+    sibling.close()
+    # The server commits the reset, but this tab misses its acknowledgement.
+    lose_success_reply(held.pop())
     expect(new.locator('#auth-msg')).to_contain_text('未确认')
     assert pending(new) == 1
     expect(original.locator('#auth-view')).to_be_visible()
@@ -223,7 +242,8 @@ def test_recovery(browser, url, password):
     new.reload()
     authenticate(new)
     expect(new.locator('#connection')).to_contain_text('已连接')
-    expect(new.locator('#me-fp')).not_to_have_text(old_fp)
+    expect(new.locator('#me-fp')).to_have_text(staged_fp)
+    assert staged_fp != old_fp
     new.click('#account-open')
     new.click('#backup-open')
     new.set_input_files('#backup-file', {'name':'old.json','mimeType':'application/json','buffer':backup})
@@ -269,12 +289,17 @@ def test_recovery(browser, url, password):
     assert original.evaluate("localStorage['qclb.backup.david']") == new_fp
     original.wait_for_function("keys => keys.every(k => localStorage.getItem(k) === null)", arg=copies)
 
+    def stage_local_copy(damaged=False):
+        original.evaluate("""damaged => {
+            const saved = localStorage['qclb.identity.david'];
+            const {x, y} = JSON.parse(saved).pub;
+            const key = 'qclb.pending.david.' + x + '.' + y;
+            localStorage[key] = damaged ? '{' : saved;
+            window.stagedMatches = () => localStorage.getItem(key) === saved;
+        }""", damaged)
+
     # A matching pending copy left after a successful save is only cleanup work.
-    original.evaluate("""() => {
-        const saved = localStorage['qclb.identity.david'];
-        const {x, y} = JSON.parse(saved).pub;
-        localStorage['qclb.pending.david.' + x + '.' + y] = saved;
-    }""")
+    stage_local_copy()
     original.reload()
     fail_next_write(original, 'qclb.identity.david')
     authenticate(original)
@@ -289,8 +314,15 @@ def test_recovery(browser, url, password):
     expect(other.locator('#me-fp')).not_to_have_text(new_fp)
     expect(original.locator('#auth-view')).to_be_visible()
     original.reload()
+    # A rejected retry must not remove a repaired copy another tab may need.
+    stage_local_copy(damaged=True)
+    original.route('**/api/keys', lambda route: route.fulfill(status=409, json={'error':'换钥冲突'}), times=1)
+    choose_reset(original)
+    expect(original.locator('#auth-msg')).to_contain_text('换钥冲突')
+    assert original.evaluate('window.stagedMatches()')
     choose_reset(original)
     expect(original.locator('#connection')).to_contain_text('已连接')
+    assert pending(original) == 0
     expect(original.locator('#me-fp')).to_have_text(new_fp)
     assert original.evaluate("localStorage['qclb.backup.david']") == new_fp
     other.close()
@@ -357,6 +389,6 @@ def test_recovery(browser, url, password):
     shared.close()
 
     assert not errors, errors
-    new.close()
+    new.context.close()
     original.close()
     print('safe reset, interrupted registration and key change recovery OK', flush=True)

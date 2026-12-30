@@ -193,18 +193,12 @@ async function onAuthSubmit(ev) {
 // A browser may lose the response *after* a key change reached the server.
 // Stage the password-wrapped copy first. Match by the returned public key on retry.
 const pendingIdentity = (user, pub) => 'qclb.pending.' + user + '.' + pub.x + '.' + pub.y;
-function clearStalePendingIdentities(user) {
+// A different key may still be awaiting a response in another tab. Even the
+// same public key can have a newer wrapped copy by the time our request ends.
+function clearPendingIdentity(key, staged) {
   try {
-    const prefix = 'qclb.pending.' + user + '.';
-    const stale = [];
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i);
-      // Usernames may contain dots. Only the two base64url coordinates
-      // can follow this exact account's prefix.
-      if (key?.startsWith(prefix) && /^[\w-]+\.[\w-]+$/.test(key.slice(prefix.length))) stale.push(key);
-    }
-    for (const key of stale) localStorage.removeItem(key);
-  } catch { /* best effort */ }
+    if (localStorage.getItem(key) === staged) localStorage.removeItem(key);
+  } catch { /* A matching login can retry cleanup. */ }
 }
 function sameIdentity(saved, pub) {
   try {
@@ -231,26 +225,33 @@ function storeIdentity(blob, clearIfMissing) {
     }
     clearStoredUploads(username).catch(() => toast('旧续传副本清理失败，请检查本机存储'));
   }
-  try { localStorage.removeItem(pendingIdentity(username, pub)); }
-  catch { /* Retried by clearStalePendingIdentities after login. */ }
 }
-async function publishIdentity(blob, request, onConfirmed) {
+async function publishIdentity(blob, request, { generated = false, onConfirmed } = {}) {
   const key = pendingIdentity(blob.username, blob.pub);
-  try { localStorage.setItem(key, JSON.stringify(blob)); }
-  catch { throw new Error('本机存储空间不足或不可用，未向服务器提交新密钥'); }
+  const staged = JSON.stringify(blob);
+  let created;
+  try {
+    const previous = localStorage.getItem(key);
+    created = previous === null;
+    // Reuse an identical copy, but never rely on a stale or damaged envelope.
+    if (previous !== staged) localStorage.setItem(key, staged);
+  } catch { throw new Error('本机存储空间不足或不可用，未向服务器提交新密钥'); }
   try {
     const response = await request();
     if (response.user?.pubKey?.x !== blob.pub.x || response.user?.pubKey?.y !== blob.pub.y)
       throw new Error('密钥确认响应无效');
   } catch (err) {
     if (err.status >= 400 && err.status < 500 && err.status !== 408) {
-      localStorage.removeItem(key);
+      // A failed re-publication says nothing about another request for the
+      // same imported key, which could have succeeded without a response.
+      if (generated && created) clearPendingIdentity(key, staged);
       throw err;
     }
     throw new Error('未确认密钥保存结果。请在此浏览器重新登录，暂勿清除本站数据。');
   }
   onConfirmed?.();
   storeIdentity(blob, true);
+  clearPendingIdentity(key, staged);
 }
 
 function confirmKeyChange(username, serverFp, localFp) {
@@ -293,7 +294,7 @@ async function register(username, password, invite, onConfirmed) {
   const blob = await Q.wrapIdentity(id.privateKey, id.pubJwk, username, password);
   const auth = await Q.deriveAuth(username, password);
   await publishIdentity(blob, () => api('POST', '/api/register',
-    { username, auth, pubKey: id.pubJwk, invite }, AbortSignal.timeout(30000)), onConfirmed);
+    { username, auth, pubKey: id.pubJwk, invite }, AbortSignal.timeout(30000)), { generated:true, onConfirmed });
 }
 
 async function login(username, password) {
@@ -322,7 +323,8 @@ async function login(username, password) {
       transfer = await unpackLink(link, payload);
     }
     const imported = transfer?.blob || backup;
-    const staged = localStorage.getItem(pendingIdentity(username, r.user.pubKey));
+    const pending = pendingIdentity(username, r.user.pubKey);
+    const staged = localStorage.getItem(pending);
     let blob = imported || JSON.parse(staged || localStorage.getItem(LS_ID(username)) || 'null');
 
     const previousKey = r.user.pubKey.x + '.' + r.user.pubKey.y;
@@ -332,7 +334,7 @@ async function login(username, password) {
       const fresh = await Q.generateIdentity();
       blob = await Q.wrapIdentity(fresh.privateKey, fresh.pubJwk, username, password);
       await publishIdentity(blob, () => api('PUT', '/api/keys',
-        { auth, pubKey:fresh.pubJwk, previous:previousKey }, AbortSignal.timeout(30000)));
+        { auth, pubKey:fresh.pubJwk, previous:previousKey }, AbortSignal.timeout(30000)), { generated:true });
     }
 
     const id = await Q.unwrapIdentity(blob, username, password);
@@ -348,8 +350,9 @@ async function login(username, password) {
       if (!await confirmKeyChange(username, serverFp, localFp)) throw new Error('未更改密钥');
       await publishIdentity(blob, () => api('PUT', '/api/keys',
         { auth, pubKey:id.pubJwk, previous:previousKey }, AbortSignal.timeout(30000)));
-    } else if (imported || (staged && staged !== saved)) {
-      storeIdentity(blob, !!staged);
+    } else if (imported || staged) {
+      if (imported || staged !== saved) storeIdentity(blob, !!staged);
+      if (staged) clearPendingIdentity(pending, staged);
     }
     if (imported) {
       if (transfer) {
@@ -362,7 +365,6 @@ async function login(username, password) {
     }
 
     S.me = username; S.priv = id.privateKey; S.myPub = id.pubJwk; S.myFp = localFp;
-    clearStalePendingIdentities(username);
     clearImport();
   } catch (e) {
     try { await api('POST', '/api/logout', null, AbortSignal.timeout(5000)); } catch { /* ignore */ }
