@@ -200,11 +200,39 @@ function clearPendingIdentity(key, staged) {
     if (localStorage.getItem(key) === staged) localStorage.removeItem(key);
   } catch { /* A matching login can retry cleanup. */ }
 }
-function sameIdentity(saved, pub) {
-  try {
-    const previous = JSON.parse(saved);
-    return previous?.pub?.x === pub.x && previous?.pub?.y === pub.y;
-  } catch { return false; } // Damaged local copy.
+function identityRecord(key) {
+  try { return localStorage.getItem(key); }
+  catch { throw new Error('无法读取本机密钥。请保留本站数据，检查本机存储后重试。'); }
+}
+function parseIdentity(raw) {
+  try { return JSON.parse(raw); }
+  catch { return null; } // Never display stored contents from a JSON error.
+}
+function sameIdentity(blob, pub) {
+  return blob?.pub?.x === pub.x && blob?.pub?.y === pub.y;
+}
+async function unlockLocalIdentity(username, password, pub, staged) {
+  const saved = identityRecord(LS_ID(username));
+  if (staged === null && saved === null) return null;
+  for (const raw of new Set([staged, saved])) {
+    if (raw === null) continue;
+    const blob = parseIdentity(raw);
+    // A pending record is for automatic recovery only. Neither it nor a
+    // fallback may offer to replace the account key with a different one.
+    if (staged !== null && (blob?.username !== username || !sameIdentity(blob, pub))) continue;
+    try {
+      const id = await Q.unwrapIdentity(blob, username, password);
+      return { blob, id, raw, saved };
+    } catch { /* A damaged pending copy may still have a usable saved counterpart. */ }
+  }
+  throw new Error('无法恢复本机密钥。请保留本站数据，通过密钥备份或已登录设备恢复。');
+}
+function clearRecoveredIdentity(key, staged, blob) {
+  // A misfiled copy may be the only one left for another account or key.
+  const copy = parseIdentity(staged);
+  if (copy?.username && copy.username !== blob.username) return;
+  if (copy?.pub && !sameIdentity(copy, blob.pub)) return;
+  clearPendingIdentity(key, staged);
 }
 function storeIdentity(blob, clearIfMissing) {
   const { username, pub } = blob;
@@ -213,7 +241,7 @@ function storeIdentity(blob, clearIfMissing) {
   try {
     // Publishing the current local key again changes only the server.
     const saved = localStorage.getItem(LS_ID(username));
-    changed = saved ? !sameIdentity(saved, pub) : clearIfMissing;
+    changed = saved ? !sameIdentity(parseIdentity(saved), pub) : clearIfMissing;
     localStorage.setItem(LS_ID(username), JSON.stringify(blob));
   } catch {
     throw new Error('本机保存密钥失败。请释放存储空间后重新登录，不要清除本站数据。');
@@ -324,8 +352,9 @@ async function login(username, password) {
     }
     const imported = transfer?.blob || backup;
     const pending = pendingIdentity(username, r.user.pubKey);
-    const staged = localStorage.getItem(pending);
-    let blob = imported || JSON.parse(staged || localStorage.getItem(LS_ID(username)) || 'null');
+    const staged = identityRecord(pending);
+    const local = imported ? null : await unlockLocalIdentity(username, password, r.user.pubKey, staged);
+    let blob = imported || local?.blob;
 
     const previousKey = r.user.pubKey.x + '.' + r.user.pubKey.y;
     const creating = !blob;
@@ -337,11 +366,11 @@ async function login(username, password) {
         { auth, pubKey:fresh.pubJwk, previous:previousKey }, AbortSignal.timeout(30000)), { generated:true });
     }
 
-    const id = await Q.unwrapIdentity(blob, username, password);
+    const id = local?.id || await Q.unwrapIdentity(blob, username, password);
     const localFp = await Q.fingerprint(id.pubJwk);
     // A pending copy left after a successful save is not another key change.
-    const saved = (imported || staged) && localStorage.getItem(LS_ID(username));
-    if (imported && saved && !sameIdentity(saved, id.pubJwk)) {
+    const saved = (imported || staged !== null) && identityRecord(LS_ID(username));
+    if (imported && saved && !sameIdentity(parseIdentity(saved), id.pubJwk)) {
       if (!confirm('此备份将覆盖本机另一把私钥。请确保旧私钥已另行备份。继续恢复？'))
         throw new Error('已取消恢复');
     }
@@ -350,9 +379,12 @@ async function login(username, password) {
       if (!await confirmKeyChange(username, serverFp, localFp)) throw new Error('未更改密钥');
       await publishIdentity(blob, () => api('PUT', '/api/keys',
         { auth, pubKey:id.pubJwk, previous:previousKey }, AbortSignal.timeout(30000)));
-    } else if (imported || staged) {
-      if (imported || staged !== saved) storeIdentity(blob, !!staged);
-      if (staged) clearPendingIdentity(pending, staged);
+    } else if (imported || staged !== null) {
+      // Another tab can change the saved identity while we unlock it.
+      if (local && saved !== local.saved && saved !== local.raw)
+        throw new Error('本机密钥已变更，请重新登录。');
+      if (imported || saved !== local.raw) storeIdentity(blob, staged !== null);
+      if (staged !== null) clearRecoveredIdentity(pending, staged, blob);
     }
     if (imported) {
       if (transfer) {

@@ -177,6 +177,20 @@ def test_recovery(browser, url, password):
     new = profile(browser.new_context(viewport=viewport))
     updates = []
     new.on('request', lambda req: updates.append(req.url) if req.url.endswith('/api/keys') else None)
+    # An unreadable store is not proof that this is a new device.
+    new.evaluate("""() => {
+        const read = Storage.prototype.getItem;
+        Storage.prototype.getItem = function(key) {
+            if (key === 'qclb.identity.david') {
+                Storage.prototype.getItem = read;
+                throw new DOMException('Storage unavailable', 'SecurityError');
+            }
+            return read.call(this, key);
+        };
+    }""")
+    authenticate(new)
+    expect(new.locator('#auth-msg')).to_contain_text('检查本机存储')
+    expect(new.locator('#recovery-dialog')).to_be_hidden()
     authenticate(new)
     expect(new.locator('#recovery-dialog')).to_be_visible()
     expect(new.locator('#recovery-server')).to_contain_text(old_fp)
@@ -258,9 +272,28 @@ def test_recovery(browser, url, password):
     expect(original.locator('#auth-msg')).to_contain_text('未更改')
     expect(new.locator('#chat-view')).to_be_visible()
 
-    # A rejected replacement must leave the old identity and its local data intact.
+    # A damaged recovery copy cannot justify switching back to an old local key.
     new_fp = new.locator('#me-fp').inner_text()
     replacement = new.evaluate("localStorage['qclb.identity.david']").encode()
+    recovery_calls = []
+    original.on('request', lambda req: recovery_calls.append(req.url.rsplit('/', 1)[-1])
+                if req.url.endswith(('/api/login', '/api/logout', '/api/keys')) else None)
+    original.evaluate("""({x, y}) => {
+        const key = 'qclb.pending.david.' + x + '.' + y;
+        localStorage[key] = 'bad_copy_test';
+        window.keptPending = () => localStorage.getItem(key) === 'bad_copy_test';
+    }""", json.loads(replacement)['pub'])
+    with original.expect_response('**/api/logout') as ended:
+        authenticate(original)
+    assert ended.value.status == 200
+    expect(original.locator('#auth-msg')).to_contain_text('备份')
+    expect(original.locator('#auth-msg')).not_to_contain_text('bad_copy')
+    expect(original.locator('#recovery-dialog')).to_be_hidden()
+    assert recovery_calls == ['login', 'logout']
+    assert original.evaluate('window.keptPending()')
+    assert original.evaluate("s => localStorage['qclb.identity.david'] === s", backup.decode())
+
+    # Explicit restore still takes precedence and a rejected write leaves both copies intact.
     original.set_input_files('#f-import', {'name':'new.json','mimeType':'application/json','buffer':replacement})
     expect(original.locator('#import-status')).to_contain_text(new_fp)
     original.evaluate("""async () => {
@@ -279,6 +312,7 @@ def test_recovery(browser, url, password):
     authenticate(original)
     expect(original.locator('#auth-msg')).to_contain_text('保存密钥失败')
     expect(original.locator('#chat-view')).to_be_hidden()
+    assert original.evaluate('window.keptPending()')
     assert original.evaluate("localStorage['qclb.identity.david']").encode() == backup
     assert original.evaluate("localStorage['qclb.backup.david']") == old_fp
     assert original.evaluate("keys => keys.map(k => localStorage.getItem(k))", copies) == before
@@ -286,26 +320,32 @@ def test_recovery(browser, url, password):
     authenticate(original)
     expect(original.locator('#connection')).to_contain_text('已连接')
     expect(original.locator('#me-fp')).to_have_text(new_fp)
+    assert pending(original) == 0
     assert original.evaluate("localStorage['qclb.backup.david']") == new_fp
     original.wait_for_function("keys => keys.every(k => localStorage.getItem(k) === null)", arg=copies)
 
-    def stage_local_copy(damaged=False):
-        original.evaluate("""damaged => {
+    def stage_local_copy(damage):
+        original.evaluate("""damage => {
             const saved = localStorage['qclb.identity.david'];
-            const {x, y} = JSON.parse(saved).pub;
+            const blob = JSON.parse(saved);
+            const {x, y} = blob.pub;
             const key = 'qclb.pending.david.' + x + '.' + y;
-            localStorage[key] = damaged ? '{' : saved;
+            localStorage[key] = damage === 'truncated'
+                ? JSON.stringify({...blob, ct:blob.ct.slice(4)}) : (damage ?? saved);
             window.stagedMatches = () => localStorage.getItem(key) === saved;
-        }""", damaged)
+        }""", damage)
 
-    # A matching pending copy left after a successful save is only cleanup work.
-    stage_local_copy()
-    original.reload()
-    fail_next_write(original, 'qclb.identity.david')
-    authenticate(original)
-    expect(original.locator('#connection')).to_contain_text('已连接')
-    assert pending(original) == 0
-    assert original.evaluate("localStorage['qclb.backup.david']") == new_fp
+    # A duplicate or damaged pending copy must not cause a rewrite of a usable saved key.
+    for damage in (None, '{', 'null', 'truncated'):
+        stage_local_copy(damage)
+        original.reload()
+        fail_next_write(original, 'qclb.identity.david')
+        authenticate(original)
+        expect(original.locator('#connection')).to_contain_text('已连接')
+        expect(original.locator('#me-fp')).to_have_text(new_fp)
+        assert pending(original) == 0 and 'keys' not in recovery_calls
+        assert original.evaluate("s => localStorage['qclb.identity.david'] === s", replacement.decode())
+        assert original.evaluate("localStorage['qclb.backup.david']") == new_fp
 
     # Republishing the same local identity after a remote reset keeps its verification.
     other = profile()
@@ -315,7 +355,7 @@ def test_recovery(browser, url, password):
     expect(original.locator('#auth-view')).to_be_visible()
     original.reload()
     # A rejected retry must not remove a repaired copy another tab may need.
-    stage_local_copy(damaged=True)
+    stage_local_copy('{')
     original.route('**/api/keys', lambda route: route.fulfill(status=409, json={'error':'换钥冲突'}), times=1)
     choose_reset(original)
     expect(original.locator('#auth-msg')).to_contain_text('换钥冲突')
