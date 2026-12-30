@@ -53,6 +53,11 @@ export async function testUploadRestarts({ api, check, alice, bob, keys, pair, r
     ...await Q.encryptMessage(pair, 'alice', 'bob', '', { attachment:{ ...meta,id,name:'test.bin' } }) };
   const sent = await api('POST', '/api/messages', body, alice.token);
   check('消息落盘后清理断点', sent.status === 200 && !fs.existsSync(record(id)));
+  const late = await begin();
+  check('发送后迟到的续传请求不会创建新上传', late.status === 409 && late.data.code === 'MESSAGE_COMMITTED');
+  const other = await api('POST', endpoint, { clientId, size }, bob.token);
+  check('另一账号仍可独立使用相同的消息编号', other.status === 200 &&
+    (await api('DELETE', endpoint + '?id=' + other.data.id, null, bob.token)).status === 200);
   const expired = (await begin(randomUUID())).data.id;
   const damaged = (await begin(randomUUID())).data.id;
   const truncated = (await begin(randomUUID())).data.id;
@@ -99,6 +104,13 @@ export async function testUploadRestarts({ api, check, alice, bob, keys, pair, r
       !fs.existsSync(record(init.id)) && !fs.existsSync(dataPath(init.id)));
     await cancel(fresh.id);
   }
+  const retry = await api('POST', '/api/messages', body, alice.token);
+  check('重启后拒绝重复上传但允许原消息幂等重试', (await begin()).data.code === 'MESSAGE_COMMITTED' &&
+    retry.status === 200 && retry.data.id === sent.data.id);
+  const recalled = await api('POST', '/api/messages/recall', { id:sent.data.id, clientId }, alice.token);
+  const stale = await begin();
+  check('撤回后不能用原消息编号重新申请断点', recalled.status === 200 &&
+    stale.status === 409 && stale.data.code === 'MESSAGE_RECALLED');
   const extra = (await begin(randomUUID())).data.id;
   await cancel(extra);
   check('放弃上传同时移除进度和密文', !fs.existsSync(record(extra)) && !fs.existsSync(dataPath(extra)));

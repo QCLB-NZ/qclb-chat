@@ -615,6 +615,11 @@ function activeUpload(req, url) {
   if (u.busy) throw uploadError('UPLOAD_BUSY', '附件正在写入');
   return { id, u };
 }
+// Message retries and upload retries share the same sender-scoped namespace.
+// Retention removes the reservation together with the message or recall.
+function committedMessage(sender, clientId) {
+  return db.messages.find(m => m.from === sender && m.clientId === clientId);
+}
 const attachmentRoutes = {
   // A repeated start after a lost response returns the committed byte offset.
   // The client keeps the original ciphertext for this clientId across retries.
@@ -622,6 +627,9 @@ const attachmentRoutes = {
     const { clientId, size, fileVersion } = await readJson(req);
     const { username } = authUser(req);
     if (typeof clientId !== 'string' || !filePattern.test(clientId)) throw new HttpError(400, '消息编号无效');
+    const old = committedMessage(username, clientId);
+    if (old?.recalledId) throw uploadError('MESSAGE_RECALLED', '该消息已撤回');
+    if (old) throw uploadError('MESSAGE_COMMITTED', '消息已发送，请同步会话');
     for (const [id, u] of uploads) {
       if (u.clientId !== clientId || u.username !== username || Date.now() - u.at >= uploadTTL) continue;
       if (!u.busy && !hasUploadPrefix(id, u)) continue;
@@ -1383,7 +1391,7 @@ const routes = {
     const { to, file, clientId, group, version } = body;
     if (clientId !== undefined) {
       if (typeof clientId !== 'string' || !filePattern.test(clientId)) throw new HttpError(400, '消息编号无效');
-      const old = db.messages.find(m => m.from === from && m.clientId === clientId);
+      const old = committedMessage(from, clientId);
       if (old) {
         if (old.recalledId) {
           const err = new HttpError(409, '该消息已撤回');
