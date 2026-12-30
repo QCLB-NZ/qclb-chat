@@ -82,6 +82,11 @@ def run(browser, base):
     notices(1)
     a.click('#conversation-settings')
     a.check('#pref-private')
+    # An older tab's queued event can arrive after Alice enabled privacy.
+    a.evaluate("""() => window.dispatchEvent(new StorageEvent('storage', {
+        storageArea:localStorage, key:'qclb.preferences.v1.alice', newValue:'[]'
+    }))""")
+    expect(a.locator('#pref-private')).to_be_checked()
     notices(0)
     a.click('#conversation-close')
     send('hidden message')

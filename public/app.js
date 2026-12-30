@@ -819,7 +819,7 @@ async function syncState(r, token, gen) {
     S.msgs.delete(name); S.drafts.delete(name); S.recoveredReplies.delete(name); S.queue.delete(name);
     draftStore.forget(name);
     if (S.preferences.has(name)) {
-      try { S.preferences = savePreference(S.preferences, S.me, name, null); }
+      try { S.preferences = savePreference(S.me, name, null); }
       catch { S.preferences.delete(name); }
     }
     if (editing?.group === name) $('group-dialog').close();
@@ -1108,8 +1108,7 @@ function updateConversationSettings() {
   if (!S.active || !S.me) return;
   const pref = { pinned:$('pref-pin').checked, muted:$('pref-mute').checked, private:$('pref-private').checked };
   try {
-    const current = readPreferences(localStorage.getItem(preferenceKey(S.me)));
-    S.preferences = savePreference(current, S.me, S.active, pref);
+    S.preferences = savePreference(S.me, S.active, pref);
     reminders?.update();
     renderContacts();
     notices.sync(S.reads, S.me, S.preferences);
@@ -2634,8 +2633,11 @@ async function init() {
   $('conversation-close').onclick = () => $('conversation-dialog').close();
   $('conversation-dialog').onchange = updateConversationSettings;
   window.addEventListener('storage', event => {
-    if (!S.me || event.key !== preferenceKey(S.me)) return;
-    S.preferences = readPreferences(event.newValue);
+    if (!S.me || (event.key !== null && event.key !== preferenceKey(S.me))) return;
+    try {
+      if (event.storageArea !== localStorage) return;
+      S.preferences = readPreferences(localStorage.getItem(preferenceKey(S.me)));
+    } catch { return; } // Keep existing privacy settings if storage is unavailable.
     notices.sync(S.reads, S.me, S.preferences);
     reminders?.update();
     renderContacts();
