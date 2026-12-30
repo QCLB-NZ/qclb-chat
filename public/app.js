@@ -206,20 +206,33 @@ function clearStalePendingIdentities(user) {
     for (const key of stale) localStorage.removeItem(key);
   } catch { /* best effort */ }
 }
-function storeIdentity(blob, changed) {
-  const { username, pub } = blob;
+function sameIdentity(saved, pub) {
   try {
-    if (changed) {
-      localStorage.removeItem(LS_BACKUP(username));
-      localStorage.removeItem(cacheKey(username));
-      localStorage.removeItem(draftKey(username));
-      clearStoredUploads(username).catch(() => toast('旧续传副本清理失败，请检查本机存储'));
-    }
+    const previous = JSON.parse(saved);
+    return previous?.pub?.x === pub.x && previous?.pub?.y === pub.y;
+  } catch { return false; } // Damaged local copy.
+}
+function storeIdentity(blob, clearIfMissing) {
+  const { username, pub } = blob;
+  let changed;
+  // Do not discard the old identity's data or the recovery copy to make room.
+  try {
+    // Publishing the current local key again changes only the server.
+    const saved = localStorage.getItem(LS_ID(username));
+    changed = saved ? !sameIdentity(saved, pub) : clearIfMissing;
     localStorage.setItem(LS_ID(username), JSON.stringify(blob));
-    localStorage.removeItem(pendingIdentity(username, pub));
   } catch {
     throw new Error('本机保存密钥失败。请释放存储空间后重新登录，不要清除本站数据。');
   }
+  if (changed) {
+    for (const key of [LS_BACKUP(username), cacheKey(username), draftKey(username)]) {
+      try { localStorage.removeItem(key); }
+      catch { toast('密钥已保存，但旧数据清理不完整，请检查本机存储。'); }
+    }
+    clearStoredUploads(username).catch(() => toast('旧续传副本清理失败，请检查本机存储'));
+  }
+  try { localStorage.removeItem(pendingIdentity(username, pub)); }
+  catch { /* Retried by clearStalePendingIdentities after login. */ }
 }
 async function publishIdentity(blob, request, onConfirmed) {
   const key = pendingIdentity(blob.username, blob.pub);
@@ -324,30 +337,25 @@ async function login(username, password) {
 
     const id = await Q.unwrapIdentity(blob, username, password);
     const localFp = await Q.fingerprint(id.pubJwk);
-    let replacing = false;
-    if (imported && localStorage.getItem(LS_ID(username))) {
-      let previous;
-      try { previous = JSON.parse(localStorage.getItem(LS_ID(username))); } catch { /* damaged local copy */ }
-      replacing = previous?.pub?.x !== id.pubJwk.x || previous?.pub?.y !== id.pubJwk.y;
-      if (replacing) {
-        if (!confirm('此备份将覆盖本机另一把私钥。请确保旧私钥已另行备份。继续恢复？'))
-          throw new Error('已取消恢复');
-      }
+    // A pending copy left after a successful save is not another key change.
+    const saved = (imported || staged) && localStorage.getItem(LS_ID(username));
+    if (imported && saved && !sameIdentity(saved, id.pubJwk)) {
+      if (!confirm('此备份将覆盖本机另一把私钥。请确保旧私钥已另行备份。继续恢复？'))
+        throw new Error('已取消恢复');
     }
     if (link && localFp !== serverFp) throw new Error('关联身份不匹配');
     if (!creating && localFp !== serverFp) {
       if (!await confirmKeyChange(username, serverFp, localFp)) throw new Error('未更改密钥');
       await publishIdentity(blob, () => api('PUT', '/api/keys',
         { auth, pubKey:id.pubJwk, previous:previousKey }, AbortSignal.timeout(30000)));
-    } else if (imported || staged) {
-      storeIdentity(blob, replacing || !!staged);
+    } else if (imported || (staged && staged !== saved)) {
+      storeIdentity(blob, !!staged);
     }
     if (imported) {
       if (transfer) {
         // A trusted fingerprint on this device wins over the transferred copy.
         const existing = JSON.parse(localStorage.getItem(LS_KNOWN(username)) || '{}');
         localStorage.setItem(LS_KNOWN(username), JSON.stringify({ ...transfer.known, ...existing }));
-        if (replacing) localStorage.removeItem(LS_BACKUP(username));
       } else {
         backupRecordMissing = !recordVerifiedBackup(username, localFp);
       }
