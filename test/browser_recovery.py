@@ -3,6 +3,19 @@ import json
 from playwright.sync_api import expect
 
 
+def fail_next_write(page, target):
+    page.evaluate('''target => {
+        const save = Storage.prototype.setItem;
+        Storage.prototype.setItem = function(key, value) {
+            if (this === localStorage && key === target) {
+                Storage.prototype.setItem = save;
+                throw new DOMException('Storage full', 'QuotaExceededError');
+            }
+            return save.call(this, key, value);
+        };
+    }''', target)
+
+
 def test_recovery(browser, url, password):
     username = 'david'
     errors = []
@@ -26,18 +39,6 @@ def test_recovery(browser, url, password):
 
     def pending(page):
         return page.evaluate("Object.keys(localStorage).filter(k => k.startsWith('qclb.pending.')).length")
-
-    def fail_next_write(page, target):
-        page.evaluate('''target => {
-            const save = Storage.prototype.setItem;
-            Storage.prototype.setItem = function(key, value) {
-                if (this === localStorage && key === target) {
-                    Storage.prototype.setItem = save;
-                    throw new DOMException('Storage full', 'QuotaExceededError');
-                }
-                return save.call(this, key, value);
-            };
-        }''', target)
 
     original = profile()
     original.route('**/api/register', lose_success_reply, times=1)
