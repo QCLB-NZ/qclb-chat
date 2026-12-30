@@ -10,9 +10,10 @@ export function readPreferences(raw) {
   } catch { /* a corrupt setting must not block login */ }
   return entries;
 }
-export function savePreference(user, name, value, storage = localStorage) {
-  // Another tab may have saved newer settings before its storage event arrives.
-  const next = readPreferences(storage.getItem(preferenceKey(user)));
+export function savePreference(entries, user, name, value, storage = localStorage) {
+  // Keep the v0.4.1 call signature for cached pages. Their checkbox handler
+  // reads a fresh map, but automatic group cleanup can pass a stale one.
+  const next = value ? new Map(entries) : readPreferences(storage.getItem(preferenceKey(user)));
   if (value?.pinned || value?.muted || value?.private) next.set(name, value);
   else if (!next.delete(name)) return next;
   if (next.size) storage.setItem(preferenceKey(user), JSON.stringify([...next].map(([name,p]) => ({ name, ...p }))));

@@ -850,10 +850,8 @@ async function syncState(r, token, gen) {
     for (const job of S.queue.get(name) || []) abandon(job);
     S.msgs.delete(name); S.drafts.delete(name); S.recoveredReplies.delete(name); S.queue.delete(name);
     draftStore.forget(name);
-    if (S.preferences.has(name)) {
-      try { S.preferences = savePreference(S.me, name, null); }
-      catch { S.preferences.delete(name); }
-    }
+    try { saveConversationPreference(name, null); }
+    catch { S.preferences.delete(name); }
     if (editing?.group === name) $('group-dialog').close();
   }
   S.groups = groups;
@@ -1129,25 +1127,35 @@ function updateReceipt(node, message) {
   if (list.textContent !== names) list.textContent = names;
 }
 
+const preferenceFields = new Map([
+  ['pref-pin', 'pinned'], ['pref-mute', 'muted'], ['pref-private', 'private'],
+]);
 function loadConversationSettings() {
   const pref = S.preferences.get(S.active);
   $('conversation-name').textContent = title(S.active);
-  $('pref-pin').checked = !!pref?.pinned;
-  $('pref-mute').checked = !!pref?.muted;
-  $('pref-private').checked = !!pref?.private;
+  for (const [id, field] of preferenceFields) $(id).checked = !!pref?.[field];
 }
-function updateConversationSettings() {
-  if (!S.active || !S.me) return;
-  const pref = { pinned:$('pref-pin').checked, muted:$('pref-mute').checked, private:$('pref-private').checked };
+function saveConversationPreference(name, change) {
+  // A cached v0.4.1 preferences.js expects the current map and a complete value.
+  // Keep this snapshot even if writing the requested change fails.
+  S.preferences = readPreferences(localStorage.getItem(preferenceKey(S.me)));
+  if (!change && !S.preferences.has(name)) return;
+  const pref = change && { ...S.preferences.get(name), ...change };
+  S.preferences = savePreference(S.preferences, S.me, name, pref);
+}
+function updateConversationSettings({ target }) {
+  const field = preferenceFields.get(target.id);
+  if (!field || !S.active || !S.me) return;
   try {
-    S.preferences = savePreference(S.me, S.active, pref);
-    reminders?.update();
-    renderContacts();
-    notices.sync(S.reads, S.me, S.preferences);
+    // Other checkboxes may still reflect a previous tab's state.
+    saveConversationPreference(S.active, { [field]:target.checked });
   } catch {
-    loadConversationSettings();
     toast('会话设置未保存，请检查本机空间');
   }
+  loadConversationSettings();
+  reminders?.update();
+  renderContacts();
+  notices.sync(S.reads, S.me, S.preferences);
 }
 function contactRows() {
   return [...S.groups.keys(), ...S.users.keys()].filter(name => name !== S.me).map(name => {
