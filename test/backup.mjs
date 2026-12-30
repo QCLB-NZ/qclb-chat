@@ -262,3 +262,31 @@ test('rehearsal follows production expiry settings and removes malformed session
   assert.equal(verify(dest, sha256).sessions, 6);
   assert.deepEqual(JSON.parse(fs.readFileSync(dbFile)), db);
 });
+
+test('upgrade rehearsal checks restored read positions against their original audience', async t => {
+  const { root, dest } = fixture(t);
+  const file = path.join(root, 'db.json');
+  const db = JSON.parse(fs.readFileSync(file));
+  const group = 'g:' + randomUUID();
+  Object.assign(db.users, { carol:{}, dana:{} });
+  db.groups = { [group]:{ group, members:Object.keys(db.users), version:3, joined:{ carol:3 } } };
+  // Bob's receipt survives recall at position 4. Carol rejoined later and
+  // Dana was never a recipient. Alice cannot acknowledge her own message.
+  db.messages.push({ id:5, recalledId:4, ts:Date.now(), group, version:2, from:'alice',
+    boxes:[{ to:'alice' }, { to:'bob' }, { to:'carol' }] });
+  db.nextId = 6;
+  db.reads = {
+    [group]:{ alice:4, bob:4, carol:4, dana:4 },
+    'alice:bob':{ alice:3, bob:1, dana:1 },
+    'alice:carol':{ alice:3, carol:4 },
+  };
+  const original = JSON.stringify(db);
+  fs.writeFileSync(file, original);
+  const { sha256 } = create(root, dest);
+  for (const days of [0, 1]) {
+    const report = await rehearse(dest, sha256, days);
+    assert.equal(report.after.messages, days ? 2 : 3);
+  }
+  assert.equal(fs.readFileSync(file, 'utf8'), original);
+  assert.equal(verify(dest, sha256).sha256, sha256);
+});

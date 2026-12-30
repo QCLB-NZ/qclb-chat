@@ -31,7 +31,12 @@ test('a sweep synchronizes affected clients, preserves the exact cutoff and next
         { id:4, from:'alice', to:'bob', ts:started, recalledId:3 },
         { id:5, from:'bob', to:'alice', ts:started+5000 },
       ],
-      nextId:6, reads:{ 'alice:bob':{ bob:1, alice:5 } },
+      nextId:6, reads:{
+        'alice:bob':{ bob:3, alice:5, evan:1 },
+        'alice:carol':{ carol:2, alice:5 },
+        // Only Carol received this message in her current membership.
+        [group]:{ carol:2, alice:2, dana:2, bob:5 },
+      },
     };
     const dbFile = path.join(root, 'db.json'), attachment = path.join(root, 'attachments', file);
     fs.mkdirSync(path.dirname(attachment));
@@ -69,6 +74,13 @@ test('a sweep synchronizes affected clients, preserves the exact cutoff and next
       const first = await Promise.all(users.map((_, i) => poll(i)));
       assert.deepEqual(first[0].messages.map(m => m.id), [1,2,4,5]);
       assert.deepEqual(first[3].messages, []);
+      // Keep the original position of a recalled message, but no unrelated
+      // thread, sender self-receipt, former member or pre-rejoin position.
+      assert.deepEqual(first[0].reads, { bob:{ bob:3, alice:5 }, [group]:{ carol:2 } });
+      assert.deepEqual(first[3].reads, {});
+      assert.deepEqual(JSON.parse(fs.readFileSync(dbFile)).reads, {
+        'alice:bob':{ bob:3, alice:5 }, [group]:{ carol:2 },
+      });
       const waiting = [0,1,2].map(i => poll(i, first[i].revision, 10));
       const at = await tick('now');
       await tick('sweep ' + (started + day - at));
@@ -78,13 +90,14 @@ test('a sweep synchronizes affected clients, preserves the exact cutoff and next
         assert.deepEqual(result.messages, []);
         assert.equal(result.historyBefore, started);
       }
-      assert.deepEqual(results[0].reads.bob, { alice:5 });
+      assert.deepEqual(results[0].reads.bob, { bob:3, alice:5 });
       assert.ok(!fs.existsSync(attachment));
       for (const i of [3,4]) assert.equal((await poll(i, first[i].revision)).revision, undefined);
       assert.deepEqual((await poll(0)).messages.map(m => m.id), [4,5]);
       await tick('sweep 1');
       assert.deepEqual((await poll(1)).messages.map(m => m.id), [5]);
       const saved = JSON.parse(fs.readFileSync(dbFile));
+      assert.deepEqual(saved.reads, { 'alice:bob':{ alice:5 } });
       assert.equal(saved.nextId, 6);
       assert.equal(saved.historyBefore, started+1);
       assert.equal((await poll(2, results[2].revision)).revision, undefined);
