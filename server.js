@@ -546,6 +546,7 @@ function resumeUploads() {
   // Linked files always take precedence over leftover upload state.
   const linked = new Set(db.messages.map(m => m.file).filter(Boolean));
   const committed = new Set(db.messages.filter(m => m.clientId).map(m => m.from + ':' + m.clientId));
+  const live = new Map(), now = Date.now();
   for (const name of fs.readdirSync(progressDir)) {
     const match = /^([a-f0-9-]{36})\.json(\.tmp)?$/.exec(name);
     if (!match) continue;
@@ -562,9 +563,19 @@ function resumeUploads() {
           !Number.isSafeInteger(offset) || offset < 0 || offset > size || (offset !== size && offset % chunkSize) ||
           !upload.isFile() || upload.size < offset || upload.size > size ||
           committed.has(username + ':' + clientId)) throw new Error();
+      // A retry identifies its ciphertext only by sender and clientId. Never
+      // choose between live copies by directory order. Keep the key marked
+      // even after removing the first record so a third cannot win either.
+      const key = username + ':' + clientId;
+      if (now - at < uploadTTL && live.has(key)) {
+        forgetUpload(live.get(key));
+        removeCheckpoint(file);
+        continue;
+      }
       // A crash during the next write can leave an unconfirmed tail.
       if (upload.size > offset) fs.truncateSync(filePath(id), offset);
       uploads.set(id, { username, clientId, size, at, offset, fileVersion });
+      if (now - at < uploadTTL) live.set(key, id);
     } catch {
       // An invalid record must never authorize binding, cancelling, or writing a file.
       removeCheckpoint(file);

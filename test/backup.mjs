@@ -290,3 +290,29 @@ test('upgrade rehearsal checks restored read positions against their original au
   assert.equal(fs.readFileSync(file, 'utf8'), original);
   assert.equal(verify(dest, sha256).sha256, sha256);
 });
+
+test('upgrade rejects ambiguous live checkpoints without mixing accounts or expired sessions', async t => {
+  const { root, files, dest } = fixture(t);
+  const folder = path.join(root, 'upload-progress');
+  fs.mkdirSync(folder);
+  const now = Date.now();
+  function add(username, clientId, size, at = now) {
+    const id = randomUUID();
+    fs.writeFileSync(path.join(files, id), Buffer.alloc(size, size));
+    fs.writeFileSync(path.join(folder, id + '.json'), JSON.stringify({
+      version:1, username, clientId, at, size, offset:size,
+    }));
+  }
+  const ambiguous = randomUUID(), renewed = randomUUID();
+  for (const size of [80, 81, 82]) add('alice', ambiguous, size);
+  add('bob', ambiguous, 32);
+  add('alice', renewed, 45, now - 3601000);
+  add('alice', renewed, 48);
+  const { sha256 } = create(root, dest);
+  const { uploads } = await rehearse(dest, sha256, 30, 8);
+  assert.deepEqual(uploads, {
+    records:6, resumed:2, discarded:4, confirmedBytes:80, truncatedBytes:0,
+  });
+  assert.equal(fs.readdirSync(folder).length, 6);
+  assert.equal(verify(dest, sha256).sha256, sha256);
+});
