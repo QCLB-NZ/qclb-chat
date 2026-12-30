@@ -351,3 +351,53 @@ test('cancelling immediately after resuming at EOF discards all verified blocks'
   }), error => error === reason);
   assert.equal(requests, data.length);
 });
+
+test('rate-limited downloads honor Retry-After without repeating verified blocks', async () => {
+  const { options, data } = setup();
+  const attachment = await uploadParts(options);
+  const waits = [], seen = [];
+  const headers = { Date:'Wed, 21 Oct 2015 07:28:00 GMT' };
+  const replies = [
+    [429, '6'], [503, 'Wed, 21 Oct 2015 07:28:09 GMT'], [429, '1'],
+  ];
+  const blob = await downloadParts({ ...sender, attachment, signal:options.signal, progress:() => {},
+    wait:async ms => waits.push(ms),
+    request:async i => {
+      seen.push(i);
+      if (i !== 1 || !replies.length) return response(data[i]);
+      const [status, delay] = replies.shift();
+      return new Response(null, { status, headers:{ ...headers, 'Retry-After':delay } });
+    } });
+  assert.deepEqual(waits, [6000, 9000, 4000]);
+  assert.deepEqual(seen.slice(0, 6), [0, 1, 1, 1, 1, 2]);
+  assert.ok(Buffer.from(await blob.arrayBuffer()).equals(bytes));
+});
+
+test('long retry hints stop automatic requests and manual cancellation releases progress', async () => {
+  const { options, data, controller } = setup();
+  const attachment = await uploadParts(options);
+  const seen = [];
+  await assert.rejects(downloadParts({ ...sender, attachment, signal:controller.signal, progress:() => {},
+    wait:async () => assert.fail('unexpected automatic retry'),
+    waitForRetry:async manual => { assert.equal(manual, false); controller.abort(); },
+    request:async i => {
+      seen.push(i);
+      return i === 0 ? response(data[i]) :
+        new Response(null, { status:503, headers:{ 'Retry-After':'999999999999' } });
+    } }), { name:'AbortError' });
+  assert.deepEqual(seen, [0, 1]);
+});
+
+test('invalid retry hints use normal backoff and never override an access error', async () => {
+  const { options } = setup();
+  const attachment = await uploadParts(options);
+  const waits = [];
+  const replies = [[429, '-1'], [503, 'invalid'], [401, '15']];
+  await assert.rejects(downloadParts({ ...sender, attachment, signal:options.signal, progress:() => {},
+    wait:async ms => waits.push(ms),
+    request:async () => {
+      const [status, hint] = replies.shift();
+      return new Response(null, { status, headers:{ 'Retry-After':hint } });
+    } }), { status:401 });
+  assert.deepEqual(waits, [1000, 2000]);
+});

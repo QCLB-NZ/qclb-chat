@@ -146,6 +146,18 @@ function pause(ms, signal) {
   });
 }
 
+function retryDelay(response) {
+  if (response.status !== 429 && response.status !== 503) return 0;
+  const hint = response.headers.get('Retry-After');
+  if (!hint) return 0;
+  if (/^[0-9]+$/.test(hint)) return Number(hint) * 1000;
+  // Compare HTTP dates on the server's clock when available.
+  const until = Date.parse(hint);
+  if (!Number.isFinite(until) || new Date(until).toUTCString() !== hint) return 0;
+  const sent = Date.parse(response.headers.get('Date'));
+  return Math.max(0, until - (Number.isFinite(sent) ? sent : Date.now()));
+}
+
 async function fetchBlock(request, i, expected, signal) {
   signal.throwIfAborted();
   const ctrl = new AbortController();
@@ -157,7 +169,9 @@ async function fetchBlock(request, i, expected, signal) {
     const r = await request(i, ctrl.signal);
     if (!r.ok || r.headers.get('content-length') !== String(expected) || !r.body) {
       await r.body?.cancel().catch(() => {});
-      throw Object.assign(new Error(r.ok ? '分块长度不匹配' : '无法下载分块'), { status:r.status });
+      throw Object.assign(new Error(r.ok ? '分块长度不匹配' : '无法下载分块'), {
+        status:r.status, retryAfter:retryDelay(r),
+      });
     }
     // Check bytes as they arrive, even if the response uses content encoding.
     const bytes = new Uint8Array(expected);
@@ -191,13 +205,15 @@ async function requestBlock(request, i, expected, signal, wait, canRetry) {
     } catch (e) {
       signal.throwIfAborted();
       const transient = e instanceof TypeError || e.name === 'TimeoutError' ||
-        [408, 500, 502, 503, 504].includes(e.status);
+        [408, 429, 500, 502, 503, 504].includes(e.status);
       if (!transient) throw e;
-      if (attempt === 3) {
+      const delay = Math.max(1000 * 2 ** attempt, e.retryAfter || 0);
+      // Never shorten a long server delay or overflow a browser timer.
+      if (attempt === 3 || delay > 60000) {
         if (canRetry) return null;
         throw e;
       }
-      await wait(1000 * 2 ** attempt, signal);
+      await wait(delay, signal);
     }
   }
 }
