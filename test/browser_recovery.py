@@ -183,13 +183,13 @@ def test_recovery(browser, url, password):
     expect(new.locator('#auth-msg')).to_contain_text('未更改')
     assert not updates
 
-    def choose_reset():
-        authenticate(new)
-        new.click('#recovery-summary')
-        new.fill('#recovery-name', 'other-user')
-        expect(new.locator('#recovery-submit')).to_be_disabled()
-        new.fill('#recovery-name', username)
-        new.click('#recovery-submit')
+    def choose_reset(page):
+        authenticate(page)
+        page.click('#recovery-summary')
+        page.fill('#recovery-name', 'other-user')
+        expect(page.locator('#recovery-submit')).to_be_disabled()
+        page.fill('#recovery-name', username)
+        page.click('#recovery-submit')
 
     # If the local vault cannot store a recovery copy, do not change the account.
     new.evaluate("""() => {
@@ -199,7 +199,7 @@ def test_recovery(browser, url, password):
             return original.call(this, key, value);
         };
     }""")
-    choose_reset()
+    choose_reset(new)
     expect(new.locator('#auth-msg')).to_contain_text('未向服务器提交')
     assert not updates
     expect(original.locator('#me-fp')).to_have_text(old_fp)
@@ -212,7 +212,7 @@ def test_recovery(browser, url, password):
     # The server committed the change but the client missed its acknowledgement.
     new.reload()
     new.route('**/api/keys', lose_success_reply, times=1)
-    choose_reset()
+    choose_reset(new)
     expect(new.locator('#auth-msg')).to_contain_text('未确认')
     assert pending(new) == 1
     expect(original.locator('#auth-view')).to_be_visible()
@@ -237,6 +237,63 @@ def test_recovery(browser, url, password):
     original.click('#recovery-cancel')
     expect(original.locator('#auth-msg')).to_contain_text('未更改')
     expect(new.locator('#chat-view')).to_be_visible()
+
+    # A rejected replacement must leave the old identity and its local data intact.
+    new_fp = new.locator('#me-fp').inner_text()
+    replacement = new.evaluate("localStorage['qclb.identity.david']").encode()
+    original.set_input_files('#f-import', {'name':'new.json','mimeType':'application/json','buffer':replacement})
+    expect(original.locator('#import-status')).to_contain_text(new_fp)
+    original.evaluate("""async () => {
+        const { localUploads } = await import('/upload-store.js');
+        const uploads = localUploads({user:'david'});
+        await uploads.enable();
+        uploads.close();
+        localStorage['qclb.cache.v1.david'] = 'old cache';
+        localStorage['qclb.drafts.v1.david'] = 'old drafts';
+    }""")
+    copies = ['qclb.' + key + '.v1.david' for key in ('cache', 'drafts', 'uploads')]
+    before = original.evaluate("keys => keys.map(k => localStorage.getItem(k))", copies)
+    assert all(before)
+    fail_next_write(original, 'qclb.identity.david')
+    original.once('dialog', lambda d: d.accept())
+    authenticate(original)
+    expect(original.locator('#auth-msg')).to_contain_text('保存密钥失败')
+    expect(original.locator('#chat-view')).to_be_hidden()
+    assert original.evaluate("localStorage['qclb.identity.david']").encode() == backup
+    assert original.evaluate("localStorage['qclb.backup.david']") == old_fp
+    assert original.evaluate("keys => keys.map(k => localStorage.getItem(k))", copies) == before
+    original.once('dialog', lambda d: d.accept())
+    authenticate(original)
+    expect(original.locator('#connection')).to_contain_text('已连接')
+    expect(original.locator('#me-fp')).to_have_text(new_fp)
+    assert original.evaluate("localStorage['qclb.backup.david']") == new_fp
+    original.wait_for_function("keys => keys.every(k => localStorage.getItem(k) === null)", arg=copies)
+
+    # A matching pending copy left after a successful save is only cleanup work.
+    original.evaluate("""() => {
+        const saved = localStorage['qclb.identity.david'];
+        const {x, y} = JSON.parse(saved).pub;
+        localStorage['qclb.pending.david.' + x + '.' + y] = saved;
+    }""")
+    original.reload()
+    fail_next_write(original, 'qclb.identity.david')
+    authenticate(original)
+    expect(original.locator('#connection')).to_contain_text('已连接')
+    assert pending(original) == 0
+    assert original.evaluate("localStorage['qclb.backup.david']") == new_fp
+
+    # Republishing the same local identity after a remote reset keeps its verification.
+    other = profile()
+    choose_reset(other)
+    expect(other.locator('#connection')).to_contain_text('已连接')
+    expect(other.locator('#me-fp')).not_to_have_text(new_fp)
+    expect(original.locator('#auth-view')).to_be_visible()
+    original.reload()
+    choose_reset(original)
+    expect(original.locator('#connection')).to_contain_text('已连接')
+    expect(original.locator('#me-fp')).to_have_text(new_fp)
+    assert original.evaluate("localStorage['qclb.backup.david']") == new_fp
+    other.close()
 
     # Registration was acknowledged but the final local write ran out of space.
     # Enter should promote the pending copy via login, never register again.
