@@ -2183,7 +2183,7 @@ async function upload(job) {
     const { ct, ...meta } = job.sealed;
     let id;
     if (S.config.chunkSize && ct.byteLength > S.config.chunkSize) {
-      id = await uploadChunks({ clientId:job.id, ct, request, progress });
+      id = await uploadChunks({ clientId:job.id, ct, expectedChunkSize:S.config.chunkSize, request, progress });
     } else {
       job.percent = 0;
       refresh();

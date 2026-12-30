@@ -20,7 +20,8 @@ export async function uploadChunks({ clientId, ct, request, progress, fileVersio
     const bytes = part instanceof Blob ? await part.arrayBuffer() : part;
     if (bytes.byteLength !== end-offset) throw new Error('读取附件分片失败');
     const next = await request('PUT', path + '?id=' + id + '&offset=' + offset, bytes);
-    if (next.id !== id || next.offset !== end || next.size !== size || next.fileVersion !== fileVersion)
+    if ((next.chunkSize !== undefined && next.chunkSize !== chunkSize) ||
+        next.id !== id || next.offset !== end || next.size !== size || next.fileVersion !== fileVersion)
       throw new Error('分片进度不匹配');
     offset = end;
     await progress(id, offset, size);

@@ -124,7 +124,8 @@ export async function uploadParts({ file, from, clientId, state, request, progre
     signal.throwIfAborted();
     const next = await request('PUT', path + '?id=' + id + '&offset=' + i * chunk, state.pending.ct);
     const end = Math.min(size, (i + 1) * chunk);
-    if (next.id !== id || next.fileVersion !== 2 || next.size !== size || next.offset !== end)
+    if ((next.chunkSize !== undefined && next.chunkSize !== chunk) ||
+        next.id !== id || next.fileVersion !== 2 || next.size !== size || next.offset !== end)
       throw new Error('分块进度不匹配');
     ack(state);
     progress(id, end, size);
