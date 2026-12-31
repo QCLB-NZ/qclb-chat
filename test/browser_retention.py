@@ -18,7 +18,7 @@ def run(browser, base, data, tick):
     errors = []
 
     def register(name):
-        page = browser.new_page()
+        page = browser.new_context().new_page()
         page.set_default_timeout(12000)
         page.on('pageerror', lambda err: errors.append(err.name))
         page.goto(base)
@@ -222,6 +222,29 @@ def run(browser, base, data, tick):
     a.locator('[data-recall]').last.click()
     expect(a.locator('#jump-reply')).to_be_hidden()
     expect(a.locator('.recalled').last).to_contain_text('我撤回')
+    # A second tab has verified a newer roster while this tab still sees v1.
+    old_group = a.locator('[data-thread^="g:"]').get_attribute('data-thread')
+    key = 'qclb.group-ver.v1.alice'
+    other = a.context.new_page()
+    other.goto(base)
+    other.evaluate("""([key, group]) => {
+        const versions = JSON.parse(localStorage.getItem(key));
+        if (versions[group] !== 1) throw Error('missing first group version');
+        versions[group] = 2;
+        localStorage.setItem(key, JSON.stringify(versions));
+    }""", [key, old_group])
+    other.close()
+    # Publishing an unrelated group forces a sync and a new version write.
+    a.click('#create-group')
+    a.fill('#group-title', 'Second team')
+    a.check('#members input[value=bob]')
+    a.click('#group-save')
+    expect(a.locator('#peer-name')).to_have_text('Second team')
+    versions = a.evaluate('key => JSON.parse(localStorage.getItem(key))', key)
+    assert versions[old_group] == 2 and sorted(versions.values()) == [1, 2], versions
+    a.locator(f'[data-thread="{old_group}"]').click()
+    expect(a.locator('#peer-name')).to_contain_text('版本异常')
+    expect(a.locator('#send-btn')).to_be_disabled()
     assert not errors, errors
     print('Retention sync, group preview, search, draft, media release and offline cache OK', flush=True)
 
