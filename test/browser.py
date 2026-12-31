@@ -1248,20 +1248,57 @@ def run(browser, url, data):
             Date.now = now;
         }
     }''')
-    a.fill('#link-password', password)
-    a.click('#link-create')
-    expect(a.locator('#link-code')).to_be_visible()
-    code_image = a.locator('#link-code').screenshot()
-    mobile.set_input_files('#link-file', {'name':'link.png','mimeType':'image/png','buffer':code_image})
-    expect(mobile.locator('#import-status')).to_contain_text('即将关联 alice')
-    expect(mobile.locator('#f-username')).to_have_value('alice')
+    def scan_link():
+        a.fill('#link-password', password)
+        a.click('#link-create')
+        expect(a.locator('#link-code')).to_be_visible()
+        code_image = a.locator('#link-code').screenshot()
+        mobile.set_input_files('#link-file', {'name':'link.png','mimeType':'image/png','buffer':code_image})
+        expect(mobile.locator('#import-status')).to_contain_text('即将关联 alice')
+        expect(mobile.locator('#f-username')).to_have_value('alice')
+
+    # After receiving the link, failure of either write must leave the
+    # previous pins in place and no partially installed identity.
+    previous_pins = json.dumps({'old.contact':a.locator('#me-fp').inner_text()})
+    mobile.evaluate("raw => localStorage['qclb.known.alice'] = raw", previous_pins)
+    for key in ('qclb.known.alice', 'qclb.identity.alice'):
+        scan_link()
+        fail_next_write(mobile, key)
+        mobile.fill('#f-password', password)
+        with mobile.expect_response('**/api/logout') as ended:
+            mobile.click('#auth-submit')
+        assert ended.value.ok
+        expect(mobile.locator('#auth-msg')).to_contain_text('重新生成关联码')
+        expect(a.locator('#link-code')).to_be_hidden()
+        assert mobile.evaluate("""raw => localStorage['qclb.known.alice'] === raw &&
+            localStorage.getItem('qclb.identity.alice') === null""", previous_pins)
+
+    scan_link()
     mobile.fill('#f-password', 'wrong-password')
     mobile.click('#auth-submit')
     expect(mobile.locator('#auth-msg')).to_contain_text('用户名或口令错误')
     expect(mobile.locator('#cancel-import')).to_be_visible()
+    # A damaged local trust record must not consume the one-time link or
+    # install the transferred identity before the user can retry.
+    received = []
+    mobile.on('request', lambda req: received.append(1) if req.url.endswith('/api/links/receive') else None)
+    mobile.evaluate("localStorage['qclb.known.alice'] = '['")
+    mobile.fill('#f-password', password)
+    with mobile.expect_response('**/api/logout') as ended:
+        mobile.click('#auth-submit')
+    assert ended.value.ok and not received
+    expect(mobile.locator('#auth-msg')).to_contain_text('联系人指纹记录')
+    expect(mobile.locator('#cancel-import')).to_be_visible()
+    expect(a.locator('#link-code')).to_be_visible()
+    assert mobile.evaluate("""localStorage['qclb.known.alice'] === '[' &&
+        localStorage.getItem('qclb.identity.alice') === null""")
+    mobile.evaluate("raw => localStorage['qclb.known.alice'] = raw", previous_pins)
     mobile.fill('#f-password', password)
     mobile.click('#auth-submit')
     expect(mobile.locator('#connection')).to_contain_text('已连接')
+    assert len(received) == 1
+    assert mobile.evaluate("""raw => JSON.parse(localStorage['qclb.known.alice'])['old.contact'] ===
+        JSON.parse(raw)['old.contact']""", previous_pins)
     expect(a.locator('#link-status')).to_contain_text('已使用或失效')
     expect(a.locator('#link-code')).to_be_hidden()
     a.click('#link-close')

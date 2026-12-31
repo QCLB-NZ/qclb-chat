@@ -3,6 +3,19 @@ import json
 from playwright.sync_api import expect
 
 
+def fail_next_read(page, target):
+    page.evaluate("""target => {
+        const read = Storage.prototype.getItem;
+        Storage.prototype.getItem = function(key) {
+            if (this === localStorage && key === target) {
+                Storage.prototype.getItem = read;
+                throw new DOMException('Storage unavailable', 'SecurityError');
+            }
+            return read.call(this, key);
+        };
+    }""", target)
+
+
 def fail_next_write(page, target):
     page.evaluate('''target => {
         const save = Storage.prototype.setItem;
@@ -156,6 +169,33 @@ def test_recovery(browser, url, password):
         restored.click('#recovery-dialog button[value=file]')
     chooser.value.set_files({'name':'backup.json','mimeType':'application/json','buffer':backup})
     expect(restored.locator('#import-status')).to_contain_text(old_fp)
+    expect(restored.locator('#auth-submit')).to_be_enabled()
+
+    # Check local trust records before committing an import. A failed read must
+    # preserve both the stored value and the selected backup for a retry.
+    known = 'qclb.known.david'
+    valid = json.dumps({'old.contact':old_fp})
+    calls = []
+    restored.on('response', lambda r: calls.append((r.url.rsplit('/', 1)[-1], r.status))
+                if r.url.endswith(('/api/login', '/api/logout', '/api/keys', '/api/users')) else None)
+    for raw in ('badpins', '[]', valid):
+        restored.evaluate('([k, v]) => localStorage.setItem(k, v)', [known, raw])
+        if raw == valid:
+            fail_next_read(restored, known)
+        calls.clear()
+        with restored.expect_response('**/api/login'):
+            authenticate(restored)
+        expect(restored.locator('#auth-submit')).to_be_enabled()
+        assert calls == [('login', 200), ('logout', 200)]
+        expect(restored.locator('#auth-msg')).to_contain_text('联系人指纹记录')
+        expect(restored.locator('#auth-msg')).to_contain_text('保留本站数据')
+        expect(restored.locator('#auth-msg')).not_to_contain_text('badpins')
+        expect(restored.locator('#chat-view')).to_be_hidden()
+        expect(restored.locator('#recovery-dialog')).to_be_hidden()
+        assert restored.evaluate('([k, v]) => localStorage.getItem(k) === v', [known, raw])
+        assert restored.evaluate("localStorage.getItem('qclb.identity.david') === null")
+        assert restored.evaluate("localStorage.getItem('qclb.backup.david') === null")
+
     # The identity itself must still be saved before entering chat.
     fail_next_write(restored, 'qclb.identity.david')
     authenticate(restored)
@@ -167,6 +207,7 @@ def test_recovery(browser, url, password):
     expect(restored.locator('#toast')).to_contain_text('备份已恢复，但未保存验证记录')
     expect(restored.locator('#connection')).to_contain_text('已连接')
     expect(restored.locator('#me-fp')).to_have_text(old_fp)
+    assert restored.evaluate("([k, fp]) => JSON.parse(localStorage[k])['old.contact'] === fp", [known, old_fp])
     expect(restored.locator('#backup-warn')).to_be_visible()
     assert restored.evaluate("localStorage.getItem('qclb.backup.david') === null")
     assert restored.evaluate("s => localStorage.getItem('qclb.identity.david') === s", backup.decode())
@@ -178,16 +219,7 @@ def test_recovery(browser, url, password):
     updates = []
     new.on('request', lambda req: updates.append(req.url) if req.url.endswith('/api/keys') else None)
     # An unreadable store is not proof that this is a new device.
-    new.evaluate("""() => {
-        const read = Storage.prototype.getItem;
-        Storage.prototype.getItem = function(key) {
-            if (key === 'qclb.identity.david') {
-                Storage.prototype.getItem = read;
-                throw new DOMException('Storage unavailable', 'SecurityError');
-            }
-            return read.call(this, key);
-        };
-    }""")
+    fail_next_read(new, 'qclb.identity.david')
     authenticate(new)
     expect(new.locator('#auth-msg')).to_contain_text('检查本机存储')
     expect(new.locator('#recovery-dialog')).to_be_hidden()

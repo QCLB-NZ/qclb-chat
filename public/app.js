@@ -234,6 +234,18 @@ function clearRecoveredIdentity(key, staged, blob) {
   if (copy?.pub && !sameIdentity(copy, blob.pub)) return;
   clearPendingIdentity(key, staged);
 }
+function readKnown(username) {
+  try {
+    const raw = localStorage.getItem(LS_KNOWN(username));
+    // Only a missing record means no pins. Keep unfamiliar, nonempty pins
+    // so that a different fingerprint still requires explicit confirmation.
+    const known = raw === null ? {} : JSON.parse(raw);
+    if (known && typeof known === 'object' && !Array.isArray(known) &&
+        Object.entries(known).every(([name, fp]) => USERNAME_RE.test(name) && typeof fp === 'string' && fp.trim()))
+      return { raw, known };
+  } catch { /* A parser or storage exception can include local data. */ }
+  throw new Error('无法读取本机联系人指纹记录，已停止登录。请保留本站数据，检查本机存储后重试。');
+}
 function storeIdentity(blob, clearIfMissing) {
   const { username, pub } = blob;
   let changed;
@@ -254,7 +266,27 @@ function storeIdentity(blob, clearIfMissing) {
     clearStoredUploads(username).catch(() => toast('旧续传副本清理失败，请检查本机存储'));
   }
 }
+function storeLinkedIdentity(transfer, clearIfMissing, existing) {
+  // Save pins first. A failed write must not replace the old identity or clear its drafts.
+  const key = LS_KNOWN(transfer.blob.username);
+  const known = { ...transfer.known, ...existing.known };
+  const merged = JSON.stringify(known);
+  try { localStorage.setItem(key, merged); }
+  catch { throw new Error('无法保存关联的联系人指纹记录。请保留本站数据，检查本机存储。'); }
+  try { storeIdentity(transfer.blob, clearIfMissing); }
+  catch {
+    try {
+      if (localStorage.getItem(key) === merged) {
+        if (existing.raw === null) localStorage.removeItem(key);
+        else localStorage.setItem(key, existing.raw);
+      }
+    } catch { throw new Error('本机保存密钥失败，联系人指纹记录未能还原。请保留本站数据并核对指纹。'); }
+    throw new Error('本机保存密钥失败。请保留本站数据，检查本机存储。');
+  }
+  return known;
+}
 async function publishIdentity(blob, request, { generated = false, onConfirmed } = {}) {
+  readKnown(blob.username);
   const key = pendingIdentity(blob.username, blob.pub);
   const staged = JSON.stringify(blob);
   let created;
@@ -278,8 +310,10 @@ async function publishIdentity(blob, request, { generated = false, onConfirmed }
     throw new Error('未确认密钥保存结果。请在此浏览器重新登录，暂勿清除本站数据。');
   }
   onConfirmed?.();
+  const { known } = readKnown(blob.username);
   storeIdentity(blob, true);
   clearPendingIdentity(key, staged);
+  return known;
 }
 
 function confirmKeyChange(username, serverFp, localFp) {
@@ -337,9 +371,11 @@ async function login(username, password) {
   });
   S.token = r.token;
   let backupRecordMissing = false;
+  let transfer;
   try {
-    let transfer;
     const serverFp = await Q.fingerprint(r.user.pubKey);
+    // Check before consuming a one-time link or offering a key change.
+    readKnown(username);
     if (link) {
       // Never turn a failed link into an account key replacement.
       if (link.username !== username || link.fp !== serverFp) {
@@ -375,32 +411,30 @@ async function login(username, password) {
         throw new Error('已取消恢复');
     }
     if (link && localFp !== serverFp) throw new Error('关联身份不匹配');
+    // Re-read after the request, local unlock and any overwrite confirmation.
+    const existing = readKnown(username);
+    let known = existing.known;
     if (!creating && localFp !== serverFp) {
       if (!await confirmKeyChange(username, serverFp, localFp)) throw new Error('未更改密钥');
-      await publishIdentity(blob, () => api('PUT', '/api/keys',
+      known = await publishIdentity(blob, () => api('PUT', '/api/keys',
         { auth, pubKey:id.pubJwk, previous:previousKey }, AbortSignal.timeout(30000)));
     } else if (imported || staged !== null) {
       // Another tab can change the saved identity while we unlock it.
       if (local && saved !== local.saved && saved !== local.raw)
         throw new Error('本机密钥已变更，请重新登录。');
-      if (imported || saved !== local.raw) storeIdentity(blob, staged !== null);
+      if (transfer) known = storeLinkedIdentity(transfer, staged !== null, existing);
+      else if (imported || saved !== local.raw) storeIdentity(blob, staged !== null);
       if (staged !== null) clearRecoveredIdentity(pending, staged, blob);
     }
-    if (imported) {
-      if (transfer) {
-        // A trusted fingerprint on this device wins over the transferred copy.
-        const existing = JSON.parse(localStorage.getItem(LS_KNOWN(username)) || '{}');
-        localStorage.setItem(LS_KNOWN(username), JSON.stringify({ ...transfer.known, ...existing }));
-      } else {
-        backupRecordMissing = !recordVerifiedBackup(username, localFp);
-      }
-    }
+    if (imported && !transfer) backupRecordMissing = !recordVerifiedBackup(username, localFp);
 
+    S.known = known;
     S.me = username; S.priv = id.privateKey; S.myPub = id.pubJwk; S.myFp = localFp;
     clearImport();
   } catch (e) {
     try { await api('POST', '/api/logout', null, AbortSignal.timeout(5000)); } catch { /* ignore */ }
     S.token = null;
+    if (transfer) throw new Error(e.message + ' 请在原设备重新生成关联码。');
     throw e;
   }
   $('f-password').value = ''; $('f-password2').value = '';
@@ -631,7 +665,6 @@ async function enterChat() {
   draftStore = localDrafts({ user:S.me, identity:{ privateKey:S.priv, pubJwk:S.myPub },
     binding:draftBinding, status:draftStatus, warn:toast });
   renderCacheButton();
-  S.known = JSON.parse(localStorage.getItem(LS_KNOWN(S.me)) || '{}');
   $('me-name').textContent = S.me;
   $('me-avatar').textContent = S.me[0].toUpperCase();
   $('me-fp').textContent = S.myFp;
