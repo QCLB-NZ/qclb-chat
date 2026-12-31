@@ -743,9 +743,10 @@ function groupVersionsChanged(event) {
   } catch { return; }
   let stale = false;
   for (const [name, group] of S.groups) {
-    if (group.invalid || !(group.version < S.groupVersions[name])) continue;
+    if (group.rolledBack || !(group.version < S.groupVersions[name])) continue;
     stale = true;
     S.groups.set(name, rollbackWarning(group));
+    closeRolledBackEditor(name);
     if (S.active === name) renderConvHead();
   }
   if (!stale) return;
@@ -912,6 +913,7 @@ async function syncState(r, token, gen) {
   for (const [name, previous] of S.groups) {
     // Removal and re-entry may both have happened while offline.
     const next = groups.get(name);
+    if (next?.rolledBack) closeRolledBackEditor(name);
     if (editing?.group === name && next?.version !== editing.version && $('group-dialog').open &&
         !$('group-save').disabled && !$('group-leave').disabled) {
       $('group-dialog').close();
@@ -1364,6 +1366,7 @@ function renderConvHead() {
   $('verify').classList.toggle('hidden', !!g);
   if (verification && !stillCurrent(verification)) closeVerification();
   $('group-edit').classList.toggle('hidden', !g);
+  $('group-edit').disabled = !!g?.rolledBack;
   const changed = peers(name).filter(n => n !== S.me && S.users.get(n)?.keyChanged);
   const alone = g?.members.length === 1;
   const muted = !!g?.muted?.includes(S.me);
@@ -2448,11 +2451,27 @@ async function transmit(job, refreshUpload = true) {
 }
 
 let editing, memberControls;
+function closeRolledBackEditor(name) {
+  if (editing?.group !== name || !$('group-dialog').open) return;
+  $('group-dialog').close();
+  toast('群资料版本异常，已关闭旧的群成员窗口');
+}
+
+// Recheck after encryption: a newer roster can arrive while sealing a change.
+// An owner can still repair an undecryptable profile at the current version.
+function checkGroupEdit(g) {
+  if (!g) return;
+  const latest = S.groups.get(g.group);
+  if (!latest || latest.rolledBack || latest.version !== g.version || g.version < S.groupVersions[g.group])
+    throw new Error('群资料已变化，请重新打开群成员窗口');
+}
+
 async function setGroupMute(group, member, muted) {
   const token = S.token;
   if (!confirm((muted ? '立即禁言 ' : '立即解除禁言 ') + member + '？此操作无需保存群资料。')) return;
   $('group-error').textContent = '';
   try {
+    checkGroupEdit(group);
     await api('PUT', '/api/groups/mute', {
       group:group.group, version:group.version, moderationVersion:group.moderationVersion || 0, member, muted,
     }, AbortSignal.timeout(15000));
@@ -2478,6 +2497,7 @@ async function inviteMember(name) {
     const keys = checkedKeys([...g.members, name]);
     const proposal = await createInvitation(g, name, getBase, keys);
     check(token);
+    checkGroupEdit(g);
     await api('POST', '/api/groups/invites', proposal, AbortSignal.timeout(15000));
     if (!current(token)) return;
     if (editing === g) $('group-error').textContent = '已邀请 ' + name + '，可在会话列表的「群邀请」中撤回。';
@@ -2504,6 +2524,7 @@ function updateMemberList() {
   $('member-results').textContent = !query && !mutedOnly && !leadersOnly ? '' : visible ? `找到 ${visible} 个账号` : empty;
 }
 function groupDialog(g) {
+  if (g?.rolledBack) return;
   editing = g;
   const editable = !g || g.from === S.me;
   $('group-heading').textContent = g ? '群成员' : '创建加密群聊';
@@ -2542,6 +2563,7 @@ async function leaveGroup() {
     const keys = checkedKeys(members);
     const sealed = await Q.sealGroup(meta, members, getBase, { action:'leave' });
     check(token);
+    checkGroupEdit(g);
     await api('POST', '/api/groups/leave', { ...meta, ...sealed, keys }, AbortSignal.timeout(15000));
     if (!current(token)) return;
     S.recoveredReplies.delete(g.group);
@@ -2573,8 +2595,8 @@ function confirmGroupChanges(group, members, admins) {
 }
 async function saveGroup(event) {
   event.preventDefault();
-  if (editing && editing.from !== S.me) return;
-  const token = S.token;
+  if (!$('group-dialog').open || (editing && editing.from !== S.me)) return;
+  const token = S.token, original = editing;
   const members = memberControls.members();
   const admins = S.config.groupModeration ? memberControls.admins() : undefined;
   const name = $('group-title').value.trim();
@@ -2587,13 +2609,15 @@ async function saveGroup(event) {
     if (!confirmGroupChanges(editing, members, admins)) return;
     const sealed = await Q.sealGroup(meta,members,getBase,{ title:name, admins });
     check(token);
+    checkGroupEdit(original);
     await api('PUT','/api/groups',{ ...meta, ...sealed, keys, admins }, AbortSignal.timeout(15000));
     check(token);
+    if (editing !== original) return pollLoop();
     $('group-dialog').close();
     if (S.groups.get(group)?.version === meta.version) openConv(group);
     else { S.nextGroup = group; pollLoop(); }
   } catch (e) {
-    if (current(token)) $('group-error').textContent = e.message;
+    if (current(token) && editing === original) $('group-error').textContent = e.message;
   } finally { $('group-save').disabled = false; }
 }
 let verification;
