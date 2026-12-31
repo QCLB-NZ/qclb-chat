@@ -231,6 +231,8 @@ def run(browser, base, data, tick):
     retry = a.locator('#queue').get_by_text('重试', exact=True)
     expect(retry).to_be_enabled()
     a.unroute('**/api/messages')
+    a.click('#group-edit')
+    expect(a.locator('#group-dialog')).to_be_visible()
     key = 'qclb.group-ver.v1.alice'
     other = a.context.new_page()
     other.goto(base)
@@ -243,6 +245,8 @@ def run(browser, base, data, tick):
     other.close()
     # Disable both entry points before any unrelated sync forces a refresh.
     expect(a.locator('#send-btn')).to_be_disabled(timeout=3000)
+    expect(a.locator('#group-dialog')).to_be_hidden(timeout=3000)
+    expect(a.locator('#group-edit')).to_be_disabled()
     expect(retry).to_be_disabled()
     expect(a.locator('#queue')).to_contain_text('pending group message')
     expect(a.locator('#queue').get_by_text('放弃', exact=True)).to_be_enabled()
@@ -252,6 +256,7 @@ def run(browser, base, data, tick):
     a.check('#members input[value=bob]')
     a.click('#group-save')
     expect(a.locator('#peer-name')).to_have_text('Second team')
+    expect(a.locator('#group-edit')).to_be_enabled()
     versions = a.evaluate('key => JSON.parse(localStorage.getItem(key))', key)
     assert versions[old_group] == 2 and sorted(versions.values()) == [1, 2], versions
     a.locator(f'[data-thread="{old_group}"]').click()
