@@ -224,6 +224,13 @@ def run(browser, base, data, tick):
     expect(a.locator('.recalled').last).to_contain_text('我撤回')
     # A second tab has verified a newer roster while this tab still sees v1.
     old_group = a.locator('[data-thread^="g:"]').get_attribute('data-thread')
+    a.locator(f'[data-thread="{old_group}"]').click()
+    a.route('**/api/messages', lambda route: route.fulfill(status=400, json={'error':'retry later'}))
+    a.fill('#send-text', 'pending group message')
+    a.click('#send-btn')
+    retry = a.locator('#queue').get_by_text('重试', exact=True)
+    expect(retry).to_be_enabled()
+    a.unroute('**/api/messages')
     key = 'qclb.group-ver.v1.alice'
     other = a.context.new_page()
     other.goto(base)
@@ -234,6 +241,11 @@ def run(browser, base, data, tick):
         localStorage.setItem(key, JSON.stringify(versions));
     }""", [key, old_group])
     other.close()
+    # Disable both entry points before any unrelated sync forces a refresh.
+    expect(a.locator('#send-btn')).to_be_disabled(timeout=3000)
+    expect(retry).to_be_disabled()
+    expect(a.locator('#queue')).to_contain_text('pending group message')
+    expect(a.locator('#queue').get_by_text('放弃', exact=True)).to_be_enabled()
     # Publishing an unrelated group forces a sync and a new version write.
     a.click('#create-group')
     a.fill('#group-title', 'Second team')

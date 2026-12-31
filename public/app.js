@@ -692,6 +692,36 @@ function rollbackWarning(g) {
   return { ...g, title:'⚠ 群资料版本异常，已禁止发送', invalid:true, rolledBack:true };
 }
 
+function readGroupVersions(key) {
+  const versions = S.groupVersions;
+  const saved = JSON.parse(localStorage.getItem(key) || '{}');
+  for (const [name, version] of Object.entries(saved)) {
+    if (isGroup(name) && Number.isSafeInteger(version) && version > (versions[name] || 0))
+      versions[name] = version;
+  }
+  return saved;
+}
+
+function groupVersionsChanged(event) {
+  if (!S.token || event.key !== LS_GROUP_VER(S.me)) return;
+  try {
+    if (event.storageArea !== localStorage) return;
+    readGroupVersions(event.key);
+  } catch { return; }
+  let stale = false;
+  for (const [name, group] of S.groups) {
+    if (group.invalid || !(group.version < S.groupVersions[name])) continue;
+    stale = true;
+    S.groups.set(name, rollbackWarning(group));
+    if (S.active === name) renderConvHead();
+  }
+  if (!stale) return;
+  renderContacts();
+  // Force a fresh profile even if the server's revision has not changed.
+  S.revision = '';
+  pollLoop();
+}
+
 // Profile decryption can outlive a login or another tab's version update.
 // Commit only verified versions, including profiles reused from this tab.
 async function reconcileGroupVersions(groups, token, gen) {
@@ -701,11 +731,7 @@ async function reconcileGroupVersions(groups, token, gen) {
     const versions = S.groupVersions;
     let changed = false, readable = false;
     try {
-      const saved = JSON.parse(localStorage.getItem(key) || '{}');
-      for (const [name, version] of Object.entries(saved)) {
-        if (isGroup(name) && Number.isSafeInteger(version) && version > (versions[name] || 0))
-          versions[name] = version;
-      }
+      const saved = readGroupVersions(key);
       readable = true;
       changed = Object.keys(versions).some(name => saved[name] !== versions[name]);
     } catch { /* Never overwrite a record we could not read. */ }
@@ -2144,6 +2170,8 @@ function fileError(job) {
 function renderQueue() {
   const el = $('queue');
   el.replaceChildren();
+  const group = S.groups.get(S.active);
+  const blocked = !!group?.invalid || !!group?.muted?.includes(S.me);
   for (const job of S.queue.get(S.active) || []) {
     const line = document.createElement('div'); line.className = 'pending';
     const info = document.createElement('span');
@@ -2160,7 +2188,7 @@ function renderQueue() {
         info.append(expiry);
       }
       const resume = button(local ? '继续' : '续传', () => resumeUpload(job));
-      resume.disabled = job.busy || !!S.groups.get(job.name)?.muted?.includes(S.me);
+      resume.disabled = job.busy || blocked;
       line.append(info, resume, button('放弃', () => abandon(job)));
       el.append(line);
       continue;
@@ -2187,7 +2215,7 @@ function renderQueue() {
     if (job.error) {
       info.classList.add('failed');
       const retry = button('重试', () => { job.retries = 0; transmit(job); });
-      retry.disabled = !!S.groups.get(job.name)?.muted?.includes(S.me);
+      retry.disabled = blocked;
       line.append(retry, button('放弃', () => abandon(job)));
     } else if (job.uploadAbort) line.append(button('取消上传', () => abandon(job)));
     el.append(line);
@@ -2316,7 +2344,7 @@ function checkDestination({ token, name, version, keys, file }) {
     throw Object.assign(new Error('正在同步，稍后发送'), { code:'WAIT_SYNC' });
   const group = S.groups.get(name);
   if (group?.muted?.includes(S.me)) throw new Error('你已被本群禁言');
-  if (version !== group?.version || JSON.stringify(keys) !== JSON.stringify(checkedKeys(peers(name))))
+  if (group?.invalid || version !== group?.version || JSON.stringify(keys) !== JSON.stringify(checkedKeys(peers(name))))
     throw new Error('会话已变更，请重新发送');
   return group;
 }
@@ -2701,6 +2729,7 @@ async function init() {
   };
   $('conversation-close').onclick = () => $('conversation-dialog').close();
   $('conversation-dialog').onchange = updateConversationSettings;
+  window.addEventListener('storage', groupVersionsChanged);
   window.addEventListener('storage', event => {
     if (!S.me || (event.key !== null && event.key !== preferenceKey(S.me))) return;
     try {
