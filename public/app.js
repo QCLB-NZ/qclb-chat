@@ -632,10 +632,6 @@ async function enterChat() {
     binding:draftBinding, status:draftStatus, warn:toast });
   renderCacheButton();
   S.known = JSON.parse(localStorage.getItem(LS_KNOWN(S.me)) || '{}');
-  try {
-    const raw = JSON.parse(localStorage.getItem(LS_GROUP_VER(S.me)) || '{}');
-    S.groupVersions = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-  } catch { S.groupVersions = {}; }
   $('me-name').textContent = S.me;
   $('me-avatar').textContent = S.me[0].toUpperCase();
   $('me-fp').textContent = S.myFp;
@@ -692,9 +688,46 @@ function saveKnown(known) {
   }
   S.known = known;
 }
-const saveGroupVersions = () => {
-  try { localStorage.setItem(LS_GROUP_VER(S.me), JSON.stringify(S.groupVersions)); } catch { /* ignore */ }
-};
+function rollbackWarning(g) {
+  return { ...g, title:'⚠ 群资料版本异常，已禁止发送', invalid:true, rolledBack:true };
+}
+
+// Profile decryption can outlive a login or another tab's version update.
+// Commit only verified versions, including profiles reused from this tab.
+async function reconcileGroupVersions(groups, token, gen) {
+  const key = LS_GROUP_VER(S.me);
+  function commit() {
+    if (!current(token) || gen !== S.pollGen) return;
+    const versions = S.groupVersions;
+    let changed = false, readable = false;
+    try {
+      const saved = JSON.parse(localStorage.getItem(key) || '{}');
+      for (const [name, version] of Object.entries(saved)) {
+        if (isGroup(name) && Number.isSafeInteger(version) && version > (versions[name] || 0))
+          versions[name] = version;
+      }
+      readable = true;
+      changed = Object.keys(versions).some(name => saved[name] !== versions[name]);
+    } catch { /* Never overwrite a record we could not read. */ }
+    for (const [name, profile] of groups) {
+      if (profile.invalid) continue;
+      const highest = versions[name] || 0;
+      if (profile.version < highest) groups.set(name, rollbackWarning(profile));
+      else if (profile.version > highest) {
+        versions[name] = profile.version;
+        changed = true;
+      }
+    }
+    if (readable && changed) {
+      try { localStorage.setItem(key, JSON.stringify(versions)); } catch { /* Session only. */ }
+    }
+  }
+  if (navigator.locks) {
+    try { return await navigator.locks.request(key, commit); }
+    catch { /* WebView may deny access to Web Locks. */ }
+  }
+  commit();
+}
 
 const isGroup = name => name?.startsWith('g:');
 const title = name => S.groups.get(name)?.title || name;
@@ -790,7 +823,6 @@ async function syncState(r, token, gen) {
     if (!current(token) || gen !== S.pollGen) return;
   }
   const groups = new Map();
-  let versionsUpdated = false;
   for (const g of r.groups) {
     const prev = S.groups.get(g.group);
     const minVersion = Math.max(
@@ -798,7 +830,7 @@ async function syncState(r, token, gen) {
       prev && !prev.invalid ? prev.version : 0,
     );
     if (!Number.isSafeInteger(g.version) || g.version < 1 || g.version < minVersion) {
-      groups.set(g.group, { ...g, title: '⚠ 群资料版本异常，已禁止发送', invalid: true, rolledBack: true });
+      groups.set(g.group, rollbackWarning(g));
       continue;
     }
     if (prev && !prev.invalid && prev.version === g.version && r.directory === S.directory &&
@@ -810,17 +842,14 @@ async function syncState(r, token, gen) {
     try {
       const data = await Q.openGroupProfile(getTrustedBase, S.me, g);
       if (typeof data.title !== 'string') throw new Error();
-      if (g.version > (S.groupVersions[g.group] || 0)) {
-        S.groupVersions[g.group] = g.version;
-        versionsUpdated = true;
-      }
       groups.set(g.group, { ...g, title: data.title });
     } catch {
       groups.set(g.group, { ...g, title: '群资料无法解密', invalid: true });
     }
   }
   if (!current(token) || gen !== S.pollGen) return;
-  if (versionsUpdated) saveGroupVersions();
+  if (groups.size) await reconcileGroupVersions(groups, token, gen);
+  if (!current(token) || gen !== S.pollGen) return;
   for (const [name, previous] of S.groups) {
     // Removal and re-entry may both have happened while offline.
     const next = groups.get(name);
