@@ -1504,13 +1504,18 @@ function restoreDraft(name, { stamp, text, file }) {
   if (S.active === name) renderDraft();
   renderContacts();
 }
+function canRecoverText(job) {
+  return !job.body && !!job.text?.trim() && (job.file ? job.file instanceof Blob : !!job.quoteId);
+}
 function keepUnsentDraft(job) {
   const { name, file, text, stamp } = job;
   // Restored jobs have encrypted bytes and file metadata, not a source File.
   if (job.body || (file && !(file instanceof Blob))) return;
-  if (!file && job.quoteId && text && (S.drafts.has(name) || S.recoveredReplies.has(name))) {
+  // A free composer can retain the original File. Never queue a second
+  // copy of it or its expired quote behind a newer draft.
+  if (canRecoverText(job) && (S.drafts.has(name) || (!file && S.recoveredReplies.has(name)))) {
     const replies = S.recoveredReplies.get(name) || [];
-    replies.push({ stamp, text });
+    replies.push({ stamp, text, caption:!!file });
     S.recoveredReplies.set(name, replies);
     if (S.active === name) renderRecoveredReplies();
     renderContacts();
@@ -1524,29 +1529,30 @@ function renderRecoveredReplies() {
     const bar = document.createElement('div'), label = document.createElement('span');
     bar.id = 'recovered-replies';
     bar.setAttribute('role', 'group');
-    bar.setAttribute('aria-label', '待取回的文字回复');
+    bar.setAttribute('aria-label', '待取回的文字');
     label.id = 'recovered-count';
     label.setAttribute('role', 'status');
     const recover = button('取回', () => takeReply(false));
     const discard = button('放弃', () => takeReply(true));
     recover.id = 'recover-reply';
     discard.id = 'discard-reply';
-    recover.title = '将第一条回复放回输入框';
-    discard.title = '放弃第一条回复';
+    recover.title = '将第一条文字放回输入框';
+    discard.title = '放弃第一条文字';
     for (const control of [recover, discard]) control.setAttribute('aria-describedby', label.id);
     bar.append(label, recover, discard);
     $('queue').after(bar);
   }
   const occupied = S.drafts.has(S.active);
   $('recover-reply').disabled = occupied;
-  const status = count + ' 条待取回 · ' + (occupied ? '请先处理草稿' : '仅本页');
+  const caption = S.recoveredReplies.get(S.active)[0].caption;
+  const status = count + ' 条待取回 · ' + (occupied ? '请先处理草稿' : caption ? '仅取回说明' : '仅本页');
   if ($('recovered-count').textContent !== status) $('recovered-count').textContent = status;
 }
 function takeReply(discard) {
   const name = S.active, replies = S.recoveredReplies.get(name);
   if (!replies?.length) return;
   if (discard) {
-    if (!confirm('放弃最早一条未发送的回复？放弃后无法恢复。')) return;
+    if (!confirm('放弃最早一条未发送的文字？放弃后无法恢复。')) return;
   } else if (S.drafts.has(name) || $('send-text').value) return toast('请先处理当前草稿');
   const reply = replies.shift();
   if (!replies.length) S.recoveredReplies.delete(name);
@@ -2358,12 +2364,11 @@ function enqueue(name, content) {
   const group = S.groups.get(name);
   const queue = S.queue.get(name) || [];
   if (queue.length >= 8) return toast('请先处理待发送消息');
-  // Reserve recovery space only for quoted text. A full recovery list must
-  // not prevent the user from sending the current plain draft.
-  if (content.quoteId && !content.file) {
+  // Reserve space for cancelled captions and replies, not plain messages.
+  if (canRecoverText(content)) {
     const recovered = S.recoveredReplies.get(name)?.length || 0;
-    const pending = queue.filter(job => job.quoteId && !job.file && !job.body).length;
-    if (recovered + pending >= 8) return toast('请先处理待取回的回复，或移除引用后发送');
+    const pending = queue.filter(canRecoverText).length;
+    if (recovered + pending >= 8) return toast('请先处理待取回的文字');
   }
   const job = { ...content, name, token:S.token, from:S.me, id:crypto.randomUUID(),
     version:group?.version, keys:checkedKeys(peers(name)) };
