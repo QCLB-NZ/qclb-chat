@@ -746,6 +746,12 @@ function groupVersionsChanged(event) {
     if (group.rolledBack || !(group.version < S.groupVersions[name])) continue;
     stale = true;
     S.groups.set(name, rollbackWarning(group));
+    // The next poll may be offline. Stop an in-flight PUT immediately, but
+    // leave paused jobs and possibly committed messages for reconciliation.
+    for (const job of S.queue.get(name) || []) {
+      if (job.file && !job.body && !job.paused && (job.busy || job.retryOnline))
+        cancelStaleUpload(job);
+    }
     closeRolledBackEditor(name);
     if (S.active === name) renderConvHead();
   }
@@ -950,9 +956,7 @@ async function syncState(r, token, gen) {
       // A prepared message may already be committed. Only cancel an active
       // transfer while it is still unbound, even if a PUT is awaiting an ACK.
       if ((!job.paused && (!job.file || job.body)) || matchesDestination(job)) continue;
-      abandon(job);
-      keepUnsentDraft(job);
-      toast('收件人或群资料已变化，原上传任务已取消');
+      cancelStaleUpload(job);
     }
   }
   inbox.sync(r.invitations || []);
@@ -2171,6 +2175,11 @@ function clearPending(name,id) {
   S.queue.set(name, queue.filter(job => job.id !== id));
   if (S.active === name) renderQueue();
   renderContacts();
+}
+function cancelStaleUpload(job) {
+  abandon(job);
+  keepUnsentDraft(job);
+  toast('收件人或群资料已变化，原上传任务已取消');
 }
 function abandon(job) {
   job.uploadAbort?.abort();
