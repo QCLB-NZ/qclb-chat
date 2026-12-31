@@ -231,6 +231,15 @@ def run(browser, base, data, tick):
     retry = a.locator('#queue').get_by_text('重试', exact=True)
     expect(retry).to_be_enabled()
     a.unroute('**/api/messages')
+    # Stall both the active PUT and the next sync: a storage notification
+    # alone must stop sending ciphertext for the old membership.
+    a.route('**/api/files/upload*', hold_part)
+    a.set_input_files('#file', {'name':'roster.bin', 'mimeType':'application/octet-stream', 'buffer':bytes(530000)})
+    a.fill('#send-text', 'keep group caption')
+    with a.expect_request(lambda req: req.method == 'PUT' and '/api/files/upload?' in req.url):
+        a.click('#send-btn')
+    polls = []
+    a.route('**/api/messages?*', lambda route: polls.append(route))
     a.click('#group-edit')
     expect(a.locator('#group-dialog')).to_be_visible()
     key = 'qclb.group-ver.v1.alice'
@@ -247,6 +256,13 @@ def run(browser, base, data, tick):
     expect(a.locator('#send-btn')).to_be_disabled(timeout=3000)
     expect(a.locator('#group-dialog')).to_be_hidden(timeout=3000)
     expect(a.locator('#group-edit')).to_be_disabled()
+    expect(a.locator('#queue')).not_to_contain_text('roster.bin', timeout=3000)
+    expect(a.locator('#send-text')).to_have_value('keep group caption')
+    expect(a.locator('#draft-summary')).to_contain_text('roster.bin')
+    held.pop().abort()
+    a.unroute('**/api/messages?*')
+    for route in polls:
+        route.continue_()
     expect(retry).to_be_disabled()
     expect(a.locator('#queue')).to_contain_text('pending group message')
     expect(a.locator('#queue').get_by_text('放弃', exact=True)).to_be_enabled()
