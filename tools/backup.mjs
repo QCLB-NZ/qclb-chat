@@ -80,6 +80,9 @@ function database(root, files) {
     requireCheck(record(m) && Number.isSafeInteger(m.id) && m.id > previous && Number.isFinite(m.ts) &&
       Object.hasOwn(db.users, m.from) && (m.group ? Object.hasOwn(db.groups || {}, m.group) : Object.hasOwn(db.users, m.to)),
       '消息顺序、时间或引用无效');
+    // Only an absent pair represents a message without an attachment.
+    if (m.file !== undefined || m.fileVersion !== undefined)
+      requireCheck(typeof m.file === 'string' && /^[a-f0-9-]{36}$/.test(m.file), '附件引用缺失或无效');
     if (m.recalledId !== undefined) {
       requireCheck(Number.isSafeInteger(m.recalledId) && m.recalledId >= 1 &&
         m.recalledId < m.id && !used.has(m.recalledId), '撤回消息编号无效或冲突');
@@ -93,8 +96,7 @@ function database(root, files) {
     const plain = size - count * 16;
     const validSize = m.fileVersion === 2 ? plain > 8 * 1024 * 1024 && plain <= 64 * 1024 * 1024 &&
       size - (count-1) * chunk > 16 : m.fileVersion === undefined && size >= 16 && size <= 8 * 1024 * 1024 + 16;
-    requireCheck(typeof m.file === 'string' && /^[a-f0-9-]{36}$/.test(m.file) &&
-      validSize, '存在缺失或大小异常的已绑定附件');
+    requireCheck(validSize, '存在缺失或大小异常的已绑定附件');
   }
   requireCheck(Number.isSafeInteger(db.nextId) && db.nextId > previous, '下一消息编号无效');
   return db;
