@@ -63,6 +63,24 @@ test('invalid database input stops before upload recovery and never prints the J
   }
 });
 
+test('invalid attachment references stop startup before orphan and checkpoint cleanup', t => {
+  const dir = temporary(t);
+  const id = randomUUID();
+  const orphan = writeOldFile(dir, 'attachments', id);
+  const progress = writeOldFile(dir, 'upload-progress', id + '.json');
+  const db = path.join(dir, 'db.json');
+  const msg = { id:1, from:'alice', to:'bob', ts:Date.now() };
+  for (const fields of [{ fileVersion:2 }, { file:'' }, { file:false }, { file:null }, { file:0 },
+    { file:[id] }, { file:'invalid' }, { file:id, fileVersion:'2' }, { file:id, fileVersion:3 }]) {
+    const raw = JSON.stringify({ users:{ alice:{}, bob:{} }, sessions:{}, nextId:2,
+      messages:[{ ...msg, ...fields }] });
+    fs.writeFileSync(db, raw);
+    refused(dir, /附件引用/);
+    assert.equal(fs.readFileSync(db, 'utf8'), raw);
+    for (const file of [orphan, progress]) assert.equal(fs.readFileSync(file, 'utf8'), 'private-test-value');
+  }
+});
+
 test('startup and offline backup reject ambiguous recall positions before modifying data', t => {
   const root = temporary(t), dir = path.join(root, 'source'), snapshot = path.join(root, 'backup');
   fs.mkdirSync(dir);
