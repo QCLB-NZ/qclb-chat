@@ -90,7 +90,7 @@ npm run backup -- rehearse "/secure/qclb-before-upgrade" "<清单摘要>"
 
 ## 从备份恢复到新目录
 
-选择原备份之外、父目录已存在的全新目标，确保有足够空间并限制目录访问权限。把示例中的摘要换成创建备份时另行保存的 64 位小写十六进制 SHA-256。
+选择原备份之外、父目录已存在的全新目标，确保有足够空间并限制目录访问权限。把示例中的摘要换成创建备份时另行保存的 64 位十六进制 SHA-256。`verify`、`rehearse` 和 `restore` 接受大小写混合的摘要，包括 PowerShell `Get-FileHash` 输出的全大写值。只传入哈希值，不要附带空格、文件名或算法名。
 
 ```sh
 npm run backup -- restore "/secure/qclb-before-upgrade" "/srv/qclb/restore-trial" "<清单摘要>"
