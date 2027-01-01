@@ -104,14 +104,14 @@ test('a sweep synchronizes affected clients, preserves the exact cutoff and next
     });
     await run(0, async ({ tick, poll, url }) => {
       // Upload expiry is independent of message retention and directory entries.
-      async function begin() {
+      async function begin(clientId = randomUUID()) {
         const res = await fetch(url + '/api/files/upload', {
           method:'POST', headers:{ Authorization:'Bearer ' + tokens[0], 'Content-Type':'application/json' },
-          body:JSON.stringify({ clientId:randomUUID(), size:1024 }),
+          body:JSON.stringify({ clientId, size:1024 }),
         });
         assert.equal(res.status, 200);
         const { id } = await res.json();
-        return { file:path.join(root, 'attachments', id), record:path.join(root, 'upload-progress', id + '.json') };
+        return { id, file:path.join(root, 'attachments', id), record:path.join(root, 'upload-progress', id + '.json') };
       }
       const missing = await begin();
       fs.unlinkSync(missing.file);
@@ -124,9 +124,42 @@ test('a sweep synchronizes affected clients, preserves the exact cutoff and next
 
       await tick('sweep ' + 2*day);
       assert.ok(!fs.existsSync(recent.record) && !fs.existsSync(recent.file));
+      // A wall-clock rollback must not extend an upload, even before the next sweep.
+      const key = randomUUID();
+      const original = await begin(key);
+      await tick('now -1800000');
+      await tick('elapsed 3599999');
+      assert.equal((await begin(key)).id, original.id);
+      await tick('elapsed 1');
+      const stale = await fetch(url + '/api/files/upload?id=' + original.id + '&offset=0', {
+        method:'PUT', headers:{ Authorization:'Bearer ' + tokens[0] }, body:Buffer.alloc(1024),
+      });
+      assert.equal(stale.status, 409);
+      assert.equal((await stale.json()).code, 'UPLOAD_EXPIRED');
+      const fresh = await begin(key);
+      assert.notEqual(fresh.id, original.id);
+      await tick('sweep');
+      assert.ok(!fs.existsSync(original.record) && !fs.existsSync(original.file));
+      assert.ok(fs.existsSync(fresh.record) && fs.existsSync(fresh.file));
+
       const current = await poll(0);
       assert.equal(current.historyBefore, started+1);
       assert.deepEqual(current.messages.map(m => m.id), [5]);
       assert.equal((await poll(0, current.revision)).revision, undefined);
+    });
+
+    // A half-used checkpoint gets only the remaining half hour on restart.
+    const restored = randomUUID();
+    const record = path.join(root, 'upload-progress', restored + '.json');
+    const data = path.join(root, 'attachments', restored);
+    fs.writeFileSync(data, '');
+    fs.writeFileSync(record, JSON.stringify({ version:1, username:'alice', clientId:randomUUID(),
+      size:1024, at:Date.now() - 1800000, offset:0 }));
+    await run(0, async ({ tick }) => {
+      await tick('sweep -600000');
+      assert.ok(fs.existsSync(record) && fs.existsSync(data));
+      await tick('elapsed 1800000');
+      await tick('sweep');
+      assert.ok(!fs.existsSync(record) && !fs.existsSync(data));
     });
   });
