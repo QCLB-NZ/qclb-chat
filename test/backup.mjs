@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { create, verify, rehearse, restore } from '../tools/backup.mjs';
 
@@ -102,6 +102,37 @@ test('verification rejects file changes, unexpected files, changed manifest and 
   assert.throws(() => verify(dest), /文件/);
   fs.unlinkSync(path.join(files, file));
   assert.throws(() => create(root, dest + '-new'), /附件/);
+});
+
+test('backup rejects missing attachment references before treating a message as text', async t => {
+  const { root, dest } = fixture(t);
+  const source = path.join(root, 'db.json');
+  const db = JSON.parse(fs.readFileSync(source));
+  for (const fields of [{ fileVersion:2 }, { file:'' }, { file:false }, { file:null }, { file:0 }]) {
+    const invalid = { ...db, messages:[db.messages[0], { ...db.messages[1], ...fields }] };
+    fs.writeFileSync(source, JSON.stringify(invalid));
+    assert.throws(() => create(root, dest), /附件/);
+    assert.equal(fs.existsSync(dest), false);
+  }
+  // A legacy snapshot can have a consistent manifest and still lack the reference.
+  fs.writeFileSync(source, JSON.stringify(db));
+  const snapshot = create(root, dest);
+  assert.equal(verify(dest, snapshot.sha256).messages, 2);
+  const file = path.join(dest, 'data', 'db.json');
+  db.messages[1].fileVersion = 2;
+  const bytes = Buffer.from(JSON.stringify(db));
+  fs.writeFileSync(file, bytes);
+  const manifest = path.join(dest, 'manifest.json');
+  const data = JSON.parse(fs.readFileSync(manifest));
+  const hash = input => createHash('sha256').update(input).digest('hex');
+  Object.assign(data.files.find(x => x.path === 'db.json'), { size:bytes.length, sha256:hash(bytes) });
+  fs.writeFileSync(manifest, JSON.stringify(data));
+  const digest = hash(fs.readFileSync(manifest));
+  const output = path.join(path.dirname(dest), 'restore');
+  assert.throws(() => verify(dest, digest), /附件/);
+  assert.throws(() => restore(dest, output, digest), /附件/);
+  assert.equal(fs.existsSync(output), false);
+  await assert.rejects(rehearse(dest, digest), /附件/);
 });
 
 test('backup never overwrites or recurses into the source and rejects links', t => {
