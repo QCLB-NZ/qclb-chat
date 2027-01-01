@@ -6,6 +6,23 @@ export function initGroupInbox({ api, account, title, getBase, checkedKeys, refr
   const dialog = $('invites-dialog'), list = $('invites-list'), error = $('invites-error');
   let pending = [], generation = 0, busy = false, timer;
 
+  // Keep decline controls and unrelated rows intact on a cross-tab update.
+  const previews = new WeakMap();
+  function recheckVersions() {
+    if (!dialog.open) return;
+    for (const row of list.children) {
+      const preview = previews.get(row);
+      if (!preview) continue;
+      const { item, heading, sub, accept } = preview;
+      const reason = invitationError(item);
+      if (!reason) continue;
+      heading.textContent = '来自 ' + item.from + ' 的邀请';
+      sub.textContent = reason;
+      accept.remove();
+      previews.delete(row);
+    }
+  }
+
   function close() {
     generation++;
     dialog.close();
@@ -19,7 +36,7 @@ export function initGroupInbox({ api, account, title, getBase, checkedKeys, refr
     const { token } = account();
     if (action === 'accept') {
       const reason = invitationError(item);
-      if (reason) { error.textContent = reason; return; }
+      if (reason) { recheckVersions(); error.textContent = reason; return; }
       try { checkedKeys([item.from]); }
       catch (e) { error.textContent = e.message; return; }
     }
@@ -66,9 +83,9 @@ export function initGroupInbox({ api, account, title, getBase, checkedKeys, refr
           if (run !== generation) return;
           heading.textContent = plain.title;
           sub.textContent = item.from + ' 邀请你加入 · 加入后 ' + plain.size + ' 人';
-          const reason = invitationError(item);
-          if (reason) sub.textContent = reason;
-          else actions.append(button('接受邀请', item, 'accept'));
+          const accept = button('接受邀请', item, 'accept');
+          actions.append(accept);
+          previews.set(row, { item, heading, sub, accept });
         } catch {
           if (run !== generation) return;
           heading.textContent = '来自 ' + item.from + ' 的邀请';
@@ -89,6 +106,8 @@ export function initGroupInbox({ api, account, title, getBase, checkedKeys, refr
     if (run !== generation || !dialog.open) return;
     if (pending.some(item => item.expiresAt <= now())) return expireDue();
     list.replaceChildren(fragment);
+    // Earlier rows may have become stale while later notes were decrypting.
+    recheckVersions();
   }
   $('invites-close').onclick = dialog.oncancel = close;
   $('invites-open').onclick = () => {
@@ -120,5 +139,5 @@ export function initGroupInbox({ api, account, title, getBase, checkedKeys, refr
     if (!items.length) close();
     else if (dialog.open) draw();
   }
-  return { sync, expireDue, outgoing:group => pending.find(item => item.group === group && item.from === account().me) };
+  return { sync, expireDue, recheckVersions, outgoing:group => pending.find(item => item.group === group && item.from === account().me) };
 }
