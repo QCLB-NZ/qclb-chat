@@ -1036,15 +1036,36 @@ def run(browser, url, data):
     raw_drafts = a.evaluate("localStorage.getItem('qclb.drafts.v1.alice')")
     assert len(json.loads(raw_drafts)['rows']) == 2
     assert all(value not in raw_drafts for value in ('saved locally only', 'group draft', 'draft-file.txt'))
-    # Simulate a previously pinned key differing from the current directory.
+    # Another tab pins a newly discovered contact while this tab waits for the directory.
     a.evaluate("""() => {
         const known = JSON.parse(localStorage['qclb.known.alice']);
-        known.bob = 'previous fingerprint';
+        delete known.bob;
+        delete known.carol; // Ensure this sync must still save a different new pin.
         localStorage['qclb.known.alice'] = JSON.stringify(known);
     }""")
+    other = a.context.new_page()
+    other.goto(url)
+    def update_pins(route):
+        response = route.fetch()
+        other.evaluate("""() => {
+            const known = JSON.parse(localStorage['qclb.known.alice']);
+            known.bob = 'previous fingerprint';
+            known['retained.test'] = known.alice;
+            localStorage['qclb.known.alice'] = JSON.stringify(known);
+        }""")
+        route.fulfill(response=response)
+    a.route('**/api/users', update_pins, times=1)
     a.fill('#f-username','  ALicE  ')
     a.fill('#f-password',password)
-    a.click('#auth-submit')
+    with a.expect_response('**/api/users') as directory:
+        a.click('#auth-submit')
+    assert directory.value.ok
+    expect(a.locator('#connection')).to_contain_text('已连接')
+    other.close()
+    assert a.evaluate("""() => {
+        const known = JSON.parse(localStorage['qclb.known.alice']);
+        return !!known.carol && known.bob === 'previous fingerprint' && known['retained.test'] === known.alice;
+    }""")
     expect(a.locator('[data-filter=all]')).to_have_attribute('aria-pressed', 'true')
     expect(a.locator('#contact-filter')).to_have_value('')
     contact(a,'Secret team')
@@ -1099,6 +1120,8 @@ def run(browser, url, data):
     assert drop_file(a) == [True, True]
     expect(a.locator('#draft')).to_be_hidden()
     contact(a, 'bob')
+    expect(a.locator('#key-warn')).to_contain_text('对方公钥已变更')
+    expect(a.locator('#send-btn')).to_be_disabled()
     b.click('#btn-back')
     contact(b, 'alice')
     a.click('#verify')
@@ -1153,10 +1176,20 @@ def run(browser, url, data):
     assert a.evaluate("JSON.parse(localStorage['qclb.known.alice']).bob === 'previous fingerprint'")
     a.click('#verify')
     scan(a, b)
+    # A separate contact saved during the scan must survive explicit confirmation.
+    a.evaluate("""() => {
+        const known = JSON.parse(localStorage['qclb.known.alice']);
+        known['later.test'] = known.carol;
+        localStorage['qclb.known.alice'] = JSON.stringify(known);
+    }""")
     a.click('#verify-accept')
     b.click('#verify-close')
     expect(a.locator('#send-btn')).to_be_enabled()
     assert a.evaluate("fp => JSON.parse(localStorage['qclb.known.alice']).bob === fp", b.locator('#me-fp').inner_text())
+    assert a.evaluate("""() => {
+        const known = JSON.parse(localStorage['qclb.known.alice']);
+        return !!known.carol && known['later.test'] === known.carol;
+    }""")
     contact(a, 'Secret team')
     expect(a.locator('#send-btn')).to_be_enabled()
     print('QR explicit key confirmation OK')

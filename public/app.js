@@ -714,12 +714,30 @@ function notifyIncoming(from, item) {
 }
 
 class FingerprintStorageError extends Error {}
-function saveKnown(known) {
-  try { localStorage.setItem(LS_KNOWN(S.me), JSON.stringify(known)); }
-  catch (err) {
-    throw new FingerprintStorageError(err?.name === 'QuotaExceededError' ? '本机空间不足' : '本机存储不可用');
+function storedPins() {
+  try { return readKnown(S.me).known; }
+  catch { throw new FingerprintStorageError('无法读取本机联系人指纹记录，请保留本站数据'); }
+}
+function saveKnown(users, { verified = false, stored = storedPins() } = {}) {
+  // Preserve other tabs' writes without silently changing this session's pins.
+  const session = { ...stored, ...S.known };
+  const next = { ...S.known, ...stored };
+  let changed = false;
+  for (const { username, fp } of users) {
+    if (!verified && Object.hasOwn(session, username)) continue;
+    if (verified && Object.hasOwn(stored, username) &&
+        stored[username] !== S.known[username] && stored[username] !== fp)
+      throw new FingerprintStorageError('本机指纹已在其他页面更新，请重新登录');
+    next[username] = session[username] = fp;
+    changed = true;
   }
-  S.known = known;
+  if (changed) {
+    try { localStorage.setItem(LS_KNOWN(S.me), JSON.stringify(next)); }
+    catch (err) {
+      throw new FingerprintStorageError(err?.name === 'QuotaExceededError' ? '本机空间不足' : '本机存储不可用');
+    }
+  }
+  S.known = session;
 }
 function rollbackWarning(g) {
   return { ...g, title:'⚠ 群资料版本异常，已禁止发送', invalid:true, rolledBack:true };
@@ -812,10 +830,13 @@ function connection(text, waiting = false) {
   $('connection').textContent = text;
   $('connection').classList.toggle('wait', waiting);
 }
-function applyDirectory(users) {
+function applyDirectory(users, stored = S.known, { blockOnly = false } = {}) {
   for (const u of users) {
+    const keyChanged = S.known[u.username] !== u.fp ||
+      (Object.hasOwn(stored, u.username) && stored[u.username] !== u.fp);
+    if (blockOnly && (!keyChanged || !S.users.has(u.username))) continue;
     if (S.users.get(u.username)?.fp !== u.fp) S.bases.delete(u.username);
-    S.users.set(u.username, { ...u, keyChanged: S.known[u.username] !== u.fp });
+    S.users.set(u.username, { ...u, keyChanged });
   }
 }
 async function loadDirectory(token, gen) {
@@ -829,21 +850,19 @@ async function loadDirectory(token, gen) {
       throw new Error('密钥已更换');
     }
   }
-  // A user may have confirmed a key while the fingerprints were being computed.
-  const added = users.filter(u => !Object.hasOwn(S.known, u.username));
-  if (added.length) {
-    const known = { ...S.known };
-    for (const u of added) known[u.username] = u.fp;
-    try { saveKnown(known); }
-    catch (err) {
-      // Still block changed keys immediately, without trusting any new contacts.
-      applyDirectory(users.filter(u => S.users.has(u.username) && S.known[u.username] !== u.fp));
-      if (S.active) renderConvHead();
-      renderContacts();
-      throw err;
-    }
+  // Re-read after the request and all fingerprint computations.
+  let stored;
+  try {
+    stored = storedPins();
+    saveKnown(users, { stored });
+  } catch (err) {
+    // Still block changed keys immediately, without trusting any new contacts.
+    applyDirectory(users, stored, { blockOnly:true });
+    if (S.active) renderConvHead();
+    renderContacts();
+    throw err;
   }
-  applyDirectory(users);
+  applyDirectory(users, stored);
 }
 
 function getBase(peer) {
@@ -2690,7 +2709,7 @@ function onTrust() {
 function trustCurrentPeer() {
   const peer = S.active;
   const u = S.users.get(peer);
-  try { saveKnown({ ...S.known, [peer]:u.fp }); }
+  try { saveKnown([u], { verified:true }); }
   catch (err) { return toast(err.message + '，未保存指纹。请处理后重新核对。'); }
   u.keyChanged = false;
   for (const [thread, list] of S.msgs) {
