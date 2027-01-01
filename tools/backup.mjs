@@ -129,13 +129,16 @@ export function create(source, output) {
   return { sha256:digest(manifest), files:before.filter(x => !x.dir).length, ...counts(db) };
 }
 
+// PowerShell Get-FileHash prints uppercase hex. Only the external pin can vary in case.
+const validDigest = value => typeof value === 'string' && /^[a-fA-F0-9]{64}$/.test(value);
 function load(snapshot, expected) {
   const root = directory(snapshot);
   const file = path.join(root, 'manifest.json');
   requireCheck(fs.lstatSync(file).isFile(), '缺少有效清单');
   const bytes = fs.readFileSync(file);
   const sha256 = digest(bytes);
-  if (expected !== undefined) requireCheck(sha256 === expected, '清单与外部保存的摘要不匹配');
+  if (expected !== undefined)
+    requireCheck(validDigest(expected) && sha256 === expected.toLowerCase(), '清单与外部保存的摘要不匹配');
   let manifest;
   try { manifest = JSON.parse(bytes); }
   catch { throw new CheckError('清单 JSON 损坏'); }
@@ -153,7 +156,7 @@ export function verify(snapshot, expected) {
 // start the server, or run migrations against the restored files.
 export function restore(snapshot, output, expected, option) {
   requireCheck(option === undefined || option === '--drop-sessions', '不支持的恢复选项');
-  requireCheck(typeof expected === 'string' && /^[a-f0-9]{64}$/.test(expected), '恢复需要单独保存的清单 SHA-256');
+  requireCheck(validDigest(expected), '恢复需要单独保存的清单 SHA-256');
   const root = directory(snapshot);
   const dest = newLocation(root, output);
   const original = load(root, expected);

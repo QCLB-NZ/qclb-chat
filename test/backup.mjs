@@ -122,10 +122,32 @@ test('backup CLI reports counts and checksums without names or private values', 
   assert.equal(first.status, 0);
   const pin = JSON.parse(first.stdout).sha256;
   assert.match(pin, /^[a-f0-9]{64}$/);
-  const result = run('rehearse', dest, pin);
+  const result = run('rehearse', dest, pin.toUpperCase());
   assert.equal(result.status, 0);
   assert.doesNotMatch(first.stdout + result.stdout, /alice|bob|private-test-value|other private file/);
   assert.equal(run('verify', dest, 'incorrect').status, 1);
+});
+
+test('Windows Get-FileHash digests verify, rehearse and restore without changing report casing', async t => {
+  const { root, dest } = fixture(t);
+  const created = create(root, dest);
+  const pin = created.sha256;
+  assert.match(pin, /^[0-9a-f]{64}$/);
+  const upper = pin.toUpperCase();
+  const mixed = pin.replace(/[a-f]/, letter => letter.toUpperCase());
+  for (const [index, digest] of [upper, mixed].entries()) {
+    assert.deepEqual(verify(dest, digest), created);
+    assert.equal((await rehearse(dest, digest, 0)).sha256, pin);
+    assert.deepEqual(restore(dest, dest + '-copy-' + index, digest), created);
+  }
+  const wrong = (upper[0] === 'A' ? 'B' : 'A') + upper.slice(1);
+  const target = dest + '-rejected';
+  for (const digest of [wrong, upper.slice(1), upper + '0', 'Z' + upper.slice(1), ' ' + upper, upper + '\n']) {
+    assert.throws(() => verify(dest, digest));
+    await assert.rejects(rehearse(dest, digest));
+    assert.throws(() => restore(dest, target, digest));
+    assert.equal(fs.existsSync(target), false);
+  }
 });
 
 test('restore publishes only verified files in a new private directory without running retention', t => {
@@ -166,7 +188,7 @@ test('restore CLI refuses an altered backup and never prints its data', t => {
   const run = (...args) => spawnSync(process.execPath, ['tools/backup.mjs', 'restore', dest, target, ...args],
     { encoding:'utf8' });
   assert.equal(run().status, 1);
-  const res = run(sha256);
+  const res = run(sha256.toUpperCase());
   assert.equal(res.status, 0);
   assert.equal(JSON.parse(res.stdout).sha256, sha256);
   assert.doesNotMatch(res.stdout + res.stderr, /alice|bob|private-test-value|other private file/);
