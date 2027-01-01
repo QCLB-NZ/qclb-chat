@@ -74,6 +74,7 @@ function database(root, files) {
   catch { throw new CheckError('无法读取数据库 JSON'); }
   requireCheck(record(db) && record(db.users) && record(db.sessions) && Array.isArray(db.messages) &&
     ['groups','reads','invitations'].every(k => db[k] === undefined || record(db[k])), '数据库结构不受支持');
+  const retryIds = new Set();
   let previous = 0;
   const used = new Set();
   for (const m of db.messages) {
@@ -83,6 +84,12 @@ function database(root, files) {
     // Only an absent pair represents a message without an attachment.
     if (m.file !== undefined || m.fileVersion !== undefined)
       requireCheck(typeof m.file === 'string' && /^[a-f0-9-]{36}$/.test(m.file), '附件引用缺失或无效');
+    // Recalls and live messages share the sender's retry namespace.
+    if (m.clientId !== undefined) {
+      requireCheck(typeof m.clientId === 'string' && /^[a-f0-9-]{36}$/.test(m.clientId) &&
+        !retryIds.has(m.from + ':' + m.clientId), '客户端消息编号无效或冲突');
+      retryIds.add(m.from + ':' + m.clientId);
+    }
     if (m.recalledId !== undefined) {
       requireCheck(Number.isSafeInteger(m.recalledId) && m.recalledId >= 1 &&
         m.recalledId < m.id && !used.has(m.recalledId), '撤回消息编号无效或冲突');
