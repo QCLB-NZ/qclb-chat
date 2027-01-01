@@ -759,6 +759,7 @@ function groupVersionsChanged(event) {
     if (event.storageArea !== localStorage) return;
     readGroupVersions(event.key);
   } catch { return; }
+  inbox.recheckVersions();
   let stale = false;
   for (const [name, group] of S.groups) {
     if (group.rolledBack || !(group.version < S.groupVersions[name])) continue;
