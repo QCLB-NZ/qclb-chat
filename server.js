@@ -45,6 +45,7 @@ if (!Number.isInteger(CFG.port) || CFG.port < 0 || CFG.port > 65535)
 
 // ---------------- 存储 ----------------
 const DB_FILE = path.join(CFG.dataDir, 'db.json');
+const filePattern = /^[a-f0-9-]{36}$/;
 const fileDir = path.join(CFG.dataDir, 'attachments');
 const progressDir = path.join(CFG.dataDir, 'upload-progress');
 const publicRoot = fs.existsSync(CFG.publicDir) ? fs.realpathSync(CFG.publicDir) : CFG.publicDir;
@@ -123,6 +124,12 @@ function loadDatabase() {
         !Object.hasOwn(data.users, m.from) ||
         !(m.group ? Object.hasOwn(data.groups || {}, m.group) : Object.hasOwn(data.users, m.to)))
       throw new Error('db.json 消息顺序、时间或引用无效，已停止启动');
+    // A missing attachment id can make linked ciphertext look like an orphan.
+    // Legacy files omit fileVersion; only segmented files explicitly use v2.
+    if ((m.file !== undefined || m.fileVersion !== undefined) &&
+        (typeof m.file !== 'string' || !filePattern.test(m.file) ||
+         (m.fileVersion !== undefined && m.fileVersion !== 2)))
+      throw new Error('db.json 附件引用或格式版本无效，已停止启动');
     // A recall consumes both the replaced position and its own poll cursor.
     // Check before building byPosition so a damaged row cannot shadow another.
     if (m.recalledId !== undefined) {
@@ -432,7 +439,6 @@ function groupPolicy(old, owner, members, admins) {
   return { admins, muted, moderationVersion:old?.moderationVersion || 0 };
 }
 
-const filePattern = /^[a-f0-9-]{36}$/;
 fs.mkdirSync(fileDir, { recursive:true, mode:0o700 });
 const uploads = new Map();
 const uploadTTL = 3600_000;
