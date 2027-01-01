@@ -32,12 +32,19 @@ def read(tool, *args):
 
 
 def identity(badging):
-    package = re.search(r"^package: name='([\w.]+)' versionCode='(\d+)' versionName='([\w.+-]+)'", badging, re.M)
-    minimum = re.search(r"^sdkVersion:'(\d+)'", badging, re.M)
+    lines = badging.splitlines()
+    packages = [line for line in lines if line.startswith('package:')]
+    minimums = [line for line in lines if line.startswith('sdkVersion:')]
+    if len(packages) != 1 or len(minimums) != 1:
+        raise InvalidPackage('无法确认唯一包名和最低系统要求')
+    package = re.match(r"package: name='([\w.]+)' versionCode='(\d+)' versionName='([\w.+-]+)'(?=\s|$)", packages[0])
+    minimum = re.fullmatch(r"sdkVersion:'(\d+)'\s*", minimums[0])
     if not package or not minimum:
         raise InvalidPackage('无法确认包名、版本或最低系统要求')
+    if re.search(r'\ssplit=', packages[0]):
+        raise InvalidPackage('请提供独立 APK，分包文件无法单独验证升级')
     name, code, version = package.groups()
-    debug = 'application-debuggable' in badging.splitlines()
+    debug = 'application-debuggable' in lines
     if name not in ('com.qclb.chat', 'com.qclb.chat.debug') or debug != name.endswith('.debug'):
         raise InvalidPackage('包名或调试属性不符合 QCLB 构建配置')
     return {'package':name, 'versionCode':int(code), 'versionName':version,
@@ -45,10 +52,12 @@ def identity(badging):
 
 
 def metadata(badging, certs):
-    signers = re.findall(r'^Signer #\d+ certificate SHA-256 digest: ([a-fA-F0-9]{64})\s*$', certs, re.M)
-    if len(signers) != 1:
+    # Count digest records before validating their values, including truncated ones.
+    digests = re.findall(r'^Signer #\d+ certificate SHA-256 digest:(.*)$', certs, re.M)
+    signers = set(re.findall(r'^Signer #(\d+)\b', certs, re.M))
+    if signers != {'1'} or len(digests) != 1 or not re.fullmatch(r'[a-fA-F0-9]{64}', digests[0].strip()):
         raise InvalidPackage('无法确认唯一签名证书')
-    return {**identity(badging), 'certificateSha256':signers[0].lower()}
+    return {**identity(badging), 'certificateSha256':digests[0].strip().lower()}
 
 
 def check_assets(apk):
