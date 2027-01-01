@@ -43,6 +43,14 @@ with TemporaryDirectory(prefix='qclb-package-check-') as temporary:
                 data = data.replace(b'\r\n', b'\n').replace(b'\n', b'\r\n')
             if archive.read(entry) != data:
                 raise ValueError('ZIP file does not match its source')
+        # A repeatable build can still omit the same file twice. Match the
+        # Android asset check against the workspace, independent of git ls-files.
+        frontend = {'QCLB-Chat/' + p.relative_to(root).as_posix()
+                    for p in (root / 'public').rglob('*') if p.is_file()}
+        packaged = {name for name in archive.namelist() if name.startswith('QCLB-Chat/public/')}
+        if not frontend or frontend != packaged:
+            raise ValueError('ZIP frontend file list does not match the workspace')
+
         archive.extractall(scratch)
 
     app = scratch / 'QCLB-Chat'
