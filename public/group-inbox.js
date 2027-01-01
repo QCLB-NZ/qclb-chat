@@ -2,7 +2,7 @@ import { readInvitation } from './invitations.js';
 
 const $ = id => document.getElementById(id);
 
-export function initGroupInbox({ api, account, title, getBase, checkedKeys, refresh, now, onChange }) {
+export function initGroupInbox({ api, account, title, getBase, checkedKeys, refresh, now, onChange, invitationError }) {
   const dialog = $('invites-dialog'), list = $('invites-list'), error = $('invites-error');
   let pending = [], generation = 0, busy = false, timer;
 
@@ -18,6 +18,8 @@ export function initGroupInbox({ api, account, title, getBase, checkedKeys, refr
     const run = generation;
     const { token } = account();
     if (action === 'accept') {
+      const reason = invitationError(item);
+      if (reason) { error.textContent = reason; return; }
       try { checkedKeys([item.from]); }
       catch (e) { error.textContent = e.message; return; }
     }
@@ -64,7 +66,9 @@ export function initGroupInbox({ api, account, title, getBase, checkedKeys, refr
           if (run !== generation) return;
           heading.textContent = plain.title;
           sub.textContent = item.from + ' 邀请你加入 · 加入后 ' + plain.size + ' 人';
-          actions.append(button('接受邀请', item, 'accept'));
+          const reason = invitationError(item);
+          if (reason) sub.textContent = reason;
+          else actions.append(button('接受邀请', item, 'accept'));
         } catch {
           if (run !== generation) return;
           heading.textContent = '来自 ' + item.from + ' 的邀请';

@@ -2749,6 +2749,14 @@ async function init() {
   }
   inbox = initGroupInbox({ api, title, checkedKeys, getBase, account:() => ({ token:S.token, me:S.me }),
     now:() => Date.now() + S.clockOffset,
+    invitationError({ group, version }) {
+      // A former member may have no active groups to reconcile at login.
+      try { readGroupVersions(LS_GROUP_VER(S.me)); }
+      catch { return '无法读取本机群版本，请检查存储后重试'; }
+      if (!Number.isSafeInteger(version) || version <= (S.groupVersions[group] || 0))
+        return '邀请的群版本已过时，请联系群主重新邀请';
+      return '';
+    },
     onChange() {
       if (editing && $('group-dialog').open) memberControls?.invitations(inbox.outgoing(editing.group));
     },

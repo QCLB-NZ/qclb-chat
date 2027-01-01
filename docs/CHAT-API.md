@@ -95,7 +95,7 @@
 1. 群主用下一群版本和新增一名受邀者后的有序名单封装群资料，保留原群名和管理员。另用群主和受邀人的单聊通道加密说明，正文标记为 `qclb/group-invitation/v1`，附加的 `invite` 内含 id、group、version、size 和 title。实现见 `public/invitations.js`。
 2. `POST /api/groups/invites` 提交 `{group, id, version, to, note, keys, iv, ct, boxes}`。id 为随机 UUID，note 是单聊封装的加密说明，keys 和 boxes 须覆盖新名单。返回 `{id, expiresAt}`。原样重试保留原到期时间。
 3. 增量同步中携带的 `invitations` 只返回与本人有关的待处理邀请。双方收到 group、id、from、to、version 和 expiresAt，受邀者另收到 note。受邀者接受前无法通过该邀请获取完整成员名单、群的密钥封装、历史消息或回执。
-4. `POST /api/groups/invites/resolve` 提交 `{group, id, action}`。受邀者使用 `accept` 或 `decline`，群主可用 `cancel`。接受时再次核对群主、群版本和全体成员公钥，保留最新禁言设置。写盘成功后，新群资料和入群版本生效，旧邀请同时消失。多设备并发仅一次成功。
+4. `POST /api/groups/invites/resolve` 提交 `{group, id, action}`。客户端在展示邀请和确认接受时核对本账号记录的群版本。邀请版本须高于本机已验证的最高版本，否则只允许拒绝。受邀者使用 `accept` 或 `decline`，群主可用 `cancel`。接受时再次核对群主、群版本和全体成员公钥，保留最新禁言设置。写盘成功后，新群资料和入群版本生效，旧邀请同时消失。多设备并发仅一次成功。
 5. 群资料更新、成员退出、相关账号换钥时取消待处理邀请。失效、过期或无权访问返回 404。过期记录立即停止展示和接受，启动时及每分钟清理。服务端可见邀请双方、群标识、到期时间、候选名单和密文大小。
 
 ## 管理员和禁言
