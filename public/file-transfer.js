@@ -2,6 +2,14 @@ import { downloadParts } from './file-parts.js';
 
 const holdMs = 120000;
 
+// The wall clock accounts for device sleep. The monotonic clock prevents
+// clock corrections from extending a hold when background timers are delayed.
+function retentionWindow() {
+  const wall = Date.now() + holdMs;
+  const steady = performance.now() + holdMs;
+  return () => Math.min(wall - Date.now(), steady - performance.now());
+}
+
 export function fileSize(bytes) {
   if (bytes < 1024) return bytes + ' 字节';
   if (bytes < 1048576) return (bytes / 1024).toFixed(1) + ' KiB';
@@ -54,10 +62,10 @@ export function fileTransfers({ token, expired, toast, documents }) {
       const ctrl = new AbortController();
       const task = current = { id:m.id, busy:true, reset };
       const valid = () => current === task && token() === session && bubble.isConnected;
-      let url, timer, deadline, pauseUntil, wake;
+      let url, timer, remainingMs, pauseRemaining, wake;
       function releaseTimer() {
         clearTimeout(timer);
-        deadline = null;
+        remainingMs = null;
         if (!wake) return;
         document.removeEventListener('visibilitychange', wake);
         window.removeEventListener('pageshow', wake);
@@ -67,13 +75,13 @@ export function fileTransfers({ token, expired, toast, documents }) {
       // Background tabs can suspend timers. Recheck both on wake and before
       // acting on previously verified bytes, even if the timer has not fired.
       function checkDeadline() {
-        if (deadline == null || Date.now() < deadline) return true;
+        if (!remainingMs || remainingMs() > 0) return true;
         reset();
         return false;
       }
-      function hold(until = Date.now() + holdMs, onWake = checkDeadline) {
-        deadline = until;
-        timer = setTimeout(reset, Math.max(0, until - Date.now()));
+      function hold(remaining = retentionWindow(), onWake = checkDeadline) {
+        remainingMs = remaining;
+        timer = setTimeout(reset, Math.max(0, Math.ceil(remaining())));
         wake = onWake;
         document.addEventListener('visibilitychange', wake);
         window.addEventListener('pageshow', wake);
@@ -96,7 +104,7 @@ export function fileTransfers({ token, expired, toast, documents }) {
         meter.hidden = false;
         // Resume redraws the same progress. Only a newly verified block
         // earns another full pause window.
-        if (done > meter.value) pauseUntil = undefined;
+        if (done > meter.value) pauseRemaining = undefined;
         meter.value = done;
         describe('已校验 ' + Math.floor(done * 100 / total) + '%');
       }
@@ -107,16 +115,15 @@ export function fileTransfers({ token, expired, toast, documents }) {
       function waitForRetry(manual) {
         if (!valid()) return reset();
         task.busy = false;
-        const now = Date.now();
-        pauseUntil ??= now + holdMs;
-        if (now >= pauseUntil) return reset();
+        pauseRemaining ??= retentionWindow();
+        if (pauseRemaining() <= 0) return reset();
         toggle.textContent = '继续下载';
         return new Promise(resolve => {
           // Keep the original expiry timer independent of display updates.
           let tick;
           function countdown() {
             clearTimeout(tick);
-            const remaining = pauseUntil - Date.now();
+            const remaining = pauseRemaining();
             if (remaining <= 0) return reset();
             const seconds = Math.ceil(remaining / 1000);
             describe((manual ? '已暂停' : '网络中断') + '，本页进度最多再保留 ' + seconds + ' 秒');
@@ -129,7 +136,7 @@ export function fileTransfers({ token, expired, toast, documents }) {
             resolve();
           }
           ctrl.signal.addEventListener('abort', finish);
-          hold(pauseUntil, countdown);
+          hold(pauseRemaining, countdown);
           toggle.onclick = () => {
             if (!checkDeadline()) return;
             if (!valid()) return reset();

@@ -147,26 +147,38 @@ def run(browser, base, data, source):
         expect(b.locator('.file-transfer progress')).to_have_js_property('value', chunk-16)
         assert b.evaluate('document.body.scrollWidth <= innerWidth && document.querySelector("#messages").scrollWidth <= document.querySelector("#messages").clientWidth')
 
-    def after_sleep(action):
-        # Simulate a suspended mobile page. Its wall clock advanced, while
+    def after_sleep(action, rollback=False):
+        # Simulate a suspended mobile page. Its wall clock changed, while
         # scheduled timer callbacks have not yet had a chance to run.
-        assert b.evaluate("""action => {
+        assert b.evaluate("""([action, rollback]) => {
           const saved = Date.now;
-          Date.now = () => saved() + 120001;
+          const tick = performance.now.bind(performance);
+          Date.now = () => saved() + (rollback ? -3600000 : 120001);
+          // An adjusted system clock must not preserve verified bytes indefinitely.
+          if (rollback) performance.now = () => tick() + 120001;
           try {
             if (action === 'foreground') document.dispatchEvent(new Event('visibilitychange'));
             else if (action === 'pageshow') window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted:true }));
             else if (action === 'focus') window.dispatchEvent(new Event('focus'));
             else document.querySelector('.file-transfer button').click();
             return document.querySelector('.file-transfer button').textContent;
-          } finally { Date.now = saved; }
-        }""", action) == '下载文件'
+          } finally {
+            Date.now = saved;
+            if (rollback) delete performance.now;
+          }
+        }""", [action, rollback]) == '下载文件'
         expect(button).to_have_text('下载文件')
         expect(b.locator('.file-transfer progress')).not_to_be_visible()
 
     # Check the live countdown and an immediate refresh after a suspended tab wakes.
     pause_second()
-    b.evaluate('window.realNow = Date.now; window.now = Date.now(); Date.now = () => window.now')
+    b.evaluate('''() => {
+        window.realNow = Date.now;
+        window.now = Date.now();
+        const offset = performance.now() - window.now;
+        Date.now = () => window.now;
+        performance.now = () => window.now + offset;
+    }''')
     try:
         pause.click()
         expect(resume).to_be_visible()
@@ -199,7 +211,7 @@ def run(browser, base, data, source):
         held.pop().abort()
         assert requests == [0, 1, 1] and not saved
     finally:
-        b.evaluate('Date.now = window.realNow; delete window.realNow; delete window.now')
+        b.evaluate('Date.now = window.realNow; delete window.realNow; delete window.now; delete performance.now')
 
     # Retrying the same block must not renew the lifetime of verified bytes.
     pause_second()
@@ -240,12 +252,13 @@ def run(browser, base, data, source):
         b.evaluate('Date.now = window.realNow; delete window.realNow')
     mode = 'hold'
 
-    for action in ('foreground', 'pageshow', 'focus', 'continue'):
+    for action, rollback in [('foreground', False), ('pageshow', False), ('focus', False),
+                             ('continue', False), ('focus', True), ('continue', True)]:
         pause_second()
         pause.click()
         expect(resume).to_be_visible()
         held.pop().abort()
-        after_sleep(action)
+        after_sleep(action, rollback)
         assert requests == [0, 1] and not saved
 
     pause_second()
@@ -297,12 +310,12 @@ def run(browser, base, data, source):
     expect(button).to_have_text('重新保存')
     after_sleep('save')
     assert saved == [source.name]
-    for count, action in enumerate(('pageshow', 'focus'), start=2):
+    for count, action in enumerate(('pageshow', 'focus', 'save'), start=2):
         requests.clear()
         with b.expect_download():
             button.click()
         expect(button).to_have_text('重新保存')
-        after_sleep(action)
+        after_sleep(action, rollback=action == 'save')
         assert saved == [source.name] * count
 
     # Recall while a new transfer is waiting for another block.
@@ -315,7 +328,7 @@ def run(browser, base, data, source):
     expect(b.locator('.recalled')).to_contain_text('first撤回')
     held.pop().abort()
     expect(b.locator('.file-transfer')).to_have_count(0)
-    assert requests == [0, 1] and saved == [source.name] * 3 and not errors, errors
+    assert requests == [0, 1] and saved == [source.name] * 4 and not errors, errors
     assert not list((data / 'attachments').iterdir())
     print('large encrypted attachment, lost ACK, corruption, retry, mobile cancellation and recall OK', flush=True)
 
