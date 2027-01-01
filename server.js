@@ -117,6 +117,7 @@ function loadDatabase() {
   if (!record(data) || !record(data.users) || !record(data.sessions) || !Array.isArray(data.messages) ||
       !['groups','reads','invitations'].every(key => data[key] === undefined || record(data[key])))
     throw new Error('db.json 数据库结构不完整，已停止启动');
+  const retryIds = new Set();
   let last = 0;
   const used = new Set();
   for (const m of data.messages) {
@@ -130,6 +131,13 @@ function loadDatabase() {
         (typeof m.file !== 'string' || !filePattern.test(m.file) ||
          (m.fileVersion !== undefined && m.fileVersion !== 2)))
       throw new Error('db.json 附件引用或格式版本无效，已停止启动');
+    // Recalls and live messages share the sender's retry namespace.
+    if (m.clientId !== undefined) {
+      if (typeof m.clientId !== 'string' || !filePattern.test(m.clientId) ||
+          retryIds.has(m.from + ':' + m.clientId))
+        throw new Error('db.json 客户端消息编号无效或冲突，已停止启动');
+      retryIds.add(m.from + ':' + m.clientId);
+    }
     // A recall consumes both the replaced position and its own poll cursor.
     // Check before building byPosition so a damaged row cannot shadow another.
     if (m.recalledId !== undefined) {

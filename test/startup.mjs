@@ -271,3 +271,32 @@ test('invalid time limits and port fail before startup can touch stored messages
     }
   }
 });
+
+test('startup and backup enforce sender-scoped retry IDs before checkpoint cleanup', t => {
+  const root = temporary(t), dir = path.join(root, 'source'), snapshot = path.join(root, 'backup');
+  const old = writeOldFile(dir, 'upload-progress', randomUUID() + '.json');
+  const db = path.join(dir, 'db.json');
+  const group = 'g:' + randomUUID();
+  const data = { users:{ alice:{}, bob:{}, carol:{} }, sessions:{}, nextId:8,
+    groups:{ [group]:{ group, members:['alice','bob'], version:1 } } };
+  const legacy = { from:'alice', to:'bob', ts:Date.now() };
+  const msg = { ...legacy, id:1, clientId:randomUUID() };
+  const retry = { ...msg, id:3, to:'carol' };
+  for (const messages of [
+    [msg, retry], [msg, { ...retry, recalledId:2 }],
+    [msg, { ...retry, to:undefined, group, version:1 }],
+    ...[null, '', 'private-test-value', [msg.clientId]].map(clientId => [{ ...msg, clientId }]),
+  ]) {
+    const raw = JSON.stringify({ ...data, messages });
+    fs.writeFileSync(db, raw);
+    assert.throws(() => create(dir, snapshot), /客户端消息编号/);
+    assert.ok(!fs.existsSync(snapshot));
+    refused(dir, /客户端消息编号/);
+    assert.equal(fs.readFileSync(db, 'utf8'), raw);
+    assert.equal(fs.readFileSync(old, 'utf8'), 'private-test-value');
+  }
+  const messages = [msg, { ...retry, from:'bob' }, { ...legacy, id:4 }, { ...legacy, id:5 }];
+  fs.writeFileSync(db, JSON.stringify({ ...data, messages }));
+  const copy = create(dir, snapshot);
+  assert.equal(verify(snapshot, copy.sha256).messages, messages.length);
+});
