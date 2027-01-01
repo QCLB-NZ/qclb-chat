@@ -498,6 +498,15 @@ const filePattern = /^[a-f0-9-]{36}$/;
 fs.mkdirSync(fileDir, { recursive:true, mode:0o700 });
 const uploads = new Map();
 const uploadTTL = 3600_000;
+// Persist only wall time. A process-local deadline caps the remaining time
+// after recovery, even if the system clock moves backwards during a write.
+function uploadClock() {
+  return { at:Date.now(), deadline:performance.now() + uploadTTL };
+}
+function uploadExpired(u, now = Date.now()) {
+  if (now - u.at >= uploadTTL) u.deadline = 0; // never revive an observed expiry
+  return performance.now() >= u.deadline;
+}
 const fileLimit = 8 * 1024 * 1024 + 16;
 const chunkSize = 512 * 1024;
 const configuredMiB = Number(process.env.QCLB_MAX_FILE_MIB || 8);
@@ -552,7 +561,7 @@ function resumeUploads() {
   // Linked files always take precedence over leftover upload state.
   const linked = new Set(db.messages.map(m => m.file).filter(Boolean));
   const committed = new Set(db.messages.filter(m => m.clientId).map(m => m.from + ':' + m.clientId));
-  const live = new Map(), now = Date.now();
+  const live = new Map(), now = Date.now(), elapsed = performance.now();
   for (const name of fs.readdirSync(progressDir)) {
     const match = /^([a-f0-9-]{36})\.json(\.tmp)?$/.exec(name);
     if (!match) continue;
@@ -580,7 +589,8 @@ function resumeUploads() {
       }
       // A crash during the next write can leave an unconfirmed tail.
       if (upload.size > offset) fs.truncateSync(filePath(id), offset);
-      uploads.set(id, { username, clientId, size, at, offset, fileVersion });
+      const deadline = elapsed + uploadTTL - Math.max(0, now - at);
+      uploads.set(id, { username, clientId, size, at, offset, fileVersion, deadline });
       if (now - at < uploadTTL) live.set(key, id);
     } catch {
       // An invalid record must never authorize binding, cancelling, or writing a file.
@@ -599,7 +609,7 @@ function checkUpload(username, size, fileVersion) {
   if (fileVersion === 2) {
     let reserved = segmentedPlainSize(size);
     for (const upload of uploads.values()) {
-      if (upload.username === username && upload.fileVersion === 2 && Date.now() - upload.at < uploadTTL)
+      if (upload.username === username && upload.fileVersion === 2 && !uploadExpired(upload))
         reserved += segmentedPlainSize(upload.size);
     }
     if (reserved > 256 * 1024 * 1024) throw new HttpError(429, '待发送大文件过多');
@@ -610,7 +620,7 @@ const progress = (id, u) => ({ id, offset:u.offset, size:u.size, chunkSize, busy
 function activeUpload(req, url) {
   const { username } = authUser(req);
   const id = url.searchParams.get('id'), u = uploads.get(id);
-  if (!u?.clientId || u.username !== username || Date.now() - u.at >= uploadTTL)
+  if (!u?.clientId || u.username !== username || uploadExpired(u))
     throw uploadError('UPLOAD_EXPIRED', '附件不可用，请重新上传');
   if (u.busy) throw uploadError('UPLOAD_BUSY', '附件正在写入');
   return { id, u };
@@ -631,7 +641,7 @@ const attachmentRoutes = {
     if (old?.recalledId) throw uploadError('MESSAGE_RECALLED', '该消息已撤回');
     if (old) throw uploadError('MESSAGE_COMMITTED', '消息已发送，请同步会话');
     for (const [id, u] of uploads) {
-      if (u.clientId !== clientId || u.username !== username || Date.now() - u.at >= uploadTTL) continue;
+      if (u.clientId !== clientId || u.username !== username || uploadExpired(u)) continue;
       if (!u.busy && !hasUploadPrefix(id, u)) continue;
       if (size !== u.size || u.fileVersion !== fileVersion) throw new HttpError(409, '附件大小或格式已变化');
       return progress(id, u);
@@ -639,7 +649,7 @@ const attachmentRoutes = {
     checkUpload(username, size, fileVersion);
     const id = crypto.randomUUID();
     fs.writeFileSync(filePath(id), '', { flag:'wx', mode:0o600 });
-    const u = { username, clientId, size, fileVersion, offset:0, at:Date.now() };
+    const u = { username, clientId, size, fileVersion, offset:0, ...uploadClock() };
     try { checkpoint(id, u, 0); }
     catch (err) { fs.rmSync(filePath(id), { force:true }); throw err; }
     uploads.set(id, u);
@@ -672,7 +682,7 @@ const attachmentRoutes = {
       // A partial or interrupted write is overwritten from the last committed offset.
       if (written !== length) throw new HttpError(400, '分片不完整');
       authUser(req);
-      if (Date.now() - u.at >= uploadTTL) throw uploadError('UPLOAD_EXPIRED', '上传已过期');
+      if (uploadExpired(u)) throw uploadError('UPLOAD_EXPIRED', '上传已过期');
       checkpoint(id, u, u.offset + written);
       u.offset += written;
     } finally { u.busy = false; }
@@ -699,7 +709,7 @@ const attachmentRoutes = {
       await handle.close();
       if (!complete) fs.rmSync(filePath(id), { force: true });
     }
-    uploads.set(id, { username, at: Date.now() });
+    uploads.set(id, { username, ...uploadClock() });
     return { id };
   },
   'GET /api/files': async (req, res, url) => {
@@ -1421,7 +1431,7 @@ const routes = {
     }
     if (file !== undefined) {
       const upload = uploads.get(file);
-      if (upload?.username !== from || Date.now() - upload.at >= uploadTTL ||
+      if (upload?.username !== from || uploadExpired(upload) ||
           (upload.clientId ? !upload.busy && !hasUploadPrefix(file, upload) : !fs.existsSync(filePath(file)))) {
         throw uploadError('UPLOAD_EXPIRED', '附件已过期，请重新发送');
       }
@@ -1579,8 +1589,9 @@ function housekeeping() {
   for (const id of candidates) {
     if (!filePattern.test(id) || linked.has(id) || uploads.get(id)?.busy) continue;
     try {
-      const at = uploads.get(id)?.at ?? fs.statSync(filePath(id)).mtimeMs;
-      if (expired.has(id) || at <= now - uploadTTL) {
+      const upload = uploads.get(id);
+      const stale = upload ? uploadExpired(upload, now) : fs.statSync(filePath(id)).mtimeMs <= now - uploadTTL;
+      if (expired.has(id) || stale) {
         fs.rmSync(filePath(id), { force: true });
         forgetUpload(id);
       }
