@@ -255,6 +255,11 @@ class HttpError extends Error {
   constructor(status, msg) { super(msg); this.status = status; }
 }
 
+function requireMessageCapacity() {
+  // The cursor persisted after allocating this ID must also survive startup validation.
+  if (!Number.isSafeInteger(db.nextId + 1)) throw new HttpError(503, '消息编号已用尽，请联系管理员');
+}
+
 function send(res, status, obj) {
   const body = JSON.stringify(obj);
   res.writeHead(status, {
@@ -1263,6 +1268,7 @@ const routes = {
       throw new HttpError(404, '消息不存在或不可撤回');
     if (m.recalledId) return forUser(m, username);
     if (Date.now() - m.ts > CFG.recallWindowMs) throw new HttpError(409, '已超过两分钟撤回期限');
+    requireMessageCapacity();
 
     // Keep the original display position, but advance the poll cursor even for clients
     // that already received the old ciphertext. Never copy keys or file IDs into the event.
@@ -1302,6 +1308,7 @@ const routes = {
         return { id: old.id, ts: old.ts };
       }
     }
+    requireMessageCapacity();
     if (limited('send:' + from, 120, 60000)) throw new HttpError(429, '发送过于频繁');
     let payload;
     if (group !== undefined) {
