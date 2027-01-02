@@ -269,7 +269,7 @@ test('upgrade rehearsal checks restored read positions against their original au
   const db = JSON.parse(fs.readFileSync(file));
   const group = 'g:' + randomUUID();
   Object.assign(db.users, { carol:{}, dana:{} });
-  db.groups = { [group]:{ group, members:Object.keys(db.users), version:3, joined:{ carol:3 } } };
+  db.groups = { [group]:{ group, members:Object.keys(db.users), version:3, joined:{ alice:1, bob:1, carol:3, dana:1 } } };
   // Bob's receipt survives recall at position 4. Carol rejoined later and
   // Dana was never a recipient. Alice cannot acknowledge her own message.
   db.messages.push({ id:5, recalledId:4, ts:Date.now(), group, version:2, from:'alice',
