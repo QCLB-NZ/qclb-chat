@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
-import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -126,6 +126,53 @@ test('an existing deployment can require a database even on an empty or unmounte
   fs.mkdirSync(dir);
   refused(dir, /QCLB_REQUIRE_DB/, { QCLB_REQUIRE_DB:'1' });
   assert.deepEqual(fs.readdirSync(dir), []);
+});
+
+test('exhausted message IDs preserve sends, recalls and their idempotent retries', async t => {
+  const root = temporary(t), dir = path.join(root, 'data'), db = path.join(dir, 'db.json');
+  fs.mkdirSync(dir);
+  const token = randomBytes(32).toString('base64url');
+  const session = createHash('sha256').update(token).digest('hex');
+  const users = {}, keys = {};
+  for (const name of ['alice', 'bob']) {
+    const pubKey = generateKeyPairSync('ec', { namedCurve:'prime256v1' }).publicKey.export({ format:'jwk' });
+    users[name] = { pubKey };
+    keys[name] = pubKey.x + '.' + pubKey.y;
+  }
+  const limit = Number.MAX_SAFE_INTEGER;
+  const first = { id:1, clientId:randomUUID() };
+  fs.writeFileSync(db, JSON.stringify({ users, nextId:limit - 2,
+    sessions:{ [session]:{ u:'alice', exp:Date.now() + 60000 } },
+    messages:[{ ...first, from:'alice', to:'bob', ts:Date.now() }] }));
+  const service = spawn(process.execPath, ['server.js'], {
+    env:{ HOST:'127.0.0.1', PORT:'0', QCLB_DATA_DIR:dir } });
+  const exit = once(service, 'exit');
+  try {
+    const [line] = await once(createInterface({ input:service.stdout }), 'line', { signal:AbortSignal.timeout(5000) });
+    const base = line.match(/http:\/\/127\.0\.0\.1:\d+/)[0];
+    const post = (route, body) => fetch(base + '/api/messages' + route, { method:'POST',
+      headers:{ 'Content-Type':'application/json', Authorization:'Bearer ' + token }, body:JSON.stringify(body) });
+    const recall = await (await post('/recall', first)).json();
+    assert.equal(recall.id, limit - 2);
+    const b64 = n => randomBytes(n).toString('base64');
+    const payload = { to:'bob', keys, clientId:randomUUID(), salt:b64(16), iv:b64(12), ct:b64(16) };
+    const sent = await (await post('', payload)).json();
+    assert.equal(sent.id, limit - 1);
+    const before = fs.readFileSync(db, 'utf8');
+    assert.equal(JSON.parse(before).nextId, limit);
+    const send = await post('', { ...payload, clientId:randomUUID() });
+    const remove = await post('/recall', { id:sent.id, clientId:payload.clientId });
+    assert.deepEqual([send.status, remove.status], [503, 503]);
+    assert.deepEqual(await (await post('', payload)).json(), sent);
+    assert.deepEqual(await (await post('/recall', first)).json(), recall);
+    assert.equal(fs.readFileSync(db, 'utf8'), before);
+  } finally {
+    service.kill();
+    await exit;
+  }
+  const snapshot = path.join(root, 'backup');
+  const copy = create(dir, snapshot);
+  assert.equal(verify(snapshot, copy.sha256).messages, 2);
 });
 
 function webFixture(t) {

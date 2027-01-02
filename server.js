@@ -255,6 +255,11 @@ class HttpError extends Error {
   constructor(status, msg) { super(msg); this.status = status; }
 }
 
+function requireMessageCapacity() {
+  // The cursor persisted after allocating this ID must also survive startup validation.
+  if (!Number.isSafeInteger(db.nextId + 1)) throw new HttpError(503, '消息编号已用尽，请联系管理员');
+}
+
 function send(res, status, obj) {
   const body = JSON.stringify(obj);
   res.writeHead(status, {
@@ -1266,6 +1271,7 @@ const routes = {
 
     // Keep the original display position, but advance the poll cursor even for clients
     // that already received the old ciphertext. Never copy keys or file IDs into the event.
+    requireMessageCapacity();
     const event = { id: db.nextId, recalledId: id, from: m.from, ts: m.ts, clientId,
       ...(m.group ? { group: m.group, version: m.version, boxes: m.boxes.map(({ to }) => ({ to })) } : { to: m.to }) };
     const messages = db.messages.filter(x => x !== m);
@@ -1302,6 +1308,7 @@ const routes = {
         return { id: old.id, ts: old.ts };
       }
     }
+    requireMessageCapacity();
     if (limited('send:' + from, 120, 60000)) throw new HttpError(429, '发送过于频繁');
     let payload;
     if (group !== undefined) {
