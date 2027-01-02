@@ -100,6 +100,18 @@ function database(root, files) {
       validSize, '存在缺失或大小异常的已绑定附件');
   }
   requireCheck(Number.isSafeInteger(db.nextId) && db.nextId > previous, '下一消息编号无效');
+  // Legacy profiles omit joined entirely. A partial map would silently
+  // grant a returning member the history of their previous membership.
+  for (const group of Object.values(db.groups || {})) {
+    const { members, version, joined } = group || {};
+    const valid = Number.isSafeInteger(version) && version > 0 &&
+      Array.isArray(members) && members.length > 0 && new Set(members).size === members.length &&
+      members.every(name => typeof name === 'string' && Object.hasOwn(db.users, name)) &&
+      (joined === undefined || (record(joined) && Object.keys(joined).length === members.length &&
+        members.every(name => Object.hasOwn(joined, name) && Number.isSafeInteger(joined[name]) &&
+          joined[name] >= 1 && joined[name] <= version)));
+    requireCheck(valid, '群成员或入群版本无效');
+  }
   return db;
 }
 function counts(db) {

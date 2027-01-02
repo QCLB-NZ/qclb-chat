@@ -139,6 +139,18 @@ function loadDatabase() {
   }
   if (!Number.isSafeInteger(data.nextId) || data.nextId <= last)
     throw new Error('db.json 下一消息编号无效，已停止启动');
+  // Legacy profiles omit joined entirely. A partial map would silently
+  // grant a returning member the history of their previous membership.
+  for (const group of Object.values(data.groups || {})) {
+    const { members, version, joined } = group || {};
+    const valid = Number.isSafeInteger(version) && version > 0 &&
+      Array.isArray(members) && members.length > 0 && new Set(members).size === members.length &&
+      members.every(name => typeof name === 'string' && Object.hasOwn(data.users, name)) &&
+      (joined === undefined || (record(joined) && Object.keys(joined).length === members.length &&
+        members.every(name => Object.hasOwn(joined, name) && Number.isSafeInteger(joined[name]) &&
+          joined[name] >= 1 && joined[name] <= version)));
+    if (!valid) throw new Error('db.json 群成员或入群版本无效，已停止启动');
+  }
   return data;
 }
 
