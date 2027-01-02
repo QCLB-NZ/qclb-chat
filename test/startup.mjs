@@ -32,6 +32,23 @@ function writeOldFile(dir, subdir, name) {
   return file;
 }
 
+test('direct messages require string addresses before backup or startup cleanup', t => {
+  const root = temporary(t), dir = path.join(root, 'source'), snapshot = path.join(root, 'backup');
+  const old = writeOldFile(dir, 'upload-progress', randomUUID() + '.json');
+  const db = path.join(dir, 'db.json');
+  const msg = { id:2, from:'alice', to:'bob', ts:Date.now() };
+  for (const fields of [{ from:['alice'] }, { to:['bob'] }, { to:123, recalledId:1 }, { from:null }]) {
+    const raw = JSON.stringify({ users:{ alice:{}, bob:{}, '123':{}, 'null':{} }, sessions:{},
+      nextId:3, messages:[{ ...msg, ...fields }] });
+    fs.writeFileSync(db, raw);
+    assert.throws(() => create(dir, snapshot), /消息/);
+    assert.ok(!fs.existsSync(snapshot));
+    refused(dir, /消息/);
+    assert.equal(fs.readFileSync(db, 'utf8'), raw);
+    assert.equal(fs.readFileSync(old, 'utf8'), 'private-test-value');
+  }
+});
+
 test('a missing database does not orphan old ciphertext, discard upload checkpoints or overwrite a pending save', t => {
   const root = temporary(t);
   for (const [folder, name] of [['attachments', randomUUID()], ['upload-progress', randomUUID() + '.json'],
