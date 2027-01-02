@@ -66,6 +66,8 @@ function inventory(root, destination) {
 }
 
 const record = value => value && typeof value === 'object' && !Array.isArray(value);
+// Unix milliseconds must survive Date.toISOString() before retention or display.
+const validMessageTime = ts => Number.isSafeInteger(ts) && ts >= 0 && ts <= 8_640_000_000_000_000;
 function database(root, files) {
   const sizes = new Map(files.filter(f => !f.dir).map(f => [f.path, f.size]));
   requireCheck(sizes.has('db.json'), '缺少 db.json');
@@ -77,7 +79,7 @@ function database(root, files) {
   let previous = 0;
   const used = new Set();
   for (const m of db.messages) {
-    requireCheck(record(m) && Number.isSafeInteger(m.id) && m.id > previous && Number.isFinite(m.ts) &&
+    requireCheck(record(m) && Number.isSafeInteger(m.id) && m.id > previous && validMessageTime(m.ts) &&
       Object.hasOwn(db.users, m.from) && (m.group ? Object.hasOwn(db.groups || {}, m.group) : Object.hasOwn(db.users, m.to)),
       '消息顺序、时间或引用无效');
     if (m.recalledId !== undefined) {
