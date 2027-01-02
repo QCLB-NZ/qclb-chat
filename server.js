@@ -1268,10 +1268,10 @@ const routes = {
       throw new HttpError(404, '消息不存在或不可撤回');
     if (m.recalledId) return forUser(m, username);
     if (Date.now() - m.ts > CFG.recallWindowMs) throw new HttpError(409, '已超过两分钟撤回期限');
-    requireMessageCapacity();
 
     // Keep the original display position, but advance the poll cursor even for clients
     // that already received the old ciphertext. Never copy keys or file IDs into the event.
+    requireMessageCapacity();
     const event = { id: db.nextId, recalledId: id, from: m.from, ts: m.ts, clientId,
       ...(m.group ? { group: m.group, version: m.version, boxes: m.boxes.map(({ to }) => ({ to })) } : { to: m.to }) };
     const messages = db.messages.filter(x => x !== m);
