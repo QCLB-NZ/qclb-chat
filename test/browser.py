@@ -433,8 +433,38 @@ def run(browser, url, data):
     expect(a.locator('#send-text')).to_have_value('private draft')
     send(a, 'private text')
     expect(b.locator('.badge')).to_have_text('1')
+    # The first acknowledgement is truncated. The second hangs until cancelled.
+    b.evaluate("""() => {
+        const original = window.fetch;
+        window.receiptProbe = { ids:[] };
+        window.fetch = (url, options) => {
+            if (url !== '/api/read') return original(url, options);
+            const probe = window.receiptProbe;
+            probe.ids.push(JSON.parse(options.body).id);
+            document.body.dataset.receipt = probe.ids.length;
+            if (probe.ids.length === 1) return Promise.resolve(new Response('{'));
+            if (probe.ids.length === 2) return new Promise((resolve, reject) => {
+                options.signal?.addEventListener('abort', () => {
+                    document.body.dataset.receipt = 'aborted';
+                    reject(options.signal.reason);
+                });
+            });
+            window.fetch = original;
+            return original(url, options);
+        };
+    }""")
     contact(b, 'alice')
     expect(b.locator('.bubble')).to_have_text('private text')
+    expect(b.locator('body')).to_have_attribute('data-receipt', re.compile('^[12]$'))
+    b.evaluate("window.dispatchEvent(new Event('online'))")
+    expect(b.locator('body')).to_have_attribute('data-receipt', '2', timeout=4000)
+    expect(b.locator('body')).to_have_attribute('data-receipt', 'aborted', timeout=15000)
+    expect(a.locator('[data-sent]')).to_have_text('已发送')
+    b.evaluate("window.dispatchEvent(new Event('online'))")
+    expect(a.locator('[data-sent]')).to_have_text('已读')
+    attempts = b.evaluate('receiptProbe.ids')
+    assert len(attempts) == 3 and len(set(attempts)) == 1
+    print('read acknowledgement survives truncated and stalled responses', flush=True)
     b.set_viewport_size({'width':320, 'height':580})
     assert b.evaluate('document.body.scrollWidth <= innerWidth')
     for control in ['#peer-name','#verify','#find','#conversation-settings','#emoji-toggle','#send-btn']:
