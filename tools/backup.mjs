@@ -96,6 +96,7 @@ function database(root, files) {
     requireCheck(typeof m.file === 'string' && /^[a-f0-9-]{36}$/.test(m.file) &&
       validSize, '存在缺失或大小异常的已绑定附件');
   }
+  requireCheck(Object.values(db.reads ?? {}).every(record), '会话已读回执结构无效');
   requireCheck(Number.isSafeInteger(db.nextId) && db.nextId > previous, '下一消息编号无效');
   return db;
 }

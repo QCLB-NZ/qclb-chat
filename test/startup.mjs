@@ -253,3 +253,24 @@ test('invalid time limits and port fail before startup can touch stored messages
     }
   }
 });
+
+test('invalid conversation receipt maps stop backup and startup before upload cleanup', t => {
+  const root = temporary(t), dir = path.join(root, 'source'), snapshot = path.join(root, 'backup');
+  const checkpoint = writeOldFile(dir, 'upload-progress', randomUUID() + '.json');
+  const ciphertext = writeOldFile(dir, 'attachments', randomUUID());
+  const file = path.join(dir, 'db.json'), group = 'g:' + randomUUID();
+  const data = { users:{ alice:{}, bob:{} }, sessions:{}, messages:[], nextId:1,
+    groups:{ [group]:{ group, members:['alice','bob'], version:1 } } };
+  for (const positions of [null, [], [1], false, 0, 'private-test-value']) {
+    const reads = Array.isArray(positions) || positions === null
+      ? { 'alice:bob':{}, [group]:positions } : { [group]:{}, 'alice:bob':positions };
+    const raw = JSON.stringify({ ...data, reads });
+    fs.writeFileSync(file, raw);
+    assert.throws(() => create(dir, snapshot), /已读回执/);
+    assert.ok(!fs.existsSync(snapshot));
+    refused(dir, /已读回执/);
+    assert.equal(fs.readFileSync(file, 'utf8'), raw);
+    for (const path of [checkpoint, ciphertext])
+      assert.equal(fs.readFileSync(path, 'utf8'), 'private-test-value');
+  }
+});
