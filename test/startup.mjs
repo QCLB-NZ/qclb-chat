@@ -7,7 +7,7 @@ import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { create, verify } from '../tools/backup.mjs';
+import { create, verify, rehearse } from '../tools/backup.mjs';
 
 function temporary(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qclb-startup-'));
@@ -31,6 +31,36 @@ function writeOldFile(dir, subdir, name) {
   fs.utimesSync(file, new Date(0), new Date(0));
   return file;
 }
+
+test('group join versions cannot silently lose a rejoin boundary during upgrade', async t => {
+  const root = temporary(t), dir = path.join(root, 'source'), snapshot = path.join(root, 'backup');
+  const old = writeOldFile(dir, 'upload-progress', randomUUID() + '.json');
+  const db = path.join(dir, 'db.json'), group = 'g:' + randomUUID();
+  const profile = { group, version:3, members:['alice','bob'], joined:{ alice:1, bob:3 } };
+  const data = { users:{ alice:{}, bob:{} }, sessions:{}, nextId:2,
+    messages:[{ id:1, from:'alice', group, version:1, ts:Date.now(), boxes:profile.members.map(to => ({ to })) }] };
+  for (const fields of [
+    { joined:null }, { joined:[] }, { joined:{ alice:1 } },
+    { joined:{ ...profile.joined, carol:1 } }, { members:['alice','alice'] },
+    { members:['alice','carol'], joined:{ alice:1, carol:3 } },
+    ...[null, false, 0, -1, 1.5, '3', [3], 4].map(bob => ({ joined:{ alice:1, bob } })),
+  ]) {
+    const raw = JSON.stringify({ ...data, groups:{ [group]:{ ...profile, ...fields } } });
+    fs.writeFileSync(db, raw);
+    assert.throws(() => create(dir, snapshot), /入群版本/);
+    assert.ok(!fs.existsSync(snapshot));
+    refused(dir, /入群版本/);
+    assert.equal(fs.readFileSync(db, 'utf8'), raw);
+    assert.equal(fs.readFileSync(old, 'utf8'), 'private-test-value');
+  }
+  // Legacy groups have no joined map. A departure may leave only the owner.
+  const legacy = 'g:' + randomUUID(), solo = 'g:' + randomUUID();
+  const groups = { [group]:profile, [legacy]:{ ...profile, group:legacy, joined:undefined },
+    [solo]:{ ...profile, group:solo, members:['alice'], joined:{ alice:1 } } };
+  fs.writeFileSync(db, JSON.stringify({ ...data, groups }));
+  const copy = create(dir, snapshot);
+  assert.equal((await rehearse(snapshot, copy.sha256, 0)).after.messages, 1);
+});
 
 test('direct messages require string addresses before backup or startup cleanup', t => {
   const root = temporary(t), dir = path.join(root, 'source'), snapshot = path.join(root, 'backup');
