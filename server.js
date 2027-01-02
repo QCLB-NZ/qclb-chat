@@ -1271,9 +1271,11 @@ const routes = {
       throw new HttpError(404, '消息不存在或不可撤回');
     if (m.recalledId) return forUser(m, username);
     const deadline = recallDeadlines.get(m);
-    if (deadline === undefined || performance.now() > deadline)
+    if (deadline === undefined || performance.now() > deadline || Date.now() - m.ts > CFG.recallWindowMs) {
+      // A later wall-clock correction must not reopen an already rejected recall.
+      recallDeadlines.delete(m);
       throw new HttpError(409, '已超过两分钟撤回期限');
-    if (Date.now() - m.ts > CFG.recallWindowMs) throw new HttpError(409, '已超过两分钟撤回期限');
+    }
 
     // Keep the original display position, but advance the poll cursor even for clients
     // that already received the old ciphertext. Never copy keys or file IDs into the event.

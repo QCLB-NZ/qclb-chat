@@ -14,10 +14,10 @@ test('a wall clock rollback cannot reopen expired recalls or extend a restored w
   const token = randomBytes(32).toString('base64url');
   const key = createHash('sha256').update(token).digest('hex');
   const now = Date.now(), db = path.join(root, 'db.json');
-  const messages = [180000, 60000, 60000].map((age, i) => ({
+  const messages = [180000, 60000, 60000, 0].map((age, i) => ({
     id:i+1, clientId:randomUUID(), from:'alice', to:'bob', ts:now-age,
   }));
-  fs.writeFileSync(db, JSON.stringify({ users:{ alice:{}, bob:{} }, messages, nextId:4,
+  fs.writeFileSync(db, JSON.stringify({ users:{ alice:{}, bob:{} }, messages, nextId:5,
     sessions:{ [key]:{ u:'alice', exp:now+3600000 } } }));
   const child = spawn(process.execPath, ['--import', './test/retention-clock.mjs', 'server.js'], {
     env:{ HOST:'127.0.0.1', PORT:'0', QCLB_DATA_DIR:root },
@@ -34,6 +34,14 @@ test('a wall clock rollback cannot reopen expired recalls or extend a restored w
       child.stdin.write(command + '\n');
       return Number((await line()).split(' ')[1]);
     };
+    await t.test('a wall-clock expiry stays final after rollback while elapsed time is frozen', async () => {
+      const original = fs.readFileSync(db, 'utf8');
+      await tick('now 120001');
+      assert.equal((await recall(messages[3])).status, 409);
+      await tick('now -120001');
+      assert.equal((await recall(messages[3])).status, 409);
+      assert.equal(fs.readFileSync(db, 'utf8'), original);
+    });
     const start = await tick('now');
     await tick('now ' + (now - 60000 - start));
     assert.equal((await recall(messages[0])).status, 409);
