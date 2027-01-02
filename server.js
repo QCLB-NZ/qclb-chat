@@ -138,6 +138,17 @@ function loadDatabase() {
         throw new Error('db.json 客户端消息编号无效或冲突，已停止启动');
       retryIds.add(m.from + ':' + m.clientId);
     }
+    if (m.group !== undefined) {
+      // Recalls retain only recipient names. Membership may have changed since sending.
+      const profile = typeof m.group === 'string' && data.groups?.[m.group];
+      const recipients = Array.isArray(m.boxes) ? m.boxes.map(box => box?.to) : [];
+      const valid = profile && Number.isSafeInteger(profile.version) &&
+        Number.isSafeInteger(m.version) && m.version > 0 && m.version <= profile.version &&
+        recipients.length >= 2 && recipients.includes(m.from) &&
+        recipients.every(name => typeof name === 'string' && Object.hasOwn(data.users, name)) &&
+        new Set(recipients).size === recipients.length;
+      if (!valid) throw new Error('db.json 群消息版本或收件人列表无效，已停止启动');
+    }
     // A recall consumes both the replaced position and its own poll cursor.
     // Check before building byPosition so a damaged row cannot shadow another.
     if (m.recalledId !== undefined) {
