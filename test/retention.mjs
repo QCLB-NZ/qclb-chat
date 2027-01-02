@@ -3,12 +3,65 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once, on } from 'node:events';
 import { createInterface } from 'node:readline';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 const day = 86400000;
+
+test('a clock rollback cannot acknowledge new messages below the published history cutoff', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qclb-rollback-'));
+  t.after(() => fs.rmSync(root, { recursive:true, force:true }));
+  const token = randomBytes(32).toString('base64url');
+  const session = createHash('sha256').update(token).digest('hex');
+  const db = path.join(root, 'db.json');
+  const users = {}, keys = {};
+  for (const name of ['alice', 'bob']) {
+    const pubKey = generateKeyPairSync('ec', { namedCurve:'prime256v1' }).publicKey.export({ format:'jwk' });
+    users[name] = { pubKey };
+    keys[name] = pubKey.x + '.' + pubKey.y;
+  }
+  fs.writeFileSync(db, JSON.stringify({ users, nextId:1, messages:[],
+    sessions:{ [session]:{ u:'alice', exp:Date.now() + day } } }));
+  const child = spawn(process.execPath, ['--import', './test/retention-clock.mjs', 'server.js'], {
+    env:{ HOST:'127.0.0.1', PORT:'0', QCLB_DATA_DIR:root, QCLB_RETENTION_DAYS:'1' },
+  });
+  const exit = once(child, 'exit');
+  const lines = on(createInterface({ input:child.stdout }), 'line', { signal:AbortSignal.timeout(10000) });
+  const line = async () => (await lines.next()).value[0];
+  try {
+    const url = (await line()).match(/http:\/\/127\.0\.0\.1:\d+/)[0] + '/api/messages';
+    const headers = { Authorization:'Bearer ' + token, 'Content-Type':'application/json' };
+    const poll = async () => (await fetch(url + '?revision=', { headers })).json();
+    const tick = async delta => {
+      child.stdin.write('now ' + delta + '\n');
+      return Number((await line()).split(' ')[1]);
+    };
+    const b64 = n => randomBytes(n).toString('base64');
+    const send = clientId => {
+      const body = JSON.stringify({ to:'bob', clientId, keys, salt:b64(16), iv:b64(12), ct:b64(16) });
+      return () => fetch(url, { method:'POST', headers, body });
+    };
+    const first = send(randomUUID()), second = send(randomUUID());
+    const sent = await (await first()).json();
+    const { historyBefore } = await poll();
+    assert.equal(historyBefore, sent.ts - day);
+    assert.equal(await tick(-day - 1), historyBefore - 1);
+    const before = fs.readFileSync(db, 'utf8');
+    assert.deepEqual(await (await first()).json(), sent);
+    assert.equal((await second()).status, 503);
+    assert.equal(fs.readFileSync(db, 'utf8'), before);
+    assert.equal(await tick(1), historyBefore);
+    assert.deepEqual(await (await second()).json(), { id:2, ts:historyBefore });
+    assert.deepEqual((await poll()).messages.map(m => m.id), [1, 2]);
+  } finally {
+    await lines.return();
+    child.kill();
+    await exit;
+  }
+});
+
 test('a sweep synchronizes affected clients, preserves the exact cutoff and next message id',
   { timeout:20000 }, async t => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qclb-retention-'));

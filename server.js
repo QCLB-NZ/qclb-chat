@@ -1326,7 +1326,10 @@ const routes = {
         throw uploadError('UPLOAD_INCOMPLETE', '请完成当前消息的附件上传');
       if (upload.fileVersion === 2) payload.fileVersion = 2;
     }
-    const m = { id: db.nextId++, from, ts: Date.now(), ...payload, clientId, file };
+    // After a clock rollback, clients skip any message older than the advertised cutoff.
+    const ts = Date.now();
+    if (ts < historyBefore) throw new HttpError(503, '服务器时间异常，请稍后重试');
+    const m = { id: db.nextId++, from, ts, ...payload, clientId, file };
     db.messages.push(m);
     try { saveNow(); } catch (err) { db.messages.pop(); db.nextId--; throw err; }
     byPosition.set(m.id, m);
