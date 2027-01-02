@@ -8,6 +8,49 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+test('a wall clock rollback cannot reopen expired recalls or extend a restored window', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qclb-recall-'));
+  t.after(() => fs.rmSync(root, { recursive:true, force:true }));
+  const token = randomBytes(32).toString('base64url');
+  const key = createHash('sha256').update(token).digest('hex');
+  const now = Date.now(), db = path.join(root, 'db.json');
+  const messages = [180000, 60000, 60000].map((age, i) => ({
+    id:i+1, clientId:randomUUID(), from:'alice', to:'bob', ts:now-age,
+  }));
+  fs.writeFileSync(db, JSON.stringify({ users:{ alice:{}, bob:{} }, messages, nextId:4,
+    sessions:{ [key]:{ u:'alice', exp:now+3600000 } } }));
+  const child = spawn(process.execPath, ['--import', './test/retention-clock.mjs', 'server.js'], {
+    env:{ HOST:'127.0.0.1', PORT:'0', QCLB_DATA_DIR:root },
+  });
+  const exit = once(child, 'exit');
+  const lines = on(createInterface({ input:child.stdout }), 'line', { signal:AbortSignal.timeout(10000) });
+  const line = async () => (await lines.next()).value[0];
+  try {
+    const url = (await line()).match(/http:\/\/127\.0\.0\.1:\d+/)[0] + '/api/messages/recall';
+    const recall = ({ id, clientId }) => fetch(url, { method:'POST',
+      headers:{ Authorization:'Bearer ' + token, 'Content-Type':'application/json' },
+      body:JSON.stringify({ id, clientId }) });
+    const tick = async command => {
+      child.stdin.write(command + '\n');
+      return Number((await line()).split(' ')[1]);
+    };
+    const start = await tick('now');
+    await tick('now ' + (now - 60000 - start));
+    assert.equal((await recall(messages[0])).status, 409);
+    const result = await recall(messages[1]);
+    assert.equal(result.status, 200);
+    const before = fs.readFileSync(db, 'utf8');
+    await tick('elapsed 60001');
+    assert.equal((await recall(messages[2])).status, 409);
+    assert.deepEqual(await (await recall(messages[1])).json(), await result.json());
+    assert.equal(fs.readFileSync(db, 'utf8'), before);
+  } finally {
+    await lines.return();
+    child.kill();
+    await exit;
+  }
+});
+
 const day = 86400000;
 test('a sweep synchronizes affected clients, preserves the exact cutoff and next message id',
   { timeout:20000 }, async t => {
