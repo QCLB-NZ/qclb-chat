@@ -209,6 +209,36 @@ test('data paths inside the public web root are refused before writes, including
   assert.deepEqual(fs.readdirSync(web), []);
 });
 
+test('invalid conversation receipt maps stop backup and startup before upload cleanup', async t => {
+  const root = temporary(t), dir = path.join(root, 'source'), snapshot = path.join(root, 'backup');
+  const checkpoint = writeOldFile(dir, 'upload-progress', randomUUID() + '.json');
+  const ciphertext = writeOldFile(dir, 'attachments', randomUUID());
+  const file = path.join(dir, 'db.json'), group = 'g:' + randomUUID();
+  const data = { users:{ alice:{}, bob:{} }, sessions:{}, messages:[], nextId:1,
+    groups:{ [group]:{ group, members:['alice','bob'], version:1 } } };
+  for (const positions of [null, [], [1], false, 0, 'private-test-value']) {
+    const reads = Array.isArray(positions) || positions === null
+      ? { 'alice:bob':{}, [group]:positions } : { [group]:{}, 'alice:bob':positions };
+    const raw = JSON.stringify({ ...data, reads });
+    fs.writeFileSync(file, raw);
+    assert.throws(() => create(dir, snapshot), /已读回执/);
+    assert.ok(!fs.existsSync(snapshot));
+    refused(dir, /已读回执/);
+    assert.equal(fs.readFileSync(file, 'utf8'), raw);
+    for (const path of [checkpoint, ciphertext])
+      assert.equal(fs.readFileSync(path, 'utf8'), 'private-test-value');
+  }
+  // A stale position in a valid map should be pruned only in the rehearsal copy.
+  const raw = JSON.stringify({ ...data, reads:{ 'alice:bob':{ bob:42 }, [group]:{ alice:1 } } });
+  fs.writeFileSync(file, raw);
+  const { sha256 } = create(dir, snapshot);
+  const { rehearse } = await import('../tools/backup.mjs');
+  const report = await rehearse(snapshot, sha256);
+  assert.equal(report.after.messages, 0);
+  assert.equal(fs.readFileSync(file, 'utf8'), raw);
+  assert.equal(fs.readFileSync(path.join(snapshot, 'data', 'db.json'), 'utf8'), raw);
+});
+
 test('static files stay within the web directory', { skip:process.platform === 'win32' }, async t => {
   const { root, web } = webFixture(t);
   const dir = path.join(root, 'private');
@@ -251,26 +281,5 @@ test('invalid time limits and port fail before startup can touch stored messages
       assert.deepEqual(fs.readdirSync(dir), ['db.json']);
       assert.equal(fs.readFileSync(db, 'utf8'), bytes);
     }
-  }
-});
-
-test('invalid conversation receipt maps stop backup and startup before upload cleanup', t => {
-  const root = temporary(t), dir = path.join(root, 'source'), snapshot = path.join(root, 'backup');
-  const checkpoint = writeOldFile(dir, 'upload-progress', randomUUID() + '.json');
-  const ciphertext = writeOldFile(dir, 'attachments', randomUUID());
-  const file = path.join(dir, 'db.json'), group = 'g:' + randomUUID();
-  const data = { users:{ alice:{}, bob:{} }, sessions:{}, messages:[], nextId:1,
-    groups:{ [group]:{ group, members:['alice','bob'], version:1 } } };
-  for (const positions of [null, [], [1], false, 0, 'private-test-value']) {
-    const reads = Array.isArray(positions) || positions === null
-      ? { 'alice:bob':{}, [group]:positions } : { [group]:{}, 'alice:bob':positions };
-    const raw = JSON.stringify({ ...data, reads });
-    fs.writeFileSync(file, raw);
-    assert.throws(() => create(dir, snapshot), /已读回执/);
-    assert.ok(!fs.existsSync(snapshot));
-    refused(dir, /已读回执/);
-    assert.equal(fs.readFileSync(file, 'utf8'), raw);
-    for (const path of [checkpoint, ciphertext])
-      assert.equal(fs.readFileSync(path, 'utf8'), 'private-test-value');
   }
 });
