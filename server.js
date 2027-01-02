@@ -122,7 +122,8 @@ function loadDatabase() {
   const used = new Set();
   for (const m of data.messages) {
     if (!record(m) || !Number.isSafeInteger(m.id) || m.id <= last || !validMessageTime(m.ts) ||
-        !Object.hasOwn(data.users, m.from) ||
+        typeof m.from !== 'string' || !Object.hasOwn(data.users, m.from) ||
+        (!m.group && typeof m.to !== 'string') ||
         !(m.group ? Object.hasOwn(data.groups || {}, m.group) : Object.hasOwn(data.users, m.to)))
       throw new Error('db.json 消息顺序、时间或引用无效，已停止启动');
     // A recall consumes both the replaced position and its own poll cursor.

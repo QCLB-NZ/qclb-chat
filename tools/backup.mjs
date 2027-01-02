@@ -80,7 +80,8 @@ function database(root, files) {
   const used = new Set();
   for (const m of db.messages) {
     requireCheck(record(m) && Number.isSafeInteger(m.id) && m.id > previous && validMessageTime(m.ts) &&
-      Object.hasOwn(db.users, m.from) && (m.group ? Object.hasOwn(db.groups || {}, m.group) : Object.hasOwn(db.users, m.to)),
+      typeof m.from === 'string' && Object.hasOwn(db.users, m.from) &&
+      (m.group ? Object.hasOwn(db.groups || {}, m.group) : typeof m.to === 'string' && Object.hasOwn(db.users, m.to)),
       '消息顺序、时间或引用无效');
     if (m.recalledId !== undefined) {
       requireCheck(Number.isSafeInteger(m.recalledId) && m.recalledId >= 1 &&
