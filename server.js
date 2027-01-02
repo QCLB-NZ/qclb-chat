@@ -144,7 +144,15 @@ let db = { invitations:{}, groups:{}, reads:{}, ...loadDatabase() };
 // Read receipts refer to the original display position. A recall has a new
 // poll cursor but replaces the message at the old position, including on restart.
 const byPosition = new Map();
-for (const m of db.messages) byPosition.set(m.recalledId ?? m.id, m);
+// Bound recalls by elapsed time as well as wall time. Neither timestamps nor
+// monotonic deadlines are rewritten into the stored message on restart.
+const recallDeadlines = new WeakMap();
+const restoredAt = Date.now(), restoredElapsed = performance.now();
+for (const m of db.messages) {
+  byPosition.set(m.recalledId ?? m.id, m);
+  const remaining = CFG.recallWindowMs - Math.max(0, restoredAt - m.ts);
+  if (!m.recalledId && remaining >= 0) recallDeadlines.set(m, restoredElapsed + remaining);
+}
 fs.mkdirSync(CFG.dataDir, { recursive:true, mode:0o700 });
 
 let saveTimer = null;
@@ -1262,7 +1270,12 @@ const routes = {
     if (!m || m.from !== username || m.clientId !== clientId || !includesUser(m, username))
       throw new HttpError(404, '消息不存在或不可撤回');
     if (m.recalledId) return forUser(m, username);
-    if (Date.now() - m.ts > CFG.recallWindowMs) throw new HttpError(409, '已超过两分钟撤回期限');
+    const deadline = recallDeadlines.get(m);
+    if (deadline === undefined || performance.now() > deadline || Date.now() - m.ts > CFG.recallWindowMs) {
+      // A later wall-clock correction must not reopen an already rejected recall.
+      recallDeadlines.delete(m);
+      throw new HttpError(409, '已超过两分钟撤回期限');
+    }
 
     // Keep the original display position, but advance the poll cursor even for clients
     // that already received the old ciphertext. Never copy keys or file IDs into the event.
@@ -1328,6 +1341,7 @@ const routes = {
     }
     const m = { id: db.nextId++, from, ts: Date.now(), ...payload, clientId, file };
     db.messages.push(m);
+    recallDeadlines.set(m, performance.now() + CFG.recallWindowMs);
     try { saveNow(); } catch (err) { db.messages.pop(); db.nextId--; throw err; }
     byPosition.set(m.id, m);
     forgetUpload(file);
