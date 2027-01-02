@@ -113,13 +113,15 @@ function loadDatabase() {
   try { data = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); }
   catch { throw new Error('无法读取 db.json，请检查文件和备份'); }
   const record = value => value && typeof value === 'object' && !Array.isArray(value);
+  // Unix milliseconds must survive Date.toISOString() before retention or display.
+  const validMessageTime = ts => Number.isSafeInteger(ts) && ts >= 0 && ts <= 8_640_000_000_000_000;
   if (!record(data) || !record(data.users) || !record(data.sessions) || !Array.isArray(data.messages) ||
       !['groups','reads','invitations'].every(key => data[key] === undefined || record(data[key])))
     throw new Error('db.json 数据库结构不完整，已停止启动');
   let last = 0;
   const used = new Set();
   for (const m of data.messages) {
-    if (!record(m) || !Number.isSafeInteger(m.id) || m.id <= last || !Number.isFinite(m.ts) ||
+    if (!record(m) || !Number.isSafeInteger(m.id) || m.id <= last || !validMessageTime(m.ts) ||
         !Object.hasOwn(data.users, m.from) ||
         !(m.group ? Object.hasOwn(data.groups || {}, m.group) : Object.hasOwn(data.users, m.to)))
       throw new Error('db.json 消息顺序、时间或引用无效，已停止启动');

@@ -32,6 +32,25 @@ function fixture(t) {
   return { root, dest, file, files };
 }
 
+test('message timestamps must be nonnegative integer milliseconds in the Date range', async t => {
+  const { root, dest } = fixture(t);
+  const file = path.join(root, 'db.json');
+  const db = JSON.parse(fs.readFileSync(file));
+  for (const ts of [-1, 1.5, 8640000000000001]) {
+    db.messages[0].ts = ts;
+    fs.writeFileSync(file, JSON.stringify(db));
+    assert.throws(() => create(root, dest), /时间/);
+    assert.equal(fs.existsSync(dest), false);
+  }
+  // Keep both inclusive endpoints and allow messages ahead of the local clock.
+  db.messages[0].ts = 0;
+  db.messages[1].ts = 8640000000000000;
+  fs.writeFileSync(file, JSON.stringify(db));
+  const snapshot = create(root, dest);
+  assert.equal(verify(dest, snapshot.sha256).messages, 2);
+  assert.equal((await rehearse(dest, snapshot.sha256, 0)).after.messages, 2);
+});
+
 test('backup copies all files, preserves old data and rehearses retention only in scratch space', async t => {
   const { root, dest, file, files } = fixture(t);
   const before = fs.readFileSync(path.join(root, 'db.json'));

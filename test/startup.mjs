@@ -52,7 +52,8 @@ test('invalid database input stops before upload recovery and never prints the J
   for (const bytes of ['private-test-value', 'null', '{}', JSON.stringify({ ...base, reads:[] }),
     JSON.stringify({ ...base, messages:[msg] }),
     JSON.stringify({ ...base, messages:[msg, msg], nextId:2 }),
-    JSON.stringify({ ...base, messages:[{ ...msg, ts:null }], nextId:2 }),
+    ...[null, -1, 1.5, 8640000000000001].map(ts =>
+      JSON.stringify({ ...base, messages:[{ ...msg, ts }], nextId:2 })),
     JSON.stringify({ ...base, messages:[{ ...msg, group:'absent' }], nextId:2 })]) {
     const db = path.join(dir, 'db.json');
     fs.writeFileSync(db, bytes);
