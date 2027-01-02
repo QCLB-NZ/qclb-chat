@@ -1177,8 +1177,15 @@ function markRead() {
   if (!last || last.id <= (S.reads[name]?.[S.me] || 0) || S.reading.has(name)) return;
   const token = S.token;
   S.reading.add(name);
-  api('POST', '/api/read', { id: last.id }).then(() => {
+  // A stalled response must not block newer read positions for this thread.
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  api('POST', '/api/read', { id: last.id }, controller.signal).then(ack => {
     if (!current(token)) return;
+    if (controller.signal.aborted || ack?.ok !== true) {
+      S.reading.delete(name);
+      return; // Retry on the next sync or visibility change.
+    }
     if (last.ts < S.historyBefore || !S.msgs.get(name)?.includes(last)) {
       S.reading.delete(name);
       return markRead();
@@ -1187,7 +1194,8 @@ function markRead() {
     read[S.me] = Math.max(last.id, read[S.me] || 0);
     notices.dismiss(name, read[S.me]);
     S.reading.delete(name); renderContacts(); timeline.refresh(); markRead();
-  }).catch(() => { if (current(token)) S.reading.delete(name); });
+  }).catch(() => { if (current(token)) S.reading.delete(name); })
+    .finally(() => clearTimeout(timeout));
 }
 const sentMessages = new WeakMap();
 function collapseReaders() {
