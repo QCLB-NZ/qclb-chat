@@ -115,6 +115,37 @@ test('startup and backup enforce sender-scoped retry IDs before checkpoint clean
   assert.equal(trial.after.messages, messages.length);
 });
 
+test('group history validates original recipients independently of current membership', async t => {
+  const root = temporary(t), dir = path.join(root, 'source'), snapshot = path.join(root, 'backup');
+  const old = writeOldFile(dir, 'upload-progress', randomUUID() + '.json');
+  const db = path.join(dir, 'db.json'), group = 'g:' + randomUUID();
+  const data = { users:{ alice:{}, bob:{}, carol:{}, dana:{} }, sessions:{}, nextId:4,
+    groups:{ [group]:{ group, members:['alice','carol','dana'], version:4,
+      joined:{ alice:1, carol:2, dana:4 } } } };
+  const boxes = ['alice','bob','dana'].map(to => ({ to }));
+  const msg = { id:1, from:'bob', group, version:1, ts:Date.now(), boxes };
+  const recall = { ...msg, id:3, recalledId:2 };
+  for (const fields of [
+    { boxes:undefined }, { boxes:{} }, { boxes:[null, boxes[1]] }, { boxes:[boxes[1]] },
+    { boxes:[boxes[0], boxes[2]] }, { boxes:[...boxes, boxes[1]] },
+    { boxes:[boxes[1], { to:['alice'] }] }, { boxes:[boxes[1], { to:'private-test-value' }] },
+    { id:3, recalledId:2, boxes:[boxes[1], boxes[1]] },
+    { version:'1' }, { version:0 }, { version:5 }, { group:[group] },
+  ]) {
+    const raw = JSON.stringify({ ...data, messages:[{ ...msg, ...fields }] });
+    fs.writeFileSync(db, raw);
+    assert.throws(() => create(dir, snapshot), /群消息/);
+    assert.ok(!fs.existsSync(snapshot));
+    refused(dir, /群消息/);
+    assert.equal(fs.readFileSync(db, 'utf8'), raw);
+    assert.equal(fs.readFileSync(old, 'utf8'), 'private-test-value');
+  }
+  // Bob left, Carol joined later and Dana rejoined. Keep the old audience intact.
+  fs.writeFileSync(db, JSON.stringify({ ...data, messages:[msg, recall] }));
+  const copy = create(dir, snapshot);
+  assert.equal((await rehearse(snapshot, copy.sha256, 0)).after.messages, 2);
+});
+
 test('startup and offline backup reject ambiguous recall positions before modifying data', t => {
   const root = temporary(t), dir = path.join(root, 'source'), snapshot = path.join(root, 'backup');
   fs.mkdirSync(dir);

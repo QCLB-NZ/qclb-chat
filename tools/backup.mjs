@@ -90,6 +90,17 @@ function database(root, files) {
         !retryIds.has(m.from + ':' + m.clientId), '客户端消息编号无效或冲突');
       retryIds.add(m.from + ':' + m.clientId);
     }
+    if (m.group !== undefined) {
+      // Recalls retain only recipient names. Membership may have changed since sending.
+      const profile = typeof m.group === 'string' && db.groups?.[m.group];
+      const recipients = Array.isArray(m.boxes) ? m.boxes.map(box => box?.to) : [];
+      const valid = profile && Number.isSafeInteger(profile.version) &&
+        Number.isSafeInteger(m.version) && m.version > 0 && m.version <= profile.version &&
+        recipients.length >= 2 && recipients.includes(m.from) &&
+        recipients.every(name => typeof name === 'string' && Object.hasOwn(db.users, name)) &&
+        new Set(recipients).size === recipients.length;
+      requireCheck(valid, '群消息版本或收件人列表无效');
+    }
     if (m.recalledId !== undefined) {
       requireCheck(Number.isSafeInteger(m.recalledId) && m.recalledId >= 1 &&
         m.recalledId < m.id && !used.has(m.recalledId), '撤回消息编号无效或冲突');
