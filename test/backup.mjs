@@ -279,6 +279,7 @@ test('upgrade rehearsal checks restored read positions against their original au
     [group]:{ alice:4, bob:4, carol:4, dana:4 },
     'alice:bob':{ alice:3, bob:1, dana:1 },
     'alice:carol':{ alice:3, carol:4 },
+    'bob:carol':{}, 'bob:dana':{ bob:null, dana:'4' },
   };
   const original = JSON.stringify(db);
   fs.writeFileSync(file, original);

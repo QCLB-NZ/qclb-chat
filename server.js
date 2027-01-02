@@ -135,6 +135,10 @@ function loadDatabase() {
     used.add(m.id);
     last = m.id;
   }
+  // A malformed thread would abort housekeeping after upload recovery.
+  // Individual stale positions are still pruned against the original audience.
+  if (!Object.values(data.reads ?? {}).every(record))
+    throw new Error('db.json 会话已读回执结构无效，已停止启动');
   if (!Number.isSafeInteger(data.nextId) || data.nextId <= last)
     throw new Error('db.json 下一消息编号无效，已停止启动');
   return data;
