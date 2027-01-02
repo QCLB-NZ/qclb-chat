@@ -7,7 +7,7 @@ import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { create, verify } from '../tools/backup.mjs';
+import { create, verify, rehearse } from '../tools/backup.mjs';
 
 function temporary(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qclb-startup-'));
@@ -79,6 +79,40 @@ test('invalid attachment references stop startup before orphan and checkpoint cl
     assert.equal(fs.readFileSync(db, 'utf8'), raw);
     for (const file of [orphan, progress]) assert.equal(fs.readFileSync(file, 'utf8'), 'private-test-value');
   }
+});
+
+test('startup and backup enforce sender-scoped retry IDs before checkpoint cleanup', async t => {
+  const root = temporary(t), dir = path.join(root, 'source'), snapshot = path.join(root, 'backup');
+  const old = writeOldFile(dir, 'upload-progress', randomUUID() + '.json');
+  const db = path.join(dir, 'db.json');
+  const group = 'g:' + randomUUID();
+  const data = { users:{ alice:{}, bob:{}, carol:{} }, sessions:{}, nextId:8,
+    groups:{ [group]:{ group, members:['alice','bob'], version:1 } } };
+  const legacy = { from:'alice', to:'bob', ts:Date.now() };
+  const msg = { ...legacy, id:1, clientId:randomUUID() };
+  const retry = { ...msg, id:3, to:'carol' };
+  for (const messages of [
+    [msg, retry], [msg, { ...retry, recalledId:2 }],
+    [msg, { ...retry, to:undefined, group, version:1 }],
+    // A recall can precede the retry, even when the retry targets a group.
+    [{ ...msg, id:2, recalledId:1 }, { ...retry, to:undefined, group, version:1 }],
+    ...[null, '', 'private-test-value', [msg.clientId]].map(clientId => [{ ...msg, clientId }]),
+  ]) {
+    const raw = JSON.stringify({ ...data, messages });
+    fs.writeFileSync(db, raw);
+    assert.throws(() => create(dir, snapshot), /客户端消息编号/);
+    assert.ok(!fs.existsSync(snapshot));
+    refused(dir, /客户端消息编号/);
+    assert.equal(fs.readFileSync(db, 'utf8'), raw);
+    assert.equal(fs.readFileSync(old, 'utf8'), 'private-test-value');
+  }
+  // Identical IDs from distinct senders and older ID-less rows must survive startup.
+  const messages = [msg, { ...retry, from:'bob' }, { ...legacy, id:4 }, { ...legacy, id:5 }];
+  fs.writeFileSync(db, JSON.stringify({ ...data, messages }));
+  const copy = create(dir, snapshot);
+  assert.equal(verify(snapshot, copy.sha256).messages, messages.length);
+  const trial = await rehearse(snapshot, copy.sha256, 0);
+  assert.equal(trial.after.messages, messages.length);
 });
 
 test('startup and offline backup reject ambiguous recall positions before modifying data', t => {
@@ -270,33 +304,4 @@ test('invalid time limits and port fail before startup can touch stored messages
       assert.equal(fs.readFileSync(db, 'utf8'), bytes);
     }
   }
-});
-
-test('startup and backup enforce sender-scoped retry IDs before checkpoint cleanup', t => {
-  const root = temporary(t), dir = path.join(root, 'source'), snapshot = path.join(root, 'backup');
-  const old = writeOldFile(dir, 'upload-progress', randomUUID() + '.json');
-  const db = path.join(dir, 'db.json');
-  const group = 'g:' + randomUUID();
-  const data = { users:{ alice:{}, bob:{}, carol:{} }, sessions:{}, nextId:8,
-    groups:{ [group]:{ group, members:['alice','bob'], version:1 } } };
-  const legacy = { from:'alice', to:'bob', ts:Date.now() };
-  const msg = { ...legacy, id:1, clientId:randomUUID() };
-  const retry = { ...msg, id:3, to:'carol' };
-  for (const messages of [
-    [msg, retry], [msg, { ...retry, recalledId:2 }],
-    [msg, { ...retry, to:undefined, group, version:1 }],
-    ...[null, '', 'private-test-value', [msg.clientId]].map(clientId => [{ ...msg, clientId }]),
-  ]) {
-    const raw = JSON.stringify({ ...data, messages });
-    fs.writeFileSync(db, raw);
-    assert.throws(() => create(dir, snapshot), /客户端消息编号/);
-    assert.ok(!fs.existsSync(snapshot));
-    refused(dir, /客户端消息编号/);
-    assert.equal(fs.readFileSync(db, 'utf8'), raw);
-    assert.equal(fs.readFileSync(old, 'utf8'), 'private-test-value');
-  }
-  const messages = [msg, { ...retry, from:'bob' }, { ...legacy, id:4 }, { ...legacy, id:5 }];
-  fs.writeFileSync(db, JSON.stringify({ ...data, messages }));
-  const copy = create(dir, snapshot);
-  assert.equal(verify(snapshot, copy.sha256).messages, messages.length);
 });
